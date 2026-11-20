@@ -1,0 +1,15 @@
+fastapi
+uvicorn
+websockets
+httpx
+numpy
+faster-whisper
+av<19  # faster-whisper 1.2 passes an option that PyAV 19 removed
+anthropic
+pillow  # shrinking shared images and screenshots
+mss     # screenshots of every monitor
+ddgs    # web search without an API key
+icalendar              # plugins/mailspring.py: reading calendar events
+recurring-ical-events  # ... and working out when repeating ones fall
+pycaw                  # plugins/media.py: muting the browser in the Windows volume mixer
+psutil                 # plugins/_win.py: which program a window belongs to

@@ -1,0 +1,1123 @@
+'use strict';
+const $ = (id) => document.getElementById(id);
+const input = $('input');
+
+let status = { name: 'Companion', emotions: ['neutral'], tts: false, stt: false };
+let ws = null;
+let busy = false;          // she is generating or running tools
+let streaming = false;     // a reply is arriving right now
+let raw = '';              // its raw text, emotion tags included
+let spokenUpTo = 0;        // how much of the clean text has been queued for speech
+let tagRe = /\[(neutral)\]\s*/gi;
+let gesturesDone = 0;       // gesture tags already acted out in the current reply
+const toolCards = new Map();
+
+// ------------------------------------------------------------- avatar ----
+// The body lives in avatar.js; here we only tell it what is going on.
+let mouthOpen = 0;                 // 0..1, driven by audio level
+let lastTyped = 0;                 // when the user last typed, for "watching you type"
+let calmTimer = null;
+const approvals = new Set();       // tool cards waiting for Allow / Deny
+const setEmotion = (e) => Avatar.setEmotion(e);
+
+function setState(text) { $('state').textContent = text; }
+
+Avatar.activity = () => {
+  if (hearing) return 'listening';
+  if (approvals.size) return 'asking';
+  if (toolCards.size) return 'working';
+  if (speaking) return 'speaking';
+  if (busy && !reacting) return 'thinking';     // after a pat she stays with you instead of gazing off
+  if (performance.now() - lastTyped < 1500) return 'watching';
+  return ['idle', 'drowsy', 'sleeping'][restLevel()];
+};
+
+// -------------------------------------------------------------- sleep ----
+// Leave her alone and she gets drowsy, then falls asleep; moving the mouse,
+// typing, clicking or speaking wakes her. Only your activity counts, not hers.
+const DROWSY_FOR_MS = 45000;       // how long she nods off before going under
+let sleepAfterMs = 0;              // quiet time before she gets drowsy; 0 = never (set from config)
+let lastActive = performance.now();
+let shownRest = 0;
+
+function restLevel() {             // 0 awake, 1 drowsy, 2 asleep
+  if (!sleepAfterMs) return 0;
+  const quiet = performance.now() - lastActive;
+  return quiet < sleepAfterMs ? 0 : quiet < sleepAfterMs + DROWSY_FOR_MS ? 1 : 2;
+}
+
+function stir() {
+  lastActive = performance.now();
+  if (shownRest) refreshState();
+}
+
+// -------------------------------------------------------------- voice ----
+let audioCtx = null, analyser = null, levels = null;
+let speechGen = 0, speechChain = Promise.resolve();
+let speaking = 0;
+
+function ensureAudio() {
+  if (!audioCtx) {
+    audioCtx = new AudioContext();
+    analyser = audioCtx.createAnalyser();
+    analyser.fftSize = 512;
+    levels = new Uint8Array(analyser.fftSize);
+    analyser.connect(audioCtx.destination);
+  }
+  if (audioCtx.state === 'suspended') audioCtx.resume();
+}
+
+function animate() {
+  let target = 0;
+  if (analyser && speaking) {
+    analyser.getByteTimeDomainData(levels);
+    let sum = 0;
+    for (const v of levels) sum += (v - 128) * (v - 128);
+    target = Math.min(1, Math.sqrt(sum / levels.length) / 28);
+  }
+  mouthOpen += (target - mouthOpen) * 0.45;
+  Avatar.mouth = mouthOpen;
+  requestAnimationFrame(animate);
+}
+
+const SENTENCE_GAP = 0.09;         // seconds of breath between clips
+let currentEmotion = 'neutral';    // sent with each line so her voice acts the mood
+let playing = new Set();           // audio sources scheduled or sounding
+let nextStart = 0;                 // audio-clock time the queued speech ends
+let queued = 0;                    // clips requested but not finished
+let lastVoiceProblem = null;       // so a failing voice is reported once, not per sentence
+
+let lastFallback = null;           // likewise for the main voice handing over to the backup
+
+// One line of speech as { next(), cancel() }: next() resolves to the line's
+// next piece of audio, or null once there is no more.
+async function fetchSpeech(text, emotion) {
+  try {
+    const r = await fetch('/api/tts', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ text, emotion }),
+    });
+    if (r.status === 204) return null;
+    if (!r.ok) throw new Error((await r.json()).error);
+    lastVoiceProblem = null;
+    const fallback = r.headers.get('X-Voice-Fallback');
+    if (fallback && fallback !== lastFallback) addNote(`${fallback}, so she is using her backup voice.`);
+    lastFallback = fallback;
+    if (r.headers.get('Content-Type').startsWith('audio/pcm')) {
+      return pcmStream(r.body.getReader(), Number(r.headers.get('X-Sample-Rate')));
+    }
+    let whole = await audioCtx.decodeAudioData(await r.arrayBuffer());
+    return { next: async () => { const b = whole; whole = null; return b; }, cancel() {} };
+  } catch (e) {
+    // No stand-in voice: she stays silent for this line and says why, once.
+    if (e.message !== lastVoiceProblem) addNote(`Voice unavailable: ${e.message}`);
+    lastVoiceProblem = e.message;
+    return null;
+  }
+}
+
+// Raw 16-bit mono PCM arriving over the network, cut into pieces that can be
+// played while the rest of the line is still being generated. The first piece
+// is short so she starts quickly; later ones are longer.
+function pcmStream(reader, rate) {
+  const ready = [];
+  let held = new Uint8Array(0), ended = false, wake = null, pieces = 0;
+  const emit = (final) => {
+    const need = (pieces ? 0.5 : 0.15) * rate * 2;
+    const bytes = held.length - (held.length % 2);
+    if (!bytes || (!final && bytes < need)) return;
+    const view = new DataView(held.buffer, held.byteOffset, bytes);
+    const buffer = audioCtx.createBuffer(1, bytes / 2, rate);
+    const samples = buffer.getChannelData(0);
+    for (let i = 0; i < samples.length; i++) samples[i] = view.getInt16(i * 2, true) / 32768;
+    held = held.slice(bytes);
+    pieces++;
+    ready.push(buffer);
+  };
+  (async () => {
+    try {
+      for (;;) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        const joined = new Uint8Array(held.length + value.length);
+        joined.set(held);
+        joined.set(value, held.length);
+        held = joined;
+        emit(false);
+        wake?.();
+      }
+    } catch { /* connection dropped or cancelled: play what arrived */ }
+    emit(true);
+    ended = true;
+    wake?.();
+  })();
+  return {
+    async next() {
+      while (!ready.length && !ended) await new Promise((r) => { wake = r; });
+      return ready.shift() || null;
+    },
+    cancel() { reader.cancel().catch(() => {}); },
+  };
+}
+
+// Clips are placed back to back on the audio clock, so sentences flow into
+// each other instead of waiting for the previous one to report it has ended.
+function scheduleClip(buffer, gap, onEnded) {
+  const src = audioCtx.createBufferSource();
+  src.buffer = buffer;
+  src.connect(analyser);
+  const start = Math.max(audioCtx.currentTime + 0.02, nextStart + gap);
+  nextStart = start + buffer.duration;
+  playing.add(src);
+  speaking++;
+  src.onended = () => { playing.delete(src); speaking--; onEnded(); refreshState(); };
+  src.start(start);
+  refreshState();
+}
+
+const voiced = () => status.tts && $('opt-voice').checked;
+
+function say(text) {
+  if (!voiced() || !/\w/.test(text)) return;
+  ensureAudio();
+  const gen = speechGen;
+  queued++;
+  const pending = fetchSpeech(text, currentEmotion);   // synthesize ahead while earlier lines play
+  speechChain = speechChain.then(async () => {
+    const clip = await pending;
+    // The line stops counting as queued once all its audio has arrived and
+    // played. If she was interrupted, stopSpeaking already reset the counters.
+    let sounding = 0, complete = false;
+    const settle = () => {
+      if (complete && !sounding && gen === speechGen) { queued--; refreshState(); }
+    };
+    for (let piece, first = true; clip && (piece = await clip.next()); first = false) {
+      if (gen !== speechGen) return clip.cancel();
+      sounding++;
+      scheduleClip(piece, first ? SENTENCE_GAP : 0, () => { sounding--; settle(); });
+    }
+    complete = true;
+    settle();
+  });
+}
+
+function stopSpeaking() {
+  speechGen++;
+  for (const src of playing) { src.onended = null; try { src.stop(); } catch { /* not started */ } }
+  speaking -= playing.size;
+  playing = new Set();
+  queued = 0;
+  nextStart = 0;
+}
+
+// Queue speech as her words stream in. The first sentence goes out right away
+// so she starts talking quickly; while she is already talking, later sentences
+// are sent in longer runs, which keeps her intonation flowing across them.
+function speakStreamed(clean, flush) {
+  const rest = clean.slice(spokenUpTo);
+  const re = /[.!?…]+["')\]]*(?=\s)|\n+/g;
+  let last = 0, m;
+  while ((m = re.exec(rest))) last = m.index + m[0].length;
+  const cut = flush ? rest.length : last;
+  if (cut > 0 && (flush || queued === 0 || cut >= 110)) {
+    say(rest.slice(0, cut).trim());
+    spokenUpTo += cut;
+  }
+}
+
+// ---------------------------------------------------------------- mic ----
+// Hands-free listening. With the mic on, the page watches the microphone level,
+// notices when you start and stop talking, and sends each thing you say.
+const VOICE_START_MS = 80;         // this much continuous sound counts as speech
+const VOICE_END_MS = 750;          // this much quiet ends what you were saying
+const VOICE_MIN_MS = 350;          // shorter blips are ignored
+const VOICE_MAX_MS = 30000;
+const PRE_ROLL_MS = 400;           // kept from before speech was noticed, so words aren't clipped
+const ECHO_TAIL_MS = 400;          // after she stops talking, wait for the room to go quiet
+// Things speech recognition invents out of silence or noise; ignored on short clips.
+const PHANTOMS = new Set(['you', 'thank you', 'thanks', 'thanks for watching', 'bye', 'okay', 'so', 'the']);
+
+let mic = null;                    // { stream, source, tap } while the mic is on
+let hearing = false;               // you are mid-sentence right now
+let transcribing = 0;
+let blocks = [], preRoll = [], pending = [];
+let loudMs = 0, quietMs = 0, heardMs = 0, noiseFloor = 0.004, lastHerVoice = 0;
+let transcribeChain = Promise.resolve();
+
+async function micOn() {
+  if (mic) return;
+  ensureAudio();
+  let stream;
+  try {
+    stream = await navigator.mediaDevices.getUserMedia({
+      audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true },
+    });
+  } catch {
+    $('opt-mic').checked = false;
+    localStorage.setItem('opt-mic', '0');
+    return addNote('Microphone access was blocked. Allow it in the address bar and switch the mic on again.');
+  }
+  await audioCtx.audioWorklet.addModule('mic-worklet.js');
+  // Starting takes a moment; it may have been switched off again meanwhile.
+  if (mic || !$('opt-mic').checked) return stream.getTracks().forEach((t) => t.stop());
+  const source = audioCtx.createMediaStreamSource(stream);
+  const tap = new AudioWorkletNode(audioCtx, 'mic-tap');
+  tap.port.onmessage = (e) => onMicSamples(e.data);
+  source.connect(tap);             // not connected to the speakers, so you don't hear yourself
+  mic = { stream, source, tap };
+  resetHearing();
+  refreshState();
+}
+
+function micOff() {
+  if (!mic) return;
+  mic.source.disconnect();
+  mic.tap.port.onmessage = null;
+  mic.stream.getTracks().forEach((t) => t.stop());
+  mic = null;
+  resetHearing();
+  refreshState();
+}
+
+// The mic is a switch: on means she listens until you turn it off. The Mic box
+// under the gear holds what you asked for, since switching on takes a moment.
+function setMic(on) {
+  $('opt-mic').checked = on;
+  localStorage.setItem('opt-mic', on ? '1' : '0');
+  return Promise.resolve(on ? micOn() : micOff());
+}
+
+// The mic key (Insert, from any window: plugins/hotkeys.py) flips the switch.
+// You may be looking elsewhere, so the new state is also put up as a note.
+let micNote = null;
+async function toggleMic() {
+  if (!status.stt) return;
+  stir();
+  const on = !$('opt-mic').checked;
+  await setMic(on);
+  if (on && !mic) return;            // blocked: micOn has said why
+  micNote?.remove();
+  micNote = addNote(on ? 'Mic on: listening' : 'Mic off: not listening', on ? 'notice mic-on' : 'notice mic-off', 2500);
+  if (on && audioCtx.state === 'suspended') setState('click anywhere to start listening');
+}
+
+function resetHearing() {
+  hearing = false;
+  blocks = []; preRoll = []; pending = [];
+  loudMs = quietMs = heardMs = 0;
+}
+
+// Samples arrive in tiny frames; group them into 20 ms blocks and judge each.
+function onMicSamples(frame) {
+  pending.push(frame);
+  const blockSize = Math.round(audioCtx.sampleRate * 0.02);
+  let have = pending.reduce((n, f) => n + f.length, 0);
+  while (have >= blockSize) {
+    const block = new Float32Array(blockSize);
+    let filled = 0;
+    while (filled < blockSize) {
+      const head = pending[0], take = Math.min(head.length, blockSize - filled);
+      block.set(head.subarray(0, take), filled);
+      filled += take;
+      if (take === head.length) pending.shift(); else pending[0] = head.subarray(take);
+    }
+    have -= blockSize;
+    onMicBlock(block, 20);
+  }
+}
+
+function onMicBlock(block, ms) {
+  // Her own voice coming out of the speakers must not count as you talking.
+  const interruptible = $('opt-interrupt').checked;
+  if (speaking > 0 || queued > 0) lastHerVoice = performance.now();
+  const herVoice = performance.now() - lastHerVoice < ECHO_TAIL_MS;
+  if (herVoice && !interruptible) return resetHearing();
+
+  let sum = 0;
+  for (const v of block) sum += v * v;
+  const level = Math.sqrt(sum / block.length);
+  // While she is talking, only a clearly louder voice may cut in.
+  const threshold = Math.max(0.012, noiseFloor * 3.5) * (herVoice ? 3 : 1);
+  const loud = level > threshold;
+
+  if (!hearing) {
+    if (!loud) noiseFloor += (level - noiseFloor) * 0.05;   // learn the room's background level
+    preRoll.push(block);
+    if (preRoll.length > PRE_ROLL_MS / ms) preRoll.shift();
+    loudMs = loud ? loudMs + ms : 0;
+    if (loudMs >= VOICE_START_MS) {
+      hearing = true;
+      stir();
+      blocks = preRoll; preRoll = [];
+      quietMs = 0; heardMs = loudMs;
+      if (herVoice) stopEverything();          // you cut her off
+      else stopSpeaking();
+      refreshState();
+    }
+    return;
+  }
+
+  blocks.push(block);
+  if (loud) { heardMs += ms; quietMs = 0; } else quietMs += ms;
+  if (quietMs >= VOICE_END_MS || blocks.length * ms >= VOICE_MAX_MS) {
+    const said = blocks, spokeFor = heardMs;
+    resetHearing();
+    if (spokeFor >= VOICE_MIN_MS) transcribe(said, spokeFor);
+    refreshState();
+  }
+}
+
+// Microphone blocks -> 16 kHz mono WAV, which is all speech recognition needs.
+function toWav(parts) {
+  const from = audioCtx.sampleRate, to = 16000;
+  const total = parts.reduce((n, p) => n + p.length, 0);
+  const all = new Float32Array(total);
+  let at = 0;
+  for (const p of parts) { all.set(p, at); at += p.length; }
+  const length = Math.floor(total * to / from);
+  const view = new DataView(new ArrayBuffer(44 + length * 2));
+  const text = (offset, str) => { for (let i = 0; i < str.length; i++) view.setUint8(offset + i, str.charCodeAt(i)); };
+  text(0, 'RIFF'); view.setUint32(4, 36 + length * 2, true); text(8, 'WAVEfmt ');
+  view.setUint32(16, 16, true); view.setUint16(20, 1, true); view.setUint16(22, 1, true);
+  view.setUint32(24, to, true); view.setUint32(28, to * 2, true); view.setUint16(32, 2, true);
+  view.setUint16(34, 16, true); text(36, 'data'); view.setUint32(40, length * 2, true);
+  for (let i = 0; i < length; i++) {
+    const pos = i * from / to, j = Math.floor(pos), frac = pos - j;
+    const v = all[j] + ((all[j + 1] ?? all[j]) - all[j]) * frac;
+    view.setInt16(44 + i * 2, Math.max(-1, Math.min(1, v)) * 0x7fff, true);
+  }
+  return new Blob([view], { type: 'audio/wav' });
+}
+
+// When she is waiting for your OK on a task, a spoken yes or no answers it.
+function answerApprovalByVoice(words) {
+  const yes = /^(yes|yeah|yep|yup|sure|ok|okay|allow|approved?|go ahead|go for it|do it)/.test(words);
+  const no = /^(no|nope|nah|deny|denied|dont|don't|do not|stop|cancel)/.test(words);
+  if (!yes && !no) return false;
+  for (const id of [...approvals]) toolCards.get(id)?.querySelector(yes ? '.allow' : '.deny')?.click();
+  return true;
+}
+
+function transcribe(parts, spokeFor) {
+  const wav = toWav(parts);
+  transcribing++;
+  refreshState();
+  transcribeChain = transcribeChain.then(async () => {
+    try {
+      const r = await fetch('/api/stt', { method: 'POST', body: wav });
+      const data = await r.json();
+      if (!r.ok) throw new Error(data.error);
+      const words = data.text.toLowerCase().replace(/[^a-z' ]/g, '').trim();
+      const phantom = spokeFor < 1200 && PHANTOMS.has(words);
+      if (approvals.size && answerApprovalByVoice(words)) { /* that was a yes or no to her request */ }
+      else if (words && !phantom) sendUser(data.text);
+    } catch (e) {
+      addNote(`Couldn't make out what you said: ${e.message}`);
+    }
+    transcribing--;
+    refreshState();
+  });
+}
+
+// --------------------------------------------------------------- chat ----
+// Nothing of the conversation is written on screen: she speaks, and tasks and
+// problems appear as short-lived cards. Only when she has no voice (switched
+// off, or no key) does her current line show as a caption, so she is never mute.
+function showCaption(text) {
+  const caption = $('caption');
+  if (!text || voiced()) return caption.replaceChildren();
+  const line = caption.firstChild || caption.appendChild(Object.assign(document.createElement('div'), { className: 'line' }));
+  line.textContent = text;
+}
+
+function dismiss(el, afterMs) {
+  setTimeout(() => {
+    el.classList.add('leaving');
+    setTimeout(() => el.remove(), 600);
+  }, afterMs);
+}
+
+function addNote(text, kind = 'error', forMs = 10000) {
+  const el = document.createElement('div');
+  el.className = `toast ${kind}`;
+  el.textContent = text;
+  $('toasts').append(el);
+  dismiss(el, forMs);
+  return el;
+}
+
+// Strip emotion tags (and a half-arrived one at the end) and report the latest.
+// Also hides a tool call the model printed as JSON; the server still runs it.
+function parse(text) {
+  let found = null;
+  const gestures = [];
+  for (const m of text.matchAll(tagRe)) {
+    const tag = m[1].toLowerCase();
+    if (status.emotions.includes(tag)) found = tag;
+    else gestures.push(tag);
+  }
+  const clean = text.replace(/\s*(```(json)?\s*)?\{\s*"name"[\s\S]*$/, '')
+    .replace(tagRe, '').replace(/\[\w*$/, '').trimStart();
+  return { clean, emotion: found, gestures };
+}
+
+function describeCall(name, args) {
+  if (name === 'run_powershell') return args.command;
+  if (name === 'write_file') return `${args.path}\n\n${args.content}`;
+  return Object.values(args).join('\n');
+}
+
+function toolCard(id, name, args) {
+  const el = document.createElement('div');
+  el.className = 'tool';
+  const title = document.createElement('div');
+  title.className = 'title';
+  title.innerHTML = '<b></b> <span></span>';
+  title.firstChild.textContent = name.replace(/_/g, ' ');
+  const pre = document.createElement('pre');
+  pre.textContent = describeCall(name, args);
+  el.append(title, pre);
+  $('toasts').append(el);
+  toolCards.set(id, el);
+  return el;
+}
+
+function askApproval(id, reason) {
+  const el = toolCards.get(id);
+  if (!el) return;
+  el.querySelector('.title span').textContent = '— wants your OK';
+  if (reason) {   // this particular action was flagged as risky: say why
+    const why = Object.assign(document.createElement('div'), { className: 'why', textContent: `Risky: ${reason}` });
+    el.querySelector('.title').after(why);
+  }
+  approvals.add(id);
+  const row = document.createElement('div');
+  row.className = 'ask';
+  const answer = (allow) => {
+    row.remove();
+    approvals.delete(id);
+    el.querySelector('.title span').textContent = allow ? '— running…' : '';
+    ws.send(JSON.stringify({ type: 'approval', id, allow }));
+  };
+  const allow = Object.assign(document.createElement('button'), { className: 'allow', textContent: 'Allow', type: 'button' });
+  const deny = Object.assign(document.createElement('button'), { className: 'deny', textContent: 'Deny', type: 'button' });
+  allow.onclick = () => answer(true);
+  deny.onclick = () => answer(false);
+  row.append(allow, deny);
+  el.append(row);
+  setState('waiting for your OK');
+}
+
+function finishTool(id, ok, result) {
+  const el = toolCards.get(id);
+  if (!el) return;
+  toolCards.delete(id);
+  approvals.delete(id);
+  Avatar.gesture(ok ? 'nod' : 'shake');
+  el.querySelector('.ask')?.remove();
+  el.classList.add(ok ? 'done' : 'failed');
+  el.querySelector('.title span').textContent = ok ? '— done' : '— not run';
+  const details = document.createElement('details');
+  const summary = document.createElement('summary');
+  summary.textContent = 'Result';
+  const pre = document.createElement('pre');
+  pre.textContent = result;
+  details.append(summary, pre);
+  el.append(details);
+  dismiss(el, ok ? 7000 : 14000);
+}
+
+// ------------------------------------------------------------- usage ----
+// Tokens used and their estimated cost, shown quietly at the foot of the
+// settings panel. Hover it for the breakdown.
+const compactNumber = new Intl.NumberFormat('en', { notation: 'compact', maximumFractionDigits: 1 });
+const fullNumber = new Intl.NumberFormat('en');
+
+function usageLine(t) {
+  const tokens = `${compactNumber.format(t.input + t.output)} tokens`;
+  if (!t.cost && t.subscription_calls) return `${tokens} · subscription`;  // nothing billed per token
+  if (!t.cost && t.unpriced_calls) return tokens;            // no known price for this model
+  const cost = t.cost > 0 && t.cost < 0.01 ? '<$0.01' : `$${t.cost.toFixed(2)}`;
+  return `${tokens} · ${cost}${t.subscription_calls ? ' + subscription' : ''}`;
+}
+
+function usageDetail(label, t) {
+  let line = `${label}: ${fullNumber.format(t.input)} in (${fullNumber.format(t.cache_read)} cached), `
+    + `${fullNumber.format(t.output)} out, ${fullNumber.format(t.calls)} calls`;
+  if (t.subscription_calls) {
+    line += `; ${fullNumber.format(t.subscription_calls)} of them (${fullNumber.format(t.subscription_tokens)} tokens) `
+      + `covered by the Claude subscription, about $${t.subscription_value.toFixed(2)} at API prices`;
+  }
+  return line;
+}
+
+async function refreshUsage() {
+  try {
+    const u = await (await fetch('/api/usage')).json();
+    $('usage-today').textContent = usageLine(u.today);
+    $('usage-total').textContent = usageLine(u.total);
+    $('usage').title = [
+      u.model, usageDetail('Today', u.today), usageDetail('All time', u.total),
+      'Cost is an estimate from list prices; subscription calls are not billed per token. Voice is not included.',
+    ].join('\n');
+    $('usage').hidden = false;
+  } catch { /* the counter is a nicety; leave it as it was */ }
+}
+
+// ------------------------------------------------------------- tools ----
+// Everything she can do, listed under the gear: the add-on tools from the
+// plugins folder first, each with its file, then the built-in ones. The word on
+// the right says whether a tool asks for your OK before it runs.
+const ASKS = {
+  safe: ['runs freely', 'Runs without asking'],
+  ask: ['asks if auto-approve is off', 'Asks for your OK unless Auto-approve actions is ticked'],
+  always: ['always asks', 'Asks for your OK every time, even with auto-approve on'],
+};
+
+async function setUpTools() {
+  let data;
+  try { data = await (await fetch('/api/tools')).json(); }
+  catch { return; }
+  const row = (className, text, title) => Object.assign(document.createElement('li'), { className, textContent: text, title: title || '' });
+  const rows = data.problems.map((p) => row('problem', p));
+  const group = (heading, tools) => {
+    if (!tools.length) return;
+    rows.push(row('heading', heading));
+    for (const t of tools) {
+      const li = row('', '', `${t.about}\n${t.source === 'built in' ? 'Built in' : t.source}. ${ASKS[t.approval][1]}.`);
+      const name = Object.assign(document.createElement('span'), { textContent: t.name.replace(/_/g, ' ') });
+      const asks = Object.assign(document.createElement('span'), { className: `asks ${t.approval}`, textContent: ASKS[t.approval][0] });
+      if (t.guarded && t.approval !== 'always') {   // risky uses of it ask whatever the level
+        asks.textContent += ' · risky asks';
+        asks.classList.add('always');
+        li.title += ' Anything risky (deleting, buying, sending, changing settings) always asks first.';
+      }
+      li.append(name, asks);
+      rows.push(li);
+    }
+  };
+  group('Add-ons (plugins folder)', data.tools.filter((t) => t.source !== 'built in'));
+  group('Built in', data.tools.filter((t) => t.source === 'built in'));
+  $('tool-list').replaceChildren(...rows);
+  $('tools').hidden = false;
+}
+
+// ------------------------------------------------------------ models ----
+// Which model plays which part, under the gear: one talks, the other takes
+// over when something has to be done. Each has a provider, a model name and,
+// unless it is Claude, an address and an optional API key. A key typed here is
+// sent once to the server, which keeps it in a file on this PC; it is never
+// sent back, so the box is empty again afterwards.
+const ROLES = {
+  chat: ['Chat', 'The model that talks with you.'],
+  tools: ['Tools', 'The model that takes over when something has to be done or looked up, and that studies pictures.'],
+};
+let modelInfo = null;
+let modelRoles = {};
+
+function modelRole(role) {
+  const el = (tag, props) => Object.assign(document.createElement(tag), props || {});
+  const box = el('fieldset', { title: ROLES[role][1] });
+  box.append(el('legend', { textContent: ROLES[role][0] }));
+  const provider = el('select', { ariaLabel: 'Provider' });
+  for (const p of modelInfo.providers) provider.append(el('option', { value: p.id, textContent: p.label }));
+  const list = el('datalist', { id: `model-names-${role}` });
+  const model = el('input', { type: 'text', spellcheck: false, autocomplete: 'off', ariaLabel: 'Model name' });
+  model.setAttribute('list', list.id);
+  const url = el('input', { type: 'text', spellcheck: false, autocomplete: 'off', ariaLabel: 'Base URL', placeholder: 'http://127.0.0.1:1234/v1' });
+  const key = el('input', { type: 'password', autocomplete: 'new-password', ariaLabel: 'API key' });
+  const vision = el('input', { type: 'checkbox' });
+  const sees = el('label', { title: 'Tick if this model accepts images. Pictures and screenshots are only sent to a model that does.' });
+  sees.append(vision, 'Sees pictures');
+  const test = el('button', { type: 'button', textContent: 'Test', title: 'Save, then ask this model for one word with her tools attached' });
+  const result = el('div', { className: 'result', hidden: true });
+  const own = [el('span', { textContent: 'URL' }), url, el('span', { textContent: 'Key' }), key, sees];  // not for Claude
+  const last = el('div', { className: 'wide' });
+  last.append(sees, test);
+  box.append(el('span', { textContent: 'Provider' }), provider, el('span', { textContent: 'Model' }), model, list,
+    ...own.slice(0, 4), last, result);
+
+  const about = () => modelInfo.providers.find((p) => p.id === provider.value);
+  const arrange = (saved) => {
+    const claude = about().kind === 'claude';
+    for (const node of own) node.hidden = claude;
+    list.replaceChildren(...(claude ? modelInfo.claude_models : []).map((m) => el('option', { value: m })));
+    const local = /^https?:\/\/(127\.0\.0\.1|localhost)[:/]/.test(url.value);
+    key.placeholder = saved?.has_key ? 'saved; leave empty to keep it' : local ? 'not needed for a local server' : 'paste the API key';
+    key.title = `Kept on this PC in ${modelInfo.roles[role].key_file}. It is never shown again, here or to her.`;
+  };
+  const fill = () => {
+    const saved = modelInfo.roles[role];
+    provider.value = saved.provider;
+    model.value = saved.model;
+    url.value = saved.base_url;
+    key.value = '';
+    vision.checked = saved.vision;
+    arrange(saved);
+  };
+  provider.addEventListener('change', () => {
+    const now = about(), presets = modelInfo.providers.map((p) => p.base_url);
+    if (now.id !== 'custom' || presets.includes(url.value.trim())) url.value = now.base_url;
+    vision.checked = now.vision;
+    const wasClaude = model.value.startsWith('claude-');
+    if (now.kind === 'claude' && !wasClaude) model.value = modelInfo.claude_models[role === 'chat' ? 0 : 1];
+    if (now.kind !== 'claude' && wasClaude) model.value = '';
+    // A provider that picks the model itself (Player2) has a fixed label there.
+    if (modelInfo.providers.some((p) => p.model && p.model === model.value)) model.value = '';
+    if (now.model) model.value = now.model;
+    arrange(null);
+    if (!model.value) model.focus();
+  });
+  url.addEventListener('input', () => arrange(null));
+  test.addEventListener('click', async () => {
+    result.hidden = false;
+    result.className = 'result';
+    result.textContent = 'Saving and asking…';
+    if (!await saveModels()) { result.hidden = true; return; }
+    try {
+      const r = await (await fetch('/api/models/test', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ role }),
+      })).json();
+      result.className = `result ${r.ok ? 'ok' : 'bad'}`;
+      result.textContent = r.message || r.error || 'It did not work.';
+    } catch (e) {
+      result.className = 'result bad';
+      result.textContent = `Could not ask: ${e.message}`;
+    }
+  });
+  return {
+    box, fill,
+    read: () => ({
+      provider: provider.value, model: model.value.trim(), base_url: url.value.trim(),
+      vision: vision.checked, ...(key.value.trim() ? { key: key.value.trim() } : {}),
+    }),
+  };
+}
+
+function modelNote(text, bad) {
+  $('model-note').textContent = text;
+  $('model-note').className = bad ? 'bad' : '';
+  $('model-note').hidden = !text;
+}
+
+async function saveModels(reset) {
+  const body = Object.fromEntries(Object.entries(modelRoles).map(([role, r]) => [role, r.read()]));
+  try {
+    const answer = await fetch('/api/models', reset ? { method: 'DELETE' } : {
+      method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body),
+    });
+    const data = await answer.json();
+    if (!answer.ok) { modelNote(data.error || 'That could not be saved.', true); return false; }
+    modelInfo = data;
+    for (const r of Object.values(modelRoles)) r.fill();
+    modelNote(reset ? 'Back to the models in config.json.' : 'Saved. She uses these from her next reply.');
+    refreshUsage();
+    return true;
+  } catch (e) {
+    modelNote(`Could not save: ${e.message}`, true);
+    return false;
+  }
+}
+
+async function setUpModels() {
+  try { modelInfo = await (await fetch('/api/models')).json(); }
+  catch { return; }
+  modelRoles = Object.fromEntries(Object.keys(ROLES).map((role) => [role, modelRole(role)]));
+  $('model-roles').replaceChildren(...Object.values(modelRoles).map((r) => r.box));
+  for (const r of Object.values(modelRoles)) r.fill();
+  $('model-save').addEventListener('click', () => saveModels(false));
+  $('model-reset').addEventListener('click', () => saveModels(true));
+  $('models').hidden = false;
+}
+
+function endSegment() {
+  if (streaming) {
+    const { clean } = parse(raw);
+    if (clean.trim()) speakStreamed(clean, true);
+  }
+  streaming = false; raw = ''; spokenUpTo = 0; gesturesDone = 0;
+}
+
+function onEvent(ev) {
+  switch (ev.type) {
+    case 'delta': {
+      streaming = true;
+      raw += ev.text;
+      const { clean, emotion: e, gestures } = parse(raw);
+      if (e) { setEmotion(e); currentEmotion = e; }
+      for (const g of gestures.slice(gesturesDone)) Avatar.gesture(g);
+      gesturesDone = gestures.length;
+      showCaption(clean);
+      speakStreamed(clean, false);
+      break;
+    }
+    case 'segment_end': endSegment(); break;
+    case 'tool_start': toolCard(ev.id, ev.name, ev.args); setState('working…'); break;
+    case 'approval_request': askApproval(ev.id, ev.reason); break;
+    case 'tool_result': finishTool(ev.id, ev.ok, ev.result); setState('thinking…'); break;
+    case 'images': showShared(ev.images, ev.screens); break;
+    case 'unprompted':               // she is about to speak up by herself: a reminder came due
+      stir();
+      stopSpeaking();
+      endSegment();
+      showCaption('');
+      if (ev.notice) addNote(ev.notice, 'notice', 60000);
+      setBusy(true);
+      break;
+    case 'error': addNote(ev.message); break;
+    case 'mic_toggle': toggleMic(); break;
+    case 'done':
+      endSegment();
+      setBusy(false);
+      refreshUsage();
+      break;
+  }
+}
+
+function refreshState() {
+  shownRest = restLevel();
+  clearTimeout(calmTimer);
+  if (!busy && !speaking && !hearing) {
+    calmTimer = setTimeout(() => { setEmotion('neutral'); if (!streaming) showCaption(''); }, 6000);
+  }
+  $('btn-mic').classList.toggle('on', !!mic);
+  $('btn-mic').classList.toggle('hearing', hearing);
+  $('state').classList.toggle('mic-off', status.stt && !mic);
+  if (hearing) return setState('hearing you…');
+  if (transcribing) return setState('working out what you said…');
+  if (speaking) return setState('speaking');
+  setState(busy ? 'thinking…' : shownRest ? ['', 'dozing off…', 'asleep'][shownRest] : mic ? 'listening' : status.stt ? 'mic off' : 'online');
+}
+
+function setBusy(next) {
+  busy = next;
+  if (!busy) reacting = false;
+  $('btn-send').textContent = busy ? 'Stop' : 'Send';
+  $('btn-send').classList.toggle('stop', busy);
+  refreshState();
+  armIdleTimer();
+}
+
+// Whatever pictures are waiting in the tray go along with the message, typed or
+// spoken. screen: true asks the server to screenshot every monitor instead.
+function sendUser(text, screen = false) {
+  text = text.trim();
+  const images = screen ? [] : attached.map((a) => ({ data: a.data }));
+  if ((!text && !images.length && !screen) || !ws || ws.readyState !== WebSocket.OPEN) return;
+  stir();
+  stopSpeaking();
+  ensureAudio();
+  endSegment();
+  showCaption('');
+  Avatar.gesture('nod');
+  const msg = { type: 'user', text };
+  if (screen) msg.screen = true;
+  else if (images.length) { msg.images = images; attached = []; renderAttachments(); }
+  ws.send(JSON.stringify(msg));
+  setEmotion('thinking');
+  currentEmotion = 'neutral';
+  setBusy(true);
+}
+
+// ------------------------------------------------------------- images ----
+// Show her pictures: drop them anywhere on the window, paste them, or pick
+// files with the picture button. They wait in a tray above the text box and go
+// with your next message. Each is shrunk here first so little is uploaded; the
+// server shrinks again to the size she is actually sent.
+let attached = [];                 // [{ data: 'data:image/jpeg;base64,…' }]
+let maxImages = 6, maxEdge = 1568;
+
+async function shrink(file) {
+  const bitmap = await createImageBitmap(file);
+  const scale = Math.min(1, maxEdge / Math.max(bitmap.width, bitmap.height));
+  const canvas = document.createElement('canvas');
+  canvas.width = Math.round(bitmap.width * scale);
+  canvas.height = Math.round(bitmap.height * scale);
+  const ctx = canvas.getContext('2d');
+  ctx.fillStyle = '#fff';                        // behind transparent pictures
+  ctx.fillRect(0, 0, canvas.width, canvas.height);
+  ctx.drawImage(bitmap, 0, 0, canvas.width, canvas.height);
+  bitmap.close();
+  return canvas.toDataURL('image/jpeg', 0.9);
+}
+
+async function attach(files) {
+  const pictures = [...files].filter((f) => f.type.startsWith('image/'));
+  if (!pictures.length) return false;
+  stir();
+  for (const file of pictures) {
+    if (attached.length >= maxImages) { addNote(`She can take ${maxImages} pictures at a time.`); break; }
+    try { attached.push({ data: await shrink(file) }); }
+    catch { addNote(`Couldn't read ${file.name || 'that picture'}.`); }
+  }
+  renderAttachments();
+  input.focus();
+  return true;
+}
+
+function renderAttachments() {
+  const tray = $('attachments');
+  tray.replaceChildren(...attached.map((a) => {
+    const el = document.createElement('div');
+    el.className = 'attachment';
+    const img = Object.assign(document.createElement('img'), { src: a.data, alt: 'Picture to show her' });
+    const remove = Object.assign(document.createElement('button'), { type: 'button', textContent: '×', title: 'Remove' });
+    remove.setAttribute('aria-label', 'Remove picture');
+    remove.onclick = () => { attached = attached.filter((x) => x !== a); renderAttachments(); };
+    el.append(img, remove);
+    return el;
+  }));
+  tray.hidden = !attached.length;
+}
+
+// What she was just shown, as small thumbnails. Click one to enlarge it.
+function showShared(images, screens) {
+  const el = document.createElement('div');
+  el.className = 'toast shown';
+  const title = document.createElement('div');
+  title.textContent = screens ? `She is looking at your ${images.length > 1 ? `${images.length} screens` : 'screen'}`
+    : `You showed her ${images.length > 1 ? `${images.length} pictures` : 'a picture'}`;
+  const thumbs = document.createElement('div');
+  thumbs.className = 'thumbs';
+  for (const image of images) {
+    const img = Object.assign(document.createElement('img'), { src: image.src, alt: image.label || 'Shared picture', title: image.label || '' });
+    img.onclick = () => img.classList.toggle('big');
+    thumbs.append(img);
+  }
+  el.append(title, thumbs);
+  $('toasts').append(el);
+  dismiss(el, 30000);
+}
+
+function setUpImages() {
+  maxImages = status.max_images || maxImages;
+  maxEdge = status.image_max_edge || maxEdge;
+  $('btn-image').addEventListener('click', () => $('file-image').click());
+  $('file-image').addEventListener('change', (e) => { attach(e.target.files); e.target.value = ''; });
+  $('btn-screen').addEventListener('click', () => {
+    sendUser(input.value, true);
+    input.value = '';
+    input.style.height = 'auto';
+  });
+  document.addEventListener('paste', (e) => {
+    const files = [...(e.clipboardData?.files || [])];
+    if (files.some((f) => f.type.startsWith('image/'))) { e.preventDefault(); attach(files); }
+  });
+  // Dragging a picture over the window, from Explorer or another app.
+  let depth = 0;
+  const carriesFiles = (e) => [...(e.dataTransfer?.types || [])].includes('Files');
+  const hint = (on) => { $('drop-hint').hidden = !on; };
+  window.addEventListener('dragenter', (e) => { if (carriesFiles(e)) { e.preventDefault(); depth++; hint(true); } });
+  window.addEventListener('dragover', (e) => { if (carriesFiles(e)) { e.preventDefault(); e.dataTransfer.dropEffect = 'copy'; } });
+  window.addEventListener('dragleave', (e) => { if (carriesFiles(e) && --depth <= 0) { depth = 0; hint(false); } });
+  window.addEventListener('drop', async (e) => {
+    if (!carriesFiles(e)) return;
+    e.preventDefault();
+    depth = 0; hint(false);
+    if (!(await attach(e.dataTransfer.files))) addNote('She can only look at pictures.');
+  });
+}
+
+function stopEverything() {
+  stopSpeaking();
+  if (busy) ws.send(JSON.stringify({ type: 'stop' }));
+}
+
+// -------------------------------------------------------------- touch ----
+// Pat her head, boop her nose, poke her cheek, tug her hair, poke her. Her body
+// reacts at once in avatar.js. Here she also says something about it, though
+// not every time, and never over herself or you.
+const TOUCH_LINE_GAP_MS = 9000;
+let reacting = false;              // the reply now arriving is to a touch
+let lastTouchLine = -TOUCH_LINE_GAP_MS;
+
+Avatar.onTouch = (kind) => {
+  const now = performance.now();
+  const tooSoon = now - lastTouchLine < TOUCH_LINE_GAP_MS && kind !== 'pester';   // pestering always gets an answer
+  if (!$('opt-touch').checked || tooSoon || busy || speaking || queued || hearing || transcribing) return;
+  if (ws?.readyState !== WebSocket.OPEN) return;
+  lastTouchLine = now;
+  ensureAudio();
+  endSegment();
+  showCaption('');
+  ws.send(JSON.stringify({ type: 'touch', kind }));
+  currentEmotion = 'neutral';
+  reacting = true;
+  setBusy(true);
+};
+
+// ----------------------------------------------------------- backdrop ----
+// The scene behind her: a picture from assets/backgrounds, listed in
+// backgrounds.json there. The switch and the choice are under the gear and are
+// remembered by the server (data/ui.json), not by the browser: the Market Wall
+// window keeps no storage between starts, and this way it and a browser tab
+// show the same scene. The first scene in the list is the one a fresh install
+// shows. ?backdrop=night-sky or ?backdrop=off in the address tries one out
+// without changing what is remembered.
+const BACKDROPS = 'assets/backgrounds/';
+
+async function setUpBackdrop() {
+  const box = $('opt-backdrop'), pick = $('opt-scene');
+  let scenes = [];
+  try { scenes = await (await fetch(`${BACKDROPS}backgrounds.json`, { cache: 'no-store' })).json(); }
+  catch { /* no list: she keeps the plain look */ }
+  if (!Array.isArray(scenes) || !scenes.length) { $('backdrop-row').hidden = true; return; }
+  pick.replaceChildren(...scenes.map((s) => new Option(s.name || s.id, s.id)));
+
+  let kept = {};
+  try { kept = await (await fetch('/api/ui', { cache: 'no-store' })).json(); }
+  catch { /* an older server: the browser's own memory will do */ }
+  const keep = (choice) => fetch('/api/ui', {
+    method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(choice),
+  }).catch(() => {});
+
+  const asked = new URLSearchParams(location.search).get('backdrop');
+  const saved = [asked, kept.scene, localStorage.getItem('opt-scene')].find((id) => scenes.some((s) => s.id === id));
+  if (saved) pick.value = saved;
+  if (asked) box.checked = asked !== 'off';
+  else if (typeof kept.backdrop === 'boolean') box.checked = kept.backdrop;
+
+  const apply = () => {
+    const scene = scenes.find((s) => s.id === pick.value);
+    pick.disabled = !box.checked;
+    if (box.checked) $('backdrop').style.backgroundImage = `url("${BACKDROPS}${encodeURI(scene.file)}")`;
+    $('stage').classList.toggle('has-backdrop', box.checked);
+  };
+  box.addEventListener('change', () => { keep({ backdrop: box.checked }); apply(); });
+  pick.addEventListener('change', () => {
+    localStorage.setItem('opt-scene', pick.value);
+    keep({ scene: pick.value });
+    apply();
+  });
+  apply();
+}
+
+// ------------------------------------------------------ idle chatter ----
+let idleTimer = null;
+function armIdleTimer() {
+  clearTimeout(idleTimer);
+  if (!$('opt-idle').checked || busy) return;
+  idleTimer = setTimeout(() => {
+    // She doesn't talk in her sleep.
+    if (busy || hearing || transcribing || speaking || restLevel() === 2 || document.hidden || ws?.readyState !== WebSocket.OPEN) return armIdleTimer();
+    ws.send(JSON.stringify({ type: 'idle' }));
+    setBusy(true);
+  }, (150 + Math.random() * 210) * 1000);   // every 2.5 to 6 minutes of silence
+}
+
+// -------------------------------------------------------------- setup ----
+function connect() {
+  ws = new WebSocket(`ws://${location.host}/ws`);
+  ws.onopen = () => {
+    ws.send(JSON.stringify({ type: 'settings', auto_approve: $('opt-auto').checked }));
+    setBusy(false);
+    // A restarted server may have a newer page: load it, wherever this one is
+    // showing, so a window that stays open (the Market Wall's) is never left behind.
+    fetch('/api/status').then((r) => r.json()).then((now) => {
+      if (status?.boot && now.boot && now.boot !== status.boot) location.reload();
+    }).catch(() => {});
+  };
+  ws.onmessage = (e) => onEvent(JSON.parse(e.data));
+  ws.onclose = () => {
+    endSegment();
+    busy = false;
+    setState('disconnected, retrying…');
+    setTimeout(connect, 2000);
+  };
+}
+
+async function init() {
+  status = await (await fetch('/api/status')).json();
+  document.title = status.name;
+  $('name').textContent = status.name;
+  input.placeholder = `Talk to ${status.name}…`;
+  tagRe = new RegExp(`\\[(${[...status.emotions, ...(status.gestures || [])].join('|')})\\]\\s*`, 'gi');
+  if (!status.stt) { $('btn-mic').hidden = true; $('opt-mic').closest('label').hidden = true; $('opt-interrupt').closest('label').hidden = true; }
+  // ?sleep=10 in the address makes her drowsy after 10 seconds, to try it out.
+  const sleepSeconds = new URLSearchParams(location.search).get('sleep');
+  sleepAfterMs = sleepSeconds ? Number(sleepSeconds) * 1000 : (status.sleep_after_minutes ?? 3) * 60000;
+  for (const type of ['pointermove', 'pointerdown', 'keydown', 'wheel']) {
+    window.addEventListener(type, stir, { capture: true, passive: true });
+  }
+  setInterval(() => { if (restLevel() !== shownRest) refreshState(); }, 1000);
+  if (!status.tts) addNote('No Fish Audio or OpenAI key found, so she has no voice. See the README.');
+
+  // The defaults are the boxes ticked in index.html: mic, voice and auto-approve
+  // on, interrupting and unprompted chatter off. Anything you tick or untick
+  // afterwards is remembered.
+  if (!localStorage.getItem('defaults-v3')) {
+    localStorage.setItem('opt-auto', '1');
+    localStorage.setItem('defaults-v3', '1');
+  }
+
+  for (const id of ['opt-mic', 'opt-voice', 'opt-auto', 'opt-idle', 'opt-interrupt', 'opt-touch', 'opt-backdrop']) {
+    const box = $(id), saved = localStorage.getItem(id);
+    if (saved !== null) box.checked = saved === '1';
+    if (id === 'opt-mic') continue;          // wired up below, with the mic button
+    box.addEventListener('change', () => {
+      localStorage.setItem(id, box.checked ? '1' : '0');
+      if (id === 'opt-voice') { if (!box.checked) stopSpeaking(); showCaption(''); }
+      if (id === 'opt-auto') ws?.send(JSON.stringify({ type: 'settings', auto_approve: box.checked }));
+      if (id === 'opt-idle') armIdleTimer();
+    });
+  }
+
+  $('composer').addEventListener('submit', (e) => {
+    e.preventDefault();
+    if (busy && !input.value.trim() && !attached.length) return stopEverything();
+    sendUser(input.value);
+    input.value = '';
+    input.style.height = 'auto';
+  });
+  input.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); $('composer').requestSubmit(); }
+  });
+  input.addEventListener('input', () => {
+    input.style.height = 'auto';
+    input.style.height = `${input.scrollHeight}px`;
+    lastTyped = performance.now();
+    armIdleTimer();
+  });
+
+  $('btn-mic').addEventListener('click', () => setMic(!$('opt-mic').checked));
+  $('opt-mic').addEventListener('change', (e) => setMic(e.target.checked));
+  if (status.stt && $('opt-mic').checked) {
+    // Browsers only start audio after a click, so resume on the first one if needed.
+    setMic(true).then(() => {
+      if (audioCtx?.state === 'suspended') {
+        setState('click anywhere to start listening');
+        document.addEventListener('pointerdown', () => { ensureAudio(); refreshState(); }, { once: true });
+      }
+    });
+  }
+  document.addEventListener('keydown', (e) => {
+    if (e.key === 'Escape') { toggleSettings(false); stopEverything(); }
+  });
+
+  const toggleSettings = (open) => {
+    $('settings').hidden = !open;
+    $('btn-settings').classList.toggle('open', open);
+  };
+  $('btn-settings').addEventListener('click', () => toggleSettings($('settings').hidden));
+  document.addEventListener('pointerdown', (e) => {
+    if (!e.target.closest('#settings, #btn-settings')) toggleSettings(false);
+  });
+
+  // Inside the Market Wall's window she covers the stocks; this button hands the window back to them.
+  if (window.parent !== window) {
+    $('btn-wall').hidden = false;
+    $('btn-wall').addEventListener('click', () => window.parent.postMessage('show-wall', '*'));
+  }
+
+  setUpImages();
+  setUpBackdrop();
+  setUpTools();
+  setUpModels();
+  animate();
+  refreshUsage();
+  Avatar.load(status.avatar_model || 'model/hiyori/Hiyori.model3.json')
+    .catch((e) => { console.error(e); addNote(`Avatar failed to load: ${e.message}`); });
+  connect();
+}
+
+init();

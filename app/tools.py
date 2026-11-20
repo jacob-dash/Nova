@@ -1,0 +1,451 @@
+"""Tools the assistant can call to act on the PC and manage her memory."""
+import asyncio
+import json
+import os
+import subprocess
+import time
+from pathlib import Path
+
+from . import models, newsmap, t3, toolkit, web
+
+ROOT = Path(__file__).resolve().parent.parent
+PLUGINS = ROOT / "plugins"   # add-on tools: one .py file each, see toolkit.py
+HOME = Path.home()
+DESKTOP = next(
+    (p for p in (HOME / "OneDrive" / "Desktop", HOME / "Desktop") if p.exists()), HOME
+)
+NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+MAX_OUTPUT = 4000
+
+# Tools that change the machine and therefore need the user's OK first.
+NEEDS_APPROVAL = {"run_powershell", "write_file", "t3_start", "t3_send", "look_at_screen"}
+# Tools whose result includes pictures. The server runs these itself (see
+# Session._run_tools in server.py), since run_tool only returns text.
+IMAGE_TOOLS = {"look_at_screen"}
+
+
+def _fn(name, description, props, required):
+    return {
+        "type": "function",
+        "function": {
+            "name": name,
+            "description": description,
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    k: {"type": t, "description": d} for k, (t, d) in props.items()
+                },
+                "required": required,
+            },
+        },
+    }
+
+
+TOOLS = [
+    _fn(
+        "run_powershell",
+        "Run a PowerShell command on the user's Windows PC and return its output. "
+        "Use for system tasks: files, processes, settings, system info, installs.",
+        {"command": ("string", "The PowerShell command to run")},
+        ["command"],
+    ),
+    _fn(
+        "open",
+        "Open an application, file, folder or website on the user's PC.",
+        {"target": ("string", "App name (e.g. 'spotify'), file/folder path, or URL")},
+        ["target"],
+    ),
+    _fn(
+        "read_file",
+        "Read a text file from the user's PC.",
+        {"path": ("string", "Path to the file")},
+        ["path"],
+    ),
+    _fn(
+        "write_file",
+        "Create or overwrite a text file on the user's PC.",
+        {
+            "path": ("string", "Path to the file"),
+            "content": ("string", "Full text content to write"),
+        },
+        ["path", "content"],
+    ),
+    _fn(
+        "list_directory",
+        "List the files and folders inside a directory.",
+        {"path": ("string", "Path to the directory")},
+        ["path"],
+    ),
+    _fn(
+        "look_at_screen",
+        "Take a screenshot of every one of the user's monitors and look at them. "
+        "Use when the user asks you to look at their screen, screens, monitors or "
+        "desktop, or at something that is on screen right now. The screenshots "
+        "come back in order from the leftmost monitor to the rightmost.",
+        {},
+        [],
+    ),
+    _fn(
+        "remember",
+        "Save a durable fact to long-term memory (things about the user, their "
+        "preferences, people, projects, plans). Saved facts are always visible to you.",
+        {"fact": ("string", "The fact, written as one self-contained sentence")},
+        ["fact"],
+    ),
+    _fn(
+        "forget",
+        "Delete a fact from long-term memory by its id.",
+        {"memory_id": ("integer", "The id shown next to the remembered fact")},
+        ["memory_id"],
+    ),
+    _fn(
+        "search_memory",
+        "Search older conversations with the user for something no longer in view.",
+        {"query": ("string", "Keywords to look for")},
+        ["query"],
+    ),
+    _fn(
+        "t3_projects",
+        "List the coding projects in T3 Code, the app on this PC where AI coding "
+        "agents build and change software for the user.",
+        {},
+        [],
+    ),
+    _fn(
+        "t3_threads",
+        "List the recent threads (agent conversations) in a T3 Code project, with "
+        "their status and ids.",
+        {"project": ("string", "Project name or folder path")},
+        ["project"],
+    ),
+    _fn(
+        "t3_start",
+        "Hand a new piece of work to a coding agent by starting a thread in a T3 "
+        "Code project. Use when the user asks you to put, send or give something to "
+        "T3 Code. Returns at once; the agent keeps working in the background.",
+        {
+            "project": ("string", "Project name or folder path"),
+            "message": ("string", "The full request for the agent, in the user's own terms, with every detail they gave"),
+        },
+        ["project", "message"],
+    ),
+    _fn(
+        "t3_send",
+        "Send a follow-up message to an existing T3 Code thread.",
+        {
+            "thread": ("string", "Thread id, from t3_threads or t3_start"),
+            "message": ("string", "The message for the agent"),
+        },
+        ["thread", "message"],
+    ),
+    _fn(
+        "t3_show",
+        "Look at a T3 Code thread: whether the agent is still running, finished or "
+        "waiting on the user, and its latest messages.",
+        {"thread": ("string", "Thread id, from t3_threads or t3_start")},
+        ["thread"],
+    ),
+    _fn(
+        "newsmap_news",
+        "Look up world news in NewsMap, the live news map on this PC: the events it "
+        "has collected, each with severity, category, place, how well sourced it is "
+        "and a summary. With no query it returns the most severe events of the "
+        "period; with one, the events that mention it, including older ones from "
+        "its archive.",
+        {
+            "query": ("string", "Optional. One or two keywords such as a country, city, person or topic. Leave out for the top news overall"),
+            "hours": ("integer", "Optional. How far back to look, 1 to 72. Defaults to the last 24"),
+        },
+        [],
+    ),
+    _fn(
+        "newsmap_anime_list",
+        "Read the user's anime list from NewsMap (their AniList account): what they "
+        "are watching, planning, have completed, paused or dropped, with episode "
+        "progress, their scores and when the next episode airs. With no arguments "
+        "it returns the count of each kind and the shows being watched now.",
+        {
+            "status": ("string", "Optional. One of: watching, planning, completed, paused, dropped, rewatching"),
+            "query": ("string", "Optional. Part of a title, to look up one show anywhere on the list"),
+        },
+        [],
+    ),
+    _fn(
+        "newsmap_notes",
+        "Read or add to the user's notes in NewsMap, live, with nothing restarted. "
+        "action 'list' returns every note's title and first words, or with a query "
+        "the full text of the notes that mention it. action 'add' saves a new note "
+        "from a title and a body. This is the only right way to add a note: never "
+        "edit NewsMap's files for it and never hand it to a coding agent.",
+        {
+            "action": ("string", "'list' to read notes, 'add' to save a new one"),
+            "title": ("string", "For add: the note's title, one short line"),
+            "body": ("string", "For add: the note's text, in the user's own words"),
+            "query": ("string", "For list, optional: words to find, to read the matching notes in full"),
+        },
+        ["action"],
+    ),
+    _fn(
+        "web_search",
+        "Search the internet and get back the top results, each with its title, "
+        "address and a line of text. Use when the user asks you to look something "
+        "up or find something online and you do not have its exact address. To "
+        "know what a result actually says, read it with read_web_page.",
+        {"query": ("string", "What to search for, as a few plain keywords")},
+        ["query"],
+    ),
+    _fn(
+        "read_web_page",
+        "Read a page on the internet yourself and get its text back: an article, "
+        "documentation, a GitHub repository (its description, file list and "
+        "README), or a file on GitHub. Use when the user gives you a link or asks "
+        "what is on a page. This does not show the page to the user; 'open' does "
+        "that. A long page comes in parts, and the result says how to read on.",
+        {
+            "url": ("string", "The full address of the page, such as https://github.com/owner/repo"),
+            "start": ("integer", "Optional. Character to start from, to read on in a long page. Leave out to start at the top"),
+        },
+        ["url"],
+    ),
+    _fn(
+        "usage_report",
+        "Look up how many tokens you have used and what that is estimated to have "
+        "cost the user, today and in total.",
+        {},
+        [],
+    ),
+]
+BUILT_IN = {t["function"]["name"] for t in TOOLS}
+
+# Add-on tools from the plugins folder join the list here, before anything else
+# reads it. "disabled_tools" in config.json leaves tools out, built in or not.
+try:
+    _settings = json.loads((ROOT / "config.json").read_text(encoding="utf-8-sig"))
+except (OSError, ValueError):
+    _settings = {}
+_disabled = {str(d).lower() for d in _settings.get("disabled_tools") or []}
+toolkit.load(PLUGINS, reserved=BUILT_IN, disabled=_disabled)
+TOOLS = [t for t in TOOLS if t["function"]["name"] not in _disabled]
+TOOLS += [entry.spec for entry in toolkit.registry.values()]
+TOOL_NAMES = {t["function"]["name"] for t in TOOLS}
+
+
+def approval_level(name: str) -> str:
+    """When the user is asked before a tool runs: "safe" never, "ask" unless
+    auto-approve is on, "always" every time. config.json's "tool_approval"
+    ({"tool name": "level"}) overrides what the tool itself declares."""
+    chosen = (_settings.get("tool_approval") or {}).get(name)
+    if chosen in toolkit.LEVELS:
+        return chosen
+    if name in toolkit.registry:
+        return toolkit.registry[name].approval
+    return "ask" if name in NEEDS_APPROVAL else "safe"
+
+
+def catalog():
+    """Every tool she has, for the list under the gear."""
+    return [
+        {
+            "name": t["function"]["name"],
+            "about": t["function"]["description"].split(". ")[0].rstrip(".") + ".",
+            "source": toolkit.registry[t["function"]["name"]].source
+            if t["function"]["name"] in toolkit.registry else "built in",
+            "approval": approval_level(t["function"]["name"]),
+            # Risky calls to this tool ask first whatever the level says.
+            "guarded": bool(getattr(toolkit.registry.get(t["function"]["name"]), "risk", None)),
+        }
+        for t in TOOLS
+    ]
+
+
+_TYPES = {"string": str, "integer": int, "number": (int, float), "boolean": bool}
+
+
+def validate_args(name: str, args) -> str | None:
+    """Check a model-supplied call against the tool's schema before running it.
+    Returns a message for the model, or None when the call is fine."""
+    schema = next(
+        (t["function"]["parameters"] for t in TOOLS if t["function"]["name"] == name), None
+    )
+    if schema is None:
+        return f"Unknown tool '{name}'."
+    if not isinstance(args, dict):
+        return "Invalid arguments: expected a JSON object."
+    for key in schema["required"]:
+        kind = schema["properties"][key]["type"]
+        value = args.get(key)
+        # True and False are ints to Python, but not to a tool that wants a number.
+        if not isinstance(value, _TYPES[kind]) or (isinstance(value, bool) and kind != "boolean"):
+            return f"Invalid arguments: '{key}' is required and must be a{'n' if kind == 'integer' else ''} {kind}."
+    return None
+
+
+def _path(p: str) -> Path:
+    path = Path(os.path.expandvars(os.path.expanduser(str(p))))
+    return path if path.is_absolute() else HOME / path
+
+
+def _clip(text: str) -> str:
+    text = text.strip()
+    if len(text) > MAX_OUTPUT:
+        text = text[:MAX_OUTPUT] + f"\n... (truncated, {len(text)} chars total)"
+    return text
+
+
+async def _powershell(command: str, timeout: float) -> str:
+    proc = await asyncio.create_subprocess_exec(
+        "powershell", "-NoProfile", "-NonInteractive", "-Command",
+        "[Console]::OutputEncoding=[Text.Encoding]::UTF8; " + command,
+        stdin=asyncio.subprocess.DEVNULL,
+        stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.STDOUT,
+        cwd=str(HOME),
+        creationflags=NO_WINDOW,
+    )
+    try:
+        out, _ = await asyncio.wait_for(proc.communicate(), timeout)
+    except (asyncio.TimeoutError, asyncio.CancelledError):
+        proc.kill()
+        raise
+    text = out.decode("utf-8", errors="replace")
+    return _clip(text) or f"(no output, exit code {proc.returncode})"
+
+
+toolkit.ctx.powershell = _powershell  # plugins run PowerShell through the same door
+
+
+async def _open(target: str) -> str:
+    target = target.strip().strip('"')
+    candidate = _path(target)
+    if candidate.exists():
+        os.startfile(candidate)
+        return f"Opened {candidate}"
+    try:
+        os.startfile(target)  # URLs and apps registered with Windows
+        return f"Opened {target}"
+    except OSError:
+        pass
+    # Fall back to the Start menu, which also covers Store apps.
+    listing = await _powershell("Get-StartApps | ConvertTo-Json -Compress", 30)
+    try:
+        apps = json.loads(listing)
+    except ValueError:
+        apps = []
+    if isinstance(apps, dict):
+        apps = [apps]
+    want = target.lower()
+    matches = [a for a in apps if want in a.get("Name", "").lower()]
+    if not matches:
+        return f"Could not find anything called '{target}' to open."
+    best = min(matches, key=lambda a: len(a["Name"]))
+    os.startfile("shell:AppsFolder\\" + best["AppID"])
+    return f"Opened {best['Name']}"
+
+
+def _usage_report(totals: dict, cfg) -> str:
+    def line(label, t):
+        if not t["calls"]:
+            return f"{label}: nothing yet."
+        text = (
+            f"{label}: {t['calls']:,} model calls, {t['input']:,} tokens in "
+            f"({t['cache_read']:,} of them read from cache) and {t['output']:,} out, "
+            f"estimated cost ${t['cost']:.2f}"
+        )
+        if t["unpriced_calls"]:
+            text += f" (not counting {t['unpriced_calls']:,} call(s) to a model with no known price)"
+        if t.get("subscription_calls"):
+            text += (
+                f". Of those, {t['subscription_calls']:,} calls ({t['subscription_tokens']:,} tokens) "
+                "went through the user's Claude subscription, which is a flat fee and not billed "
+                f"per token, so they are not in that cost; at API prices they would have been "
+                f"about ${t['subscription_value']:.2f}"
+            )
+        return text + "."
+
+    total = totals["total"]
+    since = (
+        time.strftime(" since %B %d, %Y", time.localtime(total["since"])) if total["since"] else ""
+    )
+    model = models.describe(cfg)
+    return "\n".join([
+        line("Today", totals["today"]),
+        line(f"All time{since}", total),
+        f"Current model: {model}. Each call is priced at its own model's rate. Costs are estimates from list prices; voice is not included.",
+    ])
+
+
+async def run_tool(name: str, args: dict, memory, cfg) -> str:
+    """Execute a tool and return a text result for the model. Never raises
+    for ordinary failures; the error text goes back to the model instead."""
+    try:
+        if name in toolkit.registry:
+            return _clip(await toolkit.run(name, args))
+        if name == "run_powershell":
+            return await _powershell(args["command"], cfg["command_timeout_seconds"])
+        if name == "open":
+            return await _open(args["target"])
+        if name == "read_file":
+            path = _path(args["path"])
+            if path.suffix.lower() == ".key" and path.resolve().parent == models.KEY_DIR.resolve():
+                return "That file holds an API key. It is not read into the conversation."
+            return _clip(path.read_text(encoding="utf-8", errors="replace"))
+        if name == "write_file":
+            path = _path(args["path"])
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(args["content"], encoding="utf-8")
+            return f"Wrote {len(args['content'])} characters to {path}"
+        if name == "list_directory":
+            path = _path(args["path"])
+            entries = sorted(path.iterdir(), key=lambda e: (e.is_file(), e.name.lower()))
+            lines = [
+                f"[dir]  {e.name}" if e.is_dir() else f"[file] {e.name} ({e.stat().st_size:,} bytes)"
+                for e in entries[:200]
+            ]
+            if len(entries) > 200:
+                lines.append(f"... and {len(entries) - 200} more")
+            return f"{path}\n" + ("\n".join(lines) or "(empty)")
+        if name == "t3_projects":
+            return await t3.list_projects()
+        if name == "t3_threads":
+            return _clip(await t3.list_threads(args["project"]))
+        if name == "t3_start":
+            return await t3.start_thread(args["project"], args["message"], cfg)
+        if name == "t3_send":
+            return await t3.send_to_thread(args["thread"], args["message"])
+        if name == "t3_show":
+            return _clip(await t3.show_thread(args["thread"]))
+        if name == "newsmap_news":
+            return _clip(await newsmap.news(cfg, args.get("query") or "", args.get("hours")))
+        if name == "newsmap_anime_list":
+            return _clip(await newsmap.anime_list(cfg, args.get("status") or "", args.get("query") or ""))
+        if name == "newsmap_notes":
+            return _clip(await newsmap.notes(
+                cfg, args["action"], args.get("title") or "", args.get("body") or "", args.get("query") or ""
+            ))
+        if name == "web_search":
+            return await web.search(args["query"])
+        if name == "read_web_page":
+            return await web.read_page(args["url"], args.get("start"))
+        if name == "usage_report":
+            return _usage_report(memory.usage_totals(), cfg)
+        if name == "remember":
+            return f"Saved as memory #{memory.add_fact(args['fact'])}."
+        if name == "forget":
+            ok = memory.delete_fact(int(args["memory_id"]))
+            return "Forgotten." if ok else "No memory with that id."
+        if name == "search_memory":
+            hits = memory.search(args["query"])
+            if not hits:
+                return "Nothing found in past conversations."
+            return "\n".join(
+                f"[{time.strftime('%Y-%m-%d %H:%M', time.localtime(h['ts']))}] "
+                f"{h['role']}: {h['content'][:400]}"
+                for h in hits
+            )
+        return f"Unknown tool '{name}'."
+    except asyncio.TimeoutError:
+        return "The command timed out and was stopped."
+    except KeyError as e:
+        return f"Missing argument: {e}"
+    except Exception as e:  # reported to the model so it can recover
+        return f"Error: {type(e).__name__}: {e}"
