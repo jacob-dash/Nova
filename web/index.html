@@ -1,0 +1,94 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Companion</title>
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<div id="app">
+  <section id="stage">
+    <!-- The scene behind her, a picture from assets/backgrounds chosen under the gear. -->
+    <div id="backdrop" aria-hidden="true"></div>
+    <div class="sparkles" aria-hidden="true"><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i></div>
+    <canvas id="avatar" aria-hidden="true"></canvas>
+  </section>
+
+  <!-- Only shown inside the Market Wall's window, where it swaps her for the stocks. -->
+  <button type="button" id="btn-wall" title="Show the stocks" aria-label="Show the stocks" hidden>
+    <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 17l6-6 4 4 7-8"/><path d="M15 7h5v5"/></svg>
+  </button>
+  <button type="button" id="btn-settings" title="Settings" aria-label="Settings">
+    <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="3"/><path d="M12.22 2h-.44a2 2 0 0 0-2 2v.18a2 2 0 0 1-1 1.73l-.43.25a2 2 0 0 1-2 0l-.15-.08a2 2 0 0 0-2.73.73l-.22.38a2 2 0 0 0 .73 2.73l.15.1a2 2 0 0 1 1 1.72v.51a2 2 0 0 1-1 1.74l-.15.09a2 2 0 0 0-.73 2.73l.22.38a2 2 0 0 0 2.73.73l.15-.08a2 2 0 0 1 2 0l.43.25a2 2 0 0 1 1 1.73V20a2 2 0 0 0 2 2h.44a2 2 0 0 0 2-2v-.18a2 2 0 0 1 1-1.73l.43-.25a2 2 0 0 1 2 0l.15.08a2 2 0 0 0 2.73-.73l.22-.39a2 2 0 0 0-.73-2.73l-.15-.08a2 2 0 0 1-1-1.74v-.5a2 2 0 0 1 1-1.74l.15-.09a2 2 0 0 0 .73-2.73l-.22-.38a2 2 0 0 0-2.73-.73l-.15.08a2 2 0 0 1-2 0l-.43-.25a2 2 0 0 1-1-1.73V4a2 2 0 0 0-2-2z"/></svg>
+  </button>
+  <div id="settings" hidden>
+    <label title="Keep listening and answer whenever you speak"><input type="checkbox" id="opt-mic" checked> Mic</label>
+    <label title="Let your voice cut her off mid-sentence. Use headphones, or she will interrupt herself."><input type="checkbox" id="opt-interrupt"> Interrupt her by voice</label>
+    <label title="Speak replies aloud"><input type="checkbox" id="opt-voice" checked> Voice</label>
+    <label title="Run commands, write files and start T3 Code work without asking first. Tools marked 'always asks' under Tools still ask."><input type="checkbox" id="opt-auto" checked> Auto-approve actions</label>
+    <label title="Let her start conversations when you go quiet"><input type="checkbox" id="opt-idle"> Unprompted chatter</label>
+    <label title="Let her say something when you pat, boop or poke her. She reacts with her body either way."><input type="checkbox" id="opt-touch" checked> Talk back when touched</label>
+    <div id="backdrop-row" title="The scene behind her. Untick for the plain pastel look.">
+      <label><input type="checkbox" id="opt-backdrop" checked> Background</label>
+      <select id="opt-scene" aria-label="Background scene"></select>
+    </div>
+    <!-- Everything she can do, where it comes from and whether it asks first. Filled in by app.js. -->
+    <details id="tools" hidden>
+      <summary>Tools</summary>
+      <ul id="tool-list"></ul>
+    </details>
+    <!-- Which model talks and which uses the tools. Filled in by app.js; keys go to a local file and never come back. -->
+    <details id="models" hidden>
+      <summary>Models</summary>
+      <div id="model-roles"></div>
+      <div id="model-actions">
+        <button type="button" id="model-save" title="Use these from her next reply on">Save</button>
+        <button type="button" id="model-reset" title="Back to the models in config.json">Reset</button>
+      </div>
+      <p id="model-note" hidden></p>
+    </details>
+    <!-- Running token count and estimated cost, filled in by app.js. -->
+    <dl id="usage" hidden>
+      <dt>Today</dt><dd id="usage-today"></dd>
+      <dt>All time</dt><dd id="usage-total"></dd>
+    </dl>
+  </div>
+
+  <!-- What she is doing (tasks, requests for your OK) and anything that went wrong. -->
+  <div id="toasts" aria-live="polite"></div>
+
+  <!-- Stays empty while she can speak; shows her line only when her voice is off. -->
+  <div id="caption" aria-live="polite"></div>
+
+  <!-- Shown while a picture is dragged over the window. -->
+  <div id="drop-hint" hidden><span>Drop it to show her</span></div>
+
+  <div id="bar">
+    <div id="nameplate"><span id="name">…</span><span id="state">waking up</span></div>
+    <form id="composer">
+      <!-- Pictures waiting to go with your next message. -->
+      <div id="attachments" hidden></div>
+      <button type="button" id="btn-mic" title="Turn hands-free listening on or off (Insert, from any window)" aria-label="Microphone">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="9" y="3" width="6" height="11" rx="3"/><path d="M5 11a7 7 0 0 0 14 0M12 18v3"/></svg>
+      </button>
+      <button type="button" id="btn-image" class="tool-btn" title="Show her a picture (you can also paste one or drop it anywhere)" aria-label="Attach a picture">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="3"/><circle cx="8.5" cy="9.5" r="1.6"/><path d="M21 15l-5-5-9 9"/></svg>
+      </button>
+      <button type="button" id="btn-screen" class="tool-btn" title="Let her look at all your monitors right now" aria-label="Show her your screens">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="2.5" y="4" width="19" height="12" rx="2"/><path d="M8 20h8M12 16v4"/></svg>
+      </button>
+      <input type="file" id="file-image" accept="image/*" multiple hidden>
+      <textarea id="input" rows="1" placeholder="Say something…"></textarea>
+      <button type="submit" id="btn-send">Send</button>
+    </form>
+  </div>
+</div>
+<!-- Live2D runtime: Cubism Core (Live2D Inc.), PixiJS, pixi-live2d-display -->
+<script src="vendor/live2dcubismcore.min.js"></script>
+<script src="vendor/pixi.min.js"></script>
+<script src="vendor/cubism4.min.js"></script>
+<script src="avatar.js"></script>
+<script src="app.js"></script>
+</body>
+</html>

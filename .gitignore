@@ -1,0 +1,35 @@
+# Secrets. config.json holds the Fish Audio key; copy config.example.json to
+# config.json and fill it in. Other keys live in %LOCALAPPDATA%\waifu.
+config.json
+.env
+.env.*
+*.env
+*.key
+*.pem
+*apikey*
+*api_key*
+*api-key*
+*secret*.txt
+*token*.txt
+
+# Personal runtime data: chat memory, CLI session, per-run MCP token, UI state
+data/
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+
+# Generated / local
+*.log
+*.db
+*.sqlite*
+*.wav
+*.mp3
+*.tmp
+*.bak
+.vscode/
+.idea/
+Thumbs.db
+desktop.ini
