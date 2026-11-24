@@ -9,7 +9,6 @@ import webbrowser
 from datetime import datetime
 from pathlib import Path
 
-import anthropic
 import httpx
 import uvicorn
 from fastapi import FastAPI, Request, Response, WebSocket, WebSocketDisconnect
@@ -38,7 +37,7 @@ app = FastAPI()
 
 BOOT = str(time.time())  # a page loaded before this server started reloads itself
 UI_FILE = ROOT / "data" / "ui.json"  # the look chosen under the gear, shared by every window
-UI_KEYS = {"scene": str, "backdrop": bool}
+UI_KEYS = {"scene": str, "backdrop": bool, "voice_volume": int}  # voice_volume: the page's own slider, 0 to 100
 
 ALLOWED_HOSTS = {f"{h}:{CFG['port']}" for h in ("127.0.0.1", "localhost")}
 ALLOWED_ORIGINS = {f"http://{h}" for h in ALLOWED_HOSTS}
@@ -76,14 +75,37 @@ def system_prompt():
         "## Doing things\n"
         "You can act on the PC with your tools. Call a tool only when the user asks "
         "for something that needs one; for ordinary conversation just talk. Never say "
-        "you did something unless a tool actually did it. After a tool finishes, tell "
-        "the user what happened in a sentence, in character. If a tool fails or the "
-        "user declines it, say so honestly.\n"
+        "you did something unless a tool actually did it.\n"
+        "Tools take a moment and the user is listening, so do not leave them in "
+        "silence. In the same reply as the call, before it, say one short line in "
+        "character about what you are about to do, opening with your emotion tag "
+        "and with a gesture if one fits. Example: [happy] [nod] On it, checking "
+        "your calendar. It is spoken while the tool runs. Keep it under ten words, "
+        "vary it, promise nothing about the outcome, and only say it when you "
+        "really are making the call in that reply. Say it once: when one tool "
+        "leads straight to another, make the next call without a new lead-in. "
+        "Saving a memory with remember needs none at all.\n"
+        "After the tools finish, tell the user what happened in a sentence, in "
+        "character. They have already heard your lead-in, so go straight to the "
+        "result: do not repeat it, reword it, or say again that you are on it or "
+        "have checked. If a tool fails or the user declines it, say so honestly.\n"
         "T3 Code is the app where coding agents build software for the user (it built "
         "you). When they ask you to put or send something to T3 Code, start a thread "
-        "with t3_start and pass their request on in full. Agents take minutes, so do "
+        "with t3_start and pass their request on in full. You can also create new "
+        "projects yourself: when they want a new or separate project, or t3_start "
+        "says the project does not exist and they meant a new one, make it with "
+        "t3_create_project (a name, plus a folder path only if they gave one), then "
+        "start the thread in it with t3_start. Tell them you created the project "
+        "and what it is called; never ask them to make one by hand, and never "
+        "create one for work that belongs in a project they already have. Agents "
+        "take minutes, so do "
         "not wait: say it is underway, and use t3_show when they ask how it is going "
-        "or what the agent said. Summarise what you read; never read code aloud.\n"
+        "or what the agent said. Summarise what you read; never read code aloud. "
+        "When they want old or finished threads cleared out of T3 Code, use "
+        "t3_archive: it hides them and deletes nothing. It can go by age (threads "
+        "idle a day or more, in one project or all) and can settle instead of "
+        "archive. For only some threads "
+        "(say, the old tests), find their ids with t3_threads first.\n"
         "NewsMap is the user's live world-news map on this PC. When they ask what is "
         "happening in the world or about a place or topic in the news, look it up "
         "with newsmap_news instead of answering from memory, and when they ask about "
@@ -235,6 +257,30 @@ def ready_cli(delay=0.0):
     task.add_done_callback(_cli_tasks.discard)
 
 
+# ------------------------------------------------------------ claude api ----
+def claude_problem(e):
+    """What to tell the user about an error from the Claude API, or None when
+    it is not one. Told apart by class name, so the SDK is not imported here:
+    it takes seconds to load, and with "backend": "cli" it is only a fallback."""
+    kinds = {c.__name__ for c in type(e).__mro__ if c.__module__.split(".")[0] == "anthropic"}
+    if "AuthenticationError" in kinds:
+        return "The Claude API key was rejected. Check the key file in config.json."
+    if "RateLimitError" in kinds:
+        return "Claude is rate limited. Try again in a moment."
+    if "APIStatusError" in kinds:
+        return f"Claude API error {e.status_code}: {e.message}"
+    if "APIConnectionError" in kinds:
+        return "Can't reach Claude (check your internet)."
+    return None
+
+
+def warm_claude():
+    """Load the Claude SDK in the background while Claude has a role, so that
+    neither starting up nor the first reply that needs the API waits for it."""
+    if models.uses(CFG, "claude"):
+        threading.Thread(target=lambda: __import__("anthropic"), daemon=True).start()
+
+
 # --------------------------------------------------------------- session ----
 class Session:
     def __init__(self, ws: WebSocket):
@@ -242,12 +288,22 @@ class Session:
         self.task = None
         self.pending = {}
         self.auto_approve = True  # the default; the page can switch it off
+        self.remote = None  # set by a client that is not the page: the Discord bridge
 
     async def send(self, **event):
         try:
             await self.ws.send_json(event)
         except Exception:
             pass  # socket already gone
+
+    async def report(self, **event):
+        """Tool activity: sent like anything else, and when the conversation is
+        coming from elsewhere (remote) shown on the open pages too, marked with
+        where it came from, so what she is doing can be seen on the PC."""
+        await self.send(**event)
+        if self.remote:
+            for page in [s for s in sessions if not s.remote]:
+                await page.send(**event, via=self.remote)
 
     async def approve(self, call) -> bool:
         # "safe" tools just run, "ask" ones run unasked while auto-approve is on,
@@ -288,23 +344,12 @@ class Session:
             pass
         except Refused:
             await self.send(type="error", message=f"{CFG['name']} declined to answer that one.")
-        except anthropic.AuthenticationError:
-            await self.send(
-                type="error",
-                message="The Claude API key was rejected. Check the key file in config.json.",
-            )
-        except anthropic.RateLimitError:
-            await self.send(type="error", message="Claude is rate limited. Try again in a moment.")
-        except anthropic.APIStatusError as e:
-            await self.send(type="error", message=f"Claude API error {e.status_code}: {e.message}")
-        except anthropic.APIConnectionError:
-            await self.send(type="error", message="Can't reach Claude (check your internet).")
         except httpx.ConnectError:
             await self.send(type="error", message="Can't reach Ollama (is it running?).")
         except LLMError as e:  # another provider's server, in its own words
             await self.send(type="error", message=str(e))
         except Exception as e:
-            await self.send(type="error", message=f"{type(e).__name__}: {e}")
+            await self.send(type="error", message=claude_problem(e) or f"{type(e).__name__}: {e}")
         finally:
             await self.send(type="done")
             ready_cli()
@@ -320,6 +365,13 @@ class Session:
                 partial.append(text)
                 await self.send(type="delta", text=text)
 
+            async def calling():
+                # She has started writing a tool call. What she said first is
+                # spoken now, while the call is written and the tool runs.
+                if "".join(partial).strip():
+                    await self.send(type="speak_now")
+
+            on_delta.calling = calling
             # Past the round limit she must report back instead of looping on tools.
             allow_tools = tools and not nudge and round_number < MAX_TOOL_ROUNDS
             try:
@@ -371,7 +423,7 @@ class Session:
             results.append((call, text, ok))
 
         for index, call in enumerate(calls):
-            await self.send(type="tool_start", id=call["id"], name=call["name"], args=call["args"])
+            await self.report(type="tool_start", id=call["id"], name=call["name"], args=call["args"])
             shots = None
             try:
                 problem = validate_args(call["name"], call["args"])
@@ -392,10 +444,10 @@ class Session:
             except asyncio.CancelledError:
                 for rest in calls[index:]:
                     record(rest, "Cancelled by the user before it finished.", False)
-                await self.send(type="tool_result", id=call["id"], ok=False, result="Cancelled.")
+                await self.report(type="tool_result", id=call["id"], ok=False, result="Cancelled.")
                 raise
             record(call, text, ok, shots)
-            await self.send(type="tool_result", id=call["id"], ok=ok, result=text)
+            await self.report(type="tool_result", id=call["id"], ok=ok, result=text)
         return results, pictures
 
 
@@ -406,7 +458,10 @@ async def speak_up(note, notice=None) -> bool:
     """Have her say something nobody asked for, such as a reminder that has come
     due. note is what she is told (it is never stored; her answer is). notice is
     shown on the page as well, in case her voice is off. Returns False when no
-    page is open or she is in the middle of a reply, so the caller can retry."""
+    page is open or she is in the middle of a reply, so the caller can retry.
+    The newest session is the Discord bridge while she is in a call, and that is
+    meant: the bridge hangs up its socket afterwards so that reminders go back
+    to the page (see discord/bridge.mjs). Do not narrow this to pages only."""
     session = sessions[-1] if sessions else None
     if not session or turn_lock.locked() or (session.task and not session.task.done()):
         return False
@@ -417,16 +472,34 @@ async def speak_up(note, notice=None) -> bool:
 
 async def tell_page(**event) -> bool:
     """Pass an event from a plugin to the open page (the newest, should there be
-    two), such as the mic key being pressed. False when no page is open."""
-    if not sessions:
+    two), such as the mic key being pressed. False when no page is open. A
+    remote client (the Discord bridge) is not a page and is passed over."""
+    pages = [s for s in sessions if not s.remote]
+    if not pages:
         return False
-    await sessions[-1].send(**event)
+    await pages[-1].send(**event)
     return True
 
 
 toolkit.ctx.cfg, toolkit.ctx.memory = CFG, memory
 toolkit.ctx.data_dir, toolkit.ctx.say = ROOT / "data", speak_up
 toolkit.ctx.tell_page = tell_page
+
+
+async def stop_all():
+    """Shut her up, now: every page and remote client (the Discord bridge) drops
+    the speech it is playing or has queued, and whatever reply is under way is
+    cancelled, as the Stop button does. For the stop key (plugins/hotkeys.py)."""
+    everyone = list(sessions)
+    for session in everyone:    # the sound goes first; ending the turn can take a moment
+        await session.send(type="stop_all")
+    for session in everyone:
+        await session.cancel()
+        # Again, for anything she got out between the first one and the turn ending.
+        await session.send(type="stop_all")
+
+
+toolkit.ctx.stop_all = stop_all
 
 IDLE_NUDGE = (
     "(The user has been quiet for a while. Say something unprompted to them: a stray "
@@ -489,6 +562,8 @@ async def websocket(ws: WebSocket):
             elif kind == "idle":
                 if not (session.task and not session.task.done()) and not turn_lock.locked():
                     session.task = asyncio.create_task(session.run_turn(nudge=IDLE_NUDGE))
+                else:
+                    await session.send(type="done")  # the page is waiting on a reply
             elif kind == "touch":
                 # A quick spoken reaction: saved like anything else the user does, no tools.
                 free = not (session.task and not session.task.done()) and not turn_lock.locked()
@@ -506,6 +581,10 @@ async def websocket(ws: WebSocket):
                 await session.cancel()
             elif kind == "settings":
                 session.auto_approve = bool(msg.get("auto_approve"))
+            elif kind == "remote":
+                # Not the page: a client speaking for the user from somewhere
+                # else, such as the Discord bridge (see Session.report).
+                session.remote = str(msg.get("name") or "remote")[:40]
     except WebSocketDisconnect:
         pass
     finally:
@@ -600,6 +679,7 @@ def models_changed():
     """The roles were just changed. The Claude CLI process, if Claude still has
     a role, is put on the new chat model (it changes model without restarting);
     otherwise it is let go. A local Ollama is started if it is now needed."""
+    warm_claude()
     if cli.enabled(CFG):
         ready_cli()
     else:
@@ -785,6 +865,7 @@ def main():
     if models.uses(CFG, "ollama"):
         ensure_ollama()
     threading.Thread(target=voice.warm_up, daemon=True).start()
+    warm_claude()
     url = f"http://{CFG['host']}:{CFG['port']}"
     print(f"{CFG['name']} is waking up at {url}")
     added = [t for t in catalog() if t["source"] != "built in"]

@@ -26,6 +26,11 @@
     <label title="Keep listening and answer whenever you speak"><input type="checkbox" id="opt-mic" checked> Mic</label>
     <label title="Let your voice cut her off mid-sentence. Use headphones, or she will interrupt herself."><input type="checkbox" id="opt-interrupt"> Interrupt her by voice</label>
     <label title="Speak replies aloud"><input type="checkbox" id="opt-voice" checked> Voice</label>
+    <div id="volume-row" title="How loud her voice is here. Changes nothing else: not the PC's volume, not other programs, not what she sends to Discord.">
+      <label for="opt-volume">Voice volume</label>
+      <input type="range" id="opt-volume" min="0" max="100" step="5" value="100">
+      <span id="opt-volume-value">100%</span>
+    </div>
     <label title="Run commands, write files and start T3 Code work without asking first. Tools marked 'always asks' under Tools still ask."><input type="checkbox" id="opt-auto" checked> Auto-approve actions</label>
     <label title="Let her start conversations when you go quiet"><input type="checkbox" id="opt-idle"> Unprompted chatter</label>
     <label title="Let her say something when you pat, boop or poke her. She reacts with her body either way."><input type="checkbox" id="opt-touch" checked> Talk back when touched</label>
@@ -69,7 +74,7 @@
     <form id="composer">
       <!-- Pictures waiting to go with your next message. -->
       <div id="attachments" hidden></div>
-      <button type="button" id="btn-mic" title="Turn hands-free listening on or off (Insert, from any window)" aria-label="Microphone">
+      <button type="button" id="btn-mic" title="Turn hands-free listening on or off (Mouse Button 5, from any window)" aria-label="Microphone">
         <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="9" y="3" width="6" height="11" rx="3"/><path d="M5 11a7 7 0 0 0 14 0M12 18v3"/></svg>
       </button>
       <button type="button" id="btn-image" class="tool-btn" title="Show her a picture (you can also paste one or drop it anywhere)" aria-label="Attach a picture">
@@ -80,7 +85,10 @@
       </button>
       <input type="file" id="file-image" accept="image/*" multiple hidden>
       <textarea id="input" rows="1" placeholder="Say something…"></textarea>
-      <button type="submit" id="btn-send">Send</button>
+      <button type="submit" id="btn-send" title="Send" aria-label="Send">
+        <svg class="icon-send" viewBox="0 0 24 24" aria-hidden="true"><path d="M21 3L10 14M21 3l-7 18-4-7-7-4z"/></svg>
+        <svg class="icon-stop" viewBox="0 0 24 24" aria-hidden="true"><rect x="6" y="6" width="12" height="12" rx="2"/></svg>
+      </button>
     </form>
   </div>
 </div>

@@ -62,13 +62,25 @@ class CliError(RuntimeError):
 
 
 # --------------------------------------------------------------- process ----
+_found = {"path": None, "looked": None}   # the last search of PATH for the CLI, and when
+LOOK_AGAIN_SECONDS = 30
+
+
 def _exe(cfg):
-    path = (
-        cfg.get("claude_cli")
-        or shutil.which("claude")
-        or str(Path.home() / ".local" / "bin" / "claude.exe")
-    )
-    return path if Path(path).is_file() else None
+    """Where the CLI is, or None. This is asked several times a turn (usable,
+    billing) and searching PATH costs milliseconds each time, so the answer is
+    kept: a path for as long as the file is there, a miss for half a minute."""
+    path = cfg.get("claude_cli")
+    if path:
+        return path if Path(path).is_file() else None
+    path, now = _found["path"], time.monotonic()
+    if path and Path(path).is_file():
+        return path
+    if not path and _found["looked"] is not None and now - _found["looked"] < LOOK_AGAIN_SECONDS:
+        return None
+    path = shutil.which("claude") or str(Path.home() / ".local" / "bin" / "claude.exe")
+    _found["path"], _found["looked"] = (path if Path(path).is_file() else None), now
+    return _found["path"]
 
 
 def _env():
@@ -635,6 +647,7 @@ class CliTurn:
                 _debug(self.cfg, "block", block.get("type"))
                 if block.get("type") == "tool_use":
                     self.blocks[ev["index"]] = {"id": block["id"], "name": block["name"], "json": ""}
+                    await llm.calling(on_delta)  # her lead-in is complete: it can be spoken now
             elif what == "content_block_delta":
                 delta = ev["delta"]
                 if delta.get("type") == "text_delta" and delta.get("text"):

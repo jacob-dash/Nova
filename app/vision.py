@@ -19,8 +19,8 @@ Image.MAX_IMAGE_PIXELS = 80_000_000
 
 
 def _jpeg(img, edge, quality) -> str:
-    img = img.copy()
-    img.thumbnail((edge, edge), Image.LANCZOS)   # only ever shrinks
+    """img, shrunk in place to fit edge (it only ever shrinks), as a base64 JPEG."""
+    img.thumbnail((edge, edge), Image.LANCZOS)
     out = io.BytesIO()
     img.save(out, "JPEG", quality=quality, optimize=True)
     return base64.b64encode(out.getvalue()).decode("ascii")
@@ -36,9 +36,12 @@ def _pack(img, cfg, label="") -> dict:
         img = flat
     else:
         img = img.convert("RGB")
+    # img is a copy of our own by now. It is shrunk once, to the model's size,
+    # and the thumbnail is made from that instead of from the full picture again.
+    data = _jpeg(img, int(cfg.get("image_max_edge") or MAX_EDGE), 85)
     return {
         "media_type": "image/jpeg",
-        "data": _jpeg(img, int(cfg.get("image_max_edge") or MAX_EDGE), 85),
+        "data": data,
         "label": label,
         "thumb": "data:image/jpeg;base64," + _jpeg(img, THUMB_EDGE, 70),
     }

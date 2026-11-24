@@ -1,0 +1,11 @@
+# The token and settings live in %LOCALAPPDATA%\waifu\discord.env and the
+# packages in %LOCALAPPDATA%\waifu\discord-bridge. Should a copy of either ever
+# land here, it still must not be committed.
+discord.env
+.env
+*.env
+node_modules/
+cuda/
+*.log
+*.pid
+package-lock.json

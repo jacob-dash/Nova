@@ -51,6 +51,8 @@ ctx gives a plugin what it needs from Nova:
     ctx.tell_page    await ctx.tell_page(type="...", **more) -> bool. Sends an
                      event to her open page, for app.js to act on (see
                      plugins/hotkeys.py). False when no page is open.
+    ctx.stop_all     await ctx.stop_all(). Cuts her off: speech stops on the page
+                     and in a Discord call, and the reply under way is cancelled.
     ctx.last_heard   time.time() of the user's last message to her (0 if none
                      since she started), for plugins that care whether they
                      are around
@@ -78,9 +80,13 @@ async def _no_page(**event):
     return False
 
 
+async def _nothing_to_stop():
+    return None
+
+
 ctx = SimpleNamespace(
     cfg={}, data_dir=None, memory=None, powershell=None, say=_nobody_listening,
-    tell_page=_no_page, last_heard=0.0,
+    tell_page=_no_page, stop_all=_nothing_to_stop, last_heard=0.0,
 )
 
 registry = {}     # tool name -> SimpleNamespace(spec, handler, approval, source)

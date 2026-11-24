@@ -8,8 +8,8 @@ addressed to LibreWolf by name instead of to whatever Windows picks.
                  here LibreWolf's own media session is told to play or pause,
                  so the Stream Wall never gets it by mistake. No window is
                  focused and no key is typed into the page.
-  mute / unmute  LibreWolf's entry in the Windows volume mixer, as the Page Up
-                 hotkey does (pycaw). Only the browser goes quiet; Nova's voice
+  mute / unmute  LibreWolf's entry in the Windows volume mixer, as the Mouse
+                 Button 4 helper does (pycaw). Only the browser goes quiet; Nova's voice
                  and everything else keep their sound.
 
 The Stream Wall (the grid of live streams on the right monitor) is muted and
