@@ -1,0 +1,52 @@
+@echo off
+rem Starts Nova's Discord bridge (optional; Nova herself must already be running).
+rem Its packages, log and settings file live in %LOCALAPPDATA%\waifu, outside
+rem OneDrive and outside the repository.  run.bat --selftest  films a test clip
+rem without signing in to Discord.
+setlocal
+set "HOME_DIR=%LOCALAPPDATA%\waifu"
+set "DEPS=%HOME_DIR%\discord-bridge"
+if not exist "%DEPS%" mkdir "%DEPS%"
+fc /b "%~dp0package.json" "%DEPS%\package.json" >nul 2>&1
+if errorlevel 1 goto install
+if not exist "%DEPS%\node_modules" goto install
+goto speech
+
+:install
+copy /y "%~dp0package.json" "%DEPS%\package.json" >nul
+pushd "%DEPS%"
+call npm install --no-fund --no-audit
+if errorlevel 1 (popd & del "%DEPS%\package.json" & pause & exit /b 1)
+popd
+
+:speech
+rem Fast speech recognition (stt.py) needs NVIDIA's math libraries: about 1.8 GB,
+rem fetched once, only on a PC with an NVIDIA card. Without them the bridge
+rem uses Nova's own, slower recognition.
+if exist "%DEPS%\cuda" goto settings
+where nvidia-smi >nul 2>&1 || goto settings
+if not exist "%HOME_DIR%\venv\Scripts\python.exe" goto settings
+echo Fetching the libraries for fast speech recognition (once, about 1.8 GB)...
+"%HOME_DIR%\venv\Scripts\python.exe" -m pip install --quiet --disable-pip-version-check --no-deps --target "%DEPS%\cuda" nvidia-cublas-cu12 "nvidia-cudnn-cu12>=9,<10"
+if errorlevel 1 (rmdir /s /q "%DEPS%\cuda" 2>nul & echo That failed; carrying on without it.)
+
+:settings
+rem The voice check (speaker.py: answer only the owner's voice) needs a small
+rem package and a 26 MB model, fetched once. Without them it cannot run.
+if exist "%DEPS%\voice\wespeaker_en_voxceleb_resnet34_LM.onnx" if exist "%DEPS%\voice\sherpa_onnx" goto env
+if not exist "%HOME_DIR%\venv\Scripts\python.exe" goto env
+echo Fetching the voice check (once, about 60 MB)...
+"%HOME_DIR%\venv\Scripts\python.exe" -m pip install --quiet --disable-pip-version-check --no-deps --target "%DEPS%\voice" sherpa-onnx sherpa-onnx-core
+if errorlevel 1 echo That failed; carrying on without it.
+curl -sSfL -o "%DEPS%\voice\wespeaker_en_voxceleb_resnet34_LM.onnx" "https://github.com/k2-fsa/sherpa-onnx/releases/download/speaker-recongition-models/wespeaker_en_voxceleb_resnet34_LM.onnx"
+if errorlevel 1 (del "%DEPS%\voice\wespeaker_en_voxceleb_resnet34_LM.onnx" 2>nul & echo Could not fetch the voice model; carrying on without it.)
+
+:env
+if not exist "%HOME_DIR%\discord.env" (
+    copy "%~dp0discord.env.example" "%HOME_DIR%\discord.env" >nul
+    echo Created %HOME_DIR%\discord.env - fill it in, then run this again.
+    notepad "%HOME_DIR%\discord.env"
+    exit /b 0
+)
+node "%~dp0bridge.mjs" %*
+if errorlevel 1 pause

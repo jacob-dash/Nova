@@ -17,14 +17,24 @@ after that it opens http://127.0.0.1:8777 in your browser.
   doesn't hear herself. Tick **Interrupt her** to cut her off by speaking,
   which needs headphones. You can always type instead, and **Esc** or the Stop
   button cuts her off.
-- **Mic key**: **Insert** switches her listening off and on again from any
-  window, without clicking on her. Her page shows which it is: a short "Mic
+- **Mic key**: **Mouse Button 5** switches her listening off and on again from
+  any window, without clicking on her. Her page shows which it is: a short "Mic
   on" / "Mic off" note, the mic button (green when on), and the line under her
-  name ("listening", or "mic off" in red). While she runs, Insert goes to her
-  alone and no longer reaches other programs; Shift+Insert, Ctrl+Insert and
-  the like are untouched. `"listen_hotkey"` in `config.json` picks another key
+  name ("listening", or "mic off" in red). Nova herself listens for F24, a
+  key no keyboard has, so no keyboard key is taken (it used to be Insert, an
+  ordinary key again). `"listen_hotkey"` in `config.json` picks another key
   (`"f9"`, `"ctrl+alt+m"`), and `""` switches the key off. It lives in
-  `plugins/hotkeys.py`.
+  `plugins/hotkeys.py`. (Mouse Button 5 presses F24 for you: a
+  desktop helper outside this project, `nova_mic_button.py` in the Pepsi
+  folder. If you change the mic key, change `NOVA_KEY` there to match.)
+- **Stop key**: none by default. Name a key as `"stop_hotkey"` in
+  `config.json` (`"f9"`, `"ctrl+alt+s"`) and it cuts her off at once from any
+  window, as the Stop button does: her voice stops (what is playing and what
+  was queued, on her page and in a Discord call) and the reply she was still
+  writing is cancelled. While she runs, that key goes to her alone. It used to
+  be Page Down; Page Up and Page Down are ordinary keys now, hooked by
+  nothing. (On this PC Mouse Button 4 mutes LibreWolf instead of Page Up:
+  `librewolf_mute.pyw` in the home folder, outside this project.)
 - **Tasks**: ask in plain words ("open Spotify", "how much disk space is
   left?", "make a notes file on my desktop"). What she is doing shows as a
   small card at the top left. Actions run without asking by default; untick
@@ -33,9 +43,26 @@ after that it opens http://127.0.0.1:8777 in your browser.
 - **T3 Code**: she can hand work to T3 Code's coding agents and check on it:
   "put this in T3 Code: add a dark mode to NewsMap", "how's that going?",
   "what did the agent say?". She can list projects and threads, start a
-  thread, send follow-ups and read the latest messages. New threads use the
+  thread, send follow-ups and read the latest messages. She can also create
+  a new project herself ("start a new project called CustomRemote and build
+  …"): it gets an empty folder in `~/.t3/projects/<name>`, or the folder you
+  name, and is added to T3 Code. New threads use the
   project's default model, or `t3_provider` / `t3_model` from `config.json`
-  when a project has none.
+  when a project has none. She can also tidy up: "archive the finished
+  threads in the nova project" hides every finished thread (ones still
+  working or waiting on you are left alone), and "archive the old test
+  threads" hides just those. She can go by age too: "archive the threads
+  nobody has touched for a day", in one project or all of them, takes only
+  finished threads idle for 24 hours (or the hours you say), and "settle"
+  instead of "archive" moves them to T3 Code's Settled group rather than
+  hiding them. Archiving deletes nothing; restore a thread
+  from the archived list in T3 Code. The first time, T3 Code asks you to
+  approve Nova on a page that opens in your browser: choose *Full access*
+  (T3 Code will not let a lower level touch threads that run with full
+  access) and paste the pairing code she left on your clipboard if it asks
+  for one. That approval lasts 30 days and is kept in
+  `%LOCALAPPDATA%\waifu\t3-mcp.key`. T3 Code offers outside apps no way to
+  delete a thread, so she cannot.
 - **NewsMap**: she can read the news map and your anime list: "what's going
   on in the world?", "anything new about Taiwan?", "what am I watching?",
   "when does the next episode of Frieren air?". It is read-only. News comes
@@ -83,7 +110,7 @@ file there when she starts; nothing in `app/` changes. They come with:
 | Tool | File | What it does | Asks first? |
 | --- | --- | --- | --- |
 | `set_reminder`, `list_reminders`, `cancel_reminder` | `reminders.py` | "Remind me in 20 minutes to…", "every day at 9…". She speaks up when one is due, and a note shows on her page. Kept in `data/reminders.json`; one that came due while she was off is delivered, marked late, once her page is open again. Nothing is announced to an empty desk: after 30 minutes without keyboard, mouse or a word to her (`reminder_away_minutes` in `config.json`; `0` turns this off) due reminders are held and delivered together when you are back | no |
-| `media_control` | `media.py` | Pause or play the video in LibreWolf and mute or unmute the browser's sound (only the browser's; she keeps her voice), plus what is playing and browser volume. Uses the same two routes as the Pause and Page Up hotkeys, addressed to LibreWolf. Also mutes or unmutes the Stream Wall. Plays nothing itself and cannot pick a video | no |
+| `media_control` | `media.py` | Pause or play the video in LibreWolf and mute or unmute the browser's sound (only the browser's; she keeps her voice), plus what is playing and browser volume. Uses the same two routes as the Pause key and the Mouse Button 4 mute helper, addressed to LibreWolf. Also mutes or unmutes the Stream Wall. Plays nothing itself and cannot pick a video | no |
 | `market_wall` | `market_wall.py` | "How's the market looking?" Reads the Market Wall's live numbers from its local server (`localhost:8792`, GET only): futures and macro strip, breadth, sectors, your watchlist, the day's movers, or one symbol over a longer range. Read-only; the wall has to be running | no |
 | `stream_wall` | `stream_wall.py` | What is on the Stream Wall: each stream's title, channel and place, which one has sound, the topics it follows. Read from its local server (`localhost:8791`, GET only). Read-only | no |
 | `messenger_dock` | `messenger_dock.py` | `status`: which tab the dock is showing and which accounts it has. `look`: a picture of the dock window, so she can read the conversation on screen. Read-only; never the password vault, never login data | `look` always asks |
@@ -94,6 +121,7 @@ file there when she starts; nothing in `app/` changes. They come with:
 | `check_calendar` | `mailspring.py` | Upcoming events, read from Mailspring's database on this PC. Read-only | unless auto-approve is on |
 | `check_email` | `mailspring.py` | Newest inbox mail (sender, subject, first line) or a search, read from Mailspring's database. Read-only: no sending, no full messages | always |
 | `read_clipboard` | `clipboard.py` | The text or file names you last copied | always |
+| `generate_image` | `image_gen.py` | "Draw me…", "make a picture of…". Makes a picture and saves it in `%LOCALAPPDATA%\waifu\images`. First through the Codex program T3 Code keeps, on its ChatGPT sign-in: no API key and no API bill (it counts against the ChatGPT plan), about 20 seconds, run read-only and without your Codex settings or plugins. When Codex is missing, signed out or makes nothing, or when `image_via` in `config.json` is `"api"`, through OpenAI's Images API with a key (`gpt-image-2.6-sunburst` unless `image_model` says otherwise; `image_quality` is `medium`; billed per picture). Asked through the Discord bridge, the picture is posted there as an attachment; `!image WHAT` in Discord does the same without the language model. The key is one line in `%LOCALAPPDATA%\waifu\openai-image.key` (without that file, `openai.key` beside it is used). No more than `image_hourly_limit` (30) are made in an hour | no |
 
 **Seeing what she has.** *Tools* under the gear lists every tool, the file it
 comes from (hover) and whether it asks first. The add-ons are also printed in
@@ -120,8 +148,7 @@ This reads window titles, so it is a tripwire rather than a guarantee: a "Buy"
 button on a page whose title gives no hint is caught only by her own
 declaration. Stop or Esc on her page halts her mid-task. The lists are
 `SENSITIVE` in `plugins/_win.py`. Keys your own hotkey helpers have claimed
-(Delete, Home, End, Page Up, Page Down, Pause, Scroll Lock) and her own mic key
-(Insert) are refused, since pressing them would fire the helpers; `computer_reserved_keys` in `config.json`
+(Delete, Home, End, Pause, Scroll Lock) are refused, since pressing them would fire the helpers; `computer_reserved_keys` in `config.json`
 changes the list.
 
 To change a level or switch tools off, add to `config.json` and restart:

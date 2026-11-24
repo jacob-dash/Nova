@@ -18,7 +18,9 @@ NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 MAX_OUTPUT = 4000
 
 # Tools that change the machine and therefore need the user's OK first.
-NEEDS_APPROVAL = {"run_powershell", "write_file", "t3_start", "t3_send", "look_at_screen"}
+NEEDS_APPROVAL = {
+    "run_powershell", "write_file", "t3_create_project", "t3_start", "t3_send", "t3_archive", "look_at_screen",
+}
 # Tools whose result includes pictures. The server runs these itself (see
 # Session._run_tools in server.py), since run_tool only returns text.
 IMAGE_TOOLS = {"look_at_screen"}
@@ -112,6 +114,18 @@ TOOLS = [
         [],
     ),
     _fn(
+        "t3_create_project",
+        "Create a new, empty project in T3 Code, so work can be started in it "
+        "with t3_start. Use when the user wants a new or separate project for "
+        "something, rather than a change to a project that already exists. It "
+        "makes the folder if needed and adds it to T3 Code under the name.",
+        {
+            "name": ("string", "The project's name as the user would say it, such as CustomRemote"),
+            "path": ("string", "Optional. Full path of the folder to use, when the user names one. Leave out to put it in T3 Code's own projects folder"),
+        },
+        ["name"],
+    ),
+    _fn(
         "t3_threads",
         "List the recent threads (agent conversations) in a T3 Code project, with "
         "their status and ids.",
@@ -144,6 +158,28 @@ TOOLS = [
         "waiting on the user, and its latest messages.",
         {"thread": ("string", "Thread id, from t3_threads or t3_start")},
         ["thread"],
+    ),
+    _fn(
+        "t3_archive",
+        "Tidy up T3 Code by archiving threads, which takes them out of the thread "
+        "list. Nothing is deleted and the user can restore them in T3 Code. Give "
+        "a project to archive every finished thread in it (ones still working or "
+        "waiting on the user are left alone), or give thread ids to archive just "
+        "those. To clear out only old threads, set idle_hours: then only finished "
+        "threads with no activity for that long are taken (the user counts a "
+        "thread untouched for a day, 24 hours, as settled). Use project 'all' to "
+        "sweep every project at once; that always goes by age, 24 hours unless "
+        "you give idle_hours. When the user wants threads settled, or put under "
+        "Settled, rather than archived, set settle: they move to T3 Code's "
+        "Settled group and stay in the app. You cannot delete threads.",
+        {
+            "project": ("string", "Project name or folder path, or 'all' for every project"),
+            "threads": ("string", "Instead of a project: the thread ids to archive, separated by commas"),
+            "idle_hours": ("number", "Only take threads with no activity for at least this many hours. "
+                                     "Default: 24 for project 'all' or settle, otherwise every finished thread"),
+            "settle": ("boolean", "Move the threads to T3 Code's Settled group instead of archiving them"),
+        },
+        [],
     ),
     _fn(
         "newsmap_news",
@@ -228,6 +264,7 @@ toolkit.load(PLUGINS, reserved=BUILT_IN, disabled=_disabled)
 TOOLS = [t for t in TOOLS if t["function"]["name"] not in _disabled]
 TOOLS += [entry.spec for entry in toolkit.registry.values()]
 TOOL_NAMES = {t["function"]["name"] for t in TOOLS}
+_SCHEMAS = {t["function"]["name"]: t["function"]["parameters"] for t in TOOLS}
 
 
 def approval_level(name: str) -> str:
@@ -264,9 +301,7 @@ _TYPES = {"string": str, "integer": int, "number": (int, float), "boolean": bool
 def validate_args(name: str, args) -> str | None:
     """Check a model-supplied call against the tool's schema before running it.
     Returns a message for the model, or None when the call is fine."""
-    schema = next(
-        (t["function"]["parameters"] for t in TOOLS if t["function"]["name"] == name), None
-    )
+    schema = _SCHEMAS.get(name)
     if schema is None:
         return f"Unknown tool '{name}'."
     if not isinstance(args, dict):
@@ -342,6 +377,29 @@ async def _open(target: str) -> str:
     return f"Opened {best['Name']}"
 
 
+# The file tools run in a worker thread: a big file, a long folder or a slow
+# drive must not hold up her voice and everything else on the event loop.
+def _read_file(path: Path) -> str:
+    return _clip(path.read_text(encoding="utf-8", errors="replace"))
+
+
+def _write_file(path: Path, content: str) -> str:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(content, encoding="utf-8")
+    return f"Wrote {len(content)} characters to {path}"
+
+
+def _list_directory(path: Path) -> str:
+    entries = sorted(path.iterdir(), key=lambda e: (e.is_file(), e.name.lower()))
+    lines = [
+        f"[dir]  {e.name}" if e.is_dir() else f"[file] {e.name} ({e.stat().st_size:,} bytes)"
+        for e in entries[:200]
+    ]
+    if len(entries) > 200:
+        lines.append(f"... and {len(entries) - 200} more")
+    return f"{path}\n" + ("\n".join(lines) or "(empty)")
+
+
 def _usage_report(totals: dict, cfg) -> str:
     def line(label, t):
         if not t["calls"]:
@@ -388,24 +446,15 @@ async def run_tool(name: str, args: dict, memory, cfg) -> str:
             path = _path(args["path"])
             if path.suffix.lower() == ".key" and path.resolve().parent == models.KEY_DIR.resolve():
                 return "That file holds an API key. It is not read into the conversation."
-            return _clip(path.read_text(encoding="utf-8", errors="replace"))
+            return await asyncio.to_thread(_read_file, path)
         if name == "write_file":
-            path = _path(args["path"])
-            path.parent.mkdir(parents=True, exist_ok=True)
-            path.write_text(args["content"], encoding="utf-8")
-            return f"Wrote {len(args['content'])} characters to {path}"
+            return await asyncio.to_thread(_write_file, _path(args["path"]), args["content"])
         if name == "list_directory":
-            path = _path(args["path"])
-            entries = sorted(path.iterdir(), key=lambda e: (e.is_file(), e.name.lower()))
-            lines = [
-                f"[dir]  {e.name}" if e.is_dir() else f"[file] {e.name} ({e.stat().st_size:,} bytes)"
-                for e in entries[:200]
-            ]
-            if len(entries) > 200:
-                lines.append(f"... and {len(entries) - 200} more")
-            return f"{path}\n" + ("\n".join(lines) or "(empty)")
+            return await asyncio.to_thread(_list_directory, _path(args["path"]))
         if name == "t3_projects":
             return await t3.list_projects()
+        if name == "t3_create_project":
+            return await t3.create_project(args["name"], args.get("path") or "")
         if name == "t3_threads":
             return _clip(await t3.list_threads(args["project"]))
         if name == "t3_start":
@@ -414,6 +463,10 @@ async def run_tool(name: str, args: dict, memory, cfg) -> str:
             return await t3.send_to_thread(args["thread"], args["message"])
         if name == "t3_show":
             return _clip(await t3.show_thread(args["thread"]))
+        if name == "t3_archive":
+            return _clip(await t3.archive_threads(
+                args.get("project") or "", args.get("threads") or "", args.get("idle_hours"), bool(args.get("settle"))
+            ))
         if name == "newsmap_news":
             return _clip(await newsmap.news(cfg, args.get("query") or "", args.get("hours")))
         if name == "newsmap_anime_list":

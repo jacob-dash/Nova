@@ -1,0 +1,13 @@
+{
+  "name": "nova-discord-bridge",
+  "private": true,
+  "type": "module",
+  "dependencies": {
+    "@dank074/discord-video-stream": "7.0.0",
+    "@lng2004/discord.js-selfbot-v13": "3.7.2",
+    "discord.js": "^14.16.0",
+    "opusscript": "^0.1.1",
+    "puppeteer-core": "^24.0.0",
+    "ws": "^8.18.0"
+  }
+}
