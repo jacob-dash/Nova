@@ -5,6 +5,7 @@ const input = $('input');
 let status = { name: 'Companion', emotions: ['neutral'], tts: false, stt: false };
 let ws = null;
 let busy = false;          // she is generating or running tools
+let staleDone = 0;         // 'done' events still to come for replies that were talked over
 let streaming = false;     // a reply is arriving right now
 let raw = '';              // its raw text, emotion tags included
 let spokenUpTo = 0;        // how much of the clean text has been queued for speech
@@ -20,7 +21,18 @@ let calmTimer = null;
 const approvals = new Set();       // tool cards waiting for Allow / Deny
 const setEmotion = (e) => Avatar.setEmotion(e);
 
-function setState(text) { $('state').textContent = text; }
+function setState(text) { $('state').textContent = text; tellWall(); }
+
+// Inside the Market Wall's window she is usually behind the stocks, so the wall is told what she is doing
+// (at every change, and every two seconds from init) and shows it in words beside its Nova button.
+function tellWall() {
+  if (window.parent === window) return;
+  window.parent.postMessage({
+    nova: 'status', link: ws?.readyState === WebSocket.OPEN, mic: !!mic, stt: !!status.stt,
+    waiting: audioCtx?.state === 'suspended', hearing, transcribing: !!transcribing, speaking: !!speaking,
+    busy, working: toolCards.size > 0,
+  }, '*');
+}
 
 Avatar.activity = () => {
   if (hearing) return 'listening';
@@ -62,9 +74,47 @@ function ensureAudio() {
     analyser = audioCtx.createAnalyser();
     analyser.fftSize = 512;
     levels = new Uint8Array(analyser.fftSize);
-    analyser.connect(audioCtx.destination);
+    // Her volume comes after the analyser, so her mouth moves the same however
+    // quietly she is played.
+    voiceGain = audioCtx.createGain();
+    analyser.connect(voiceGain);
+    voiceGain.connect(audioCtx.destination);
+    applyVolume();
   }
   if (audioCtx.state === 'suspended') audioCtx.resume();
+}
+
+// The voice volume slider under the gear. It only scales what this page plays:
+// not the PC's volume, and not the Discord bridge, which fetches her speech
+// from the server itself. Kept on the server as well as in the browser, since
+// the Market Wall window forgets its storage at every start.
+let voiceGain = null;
+
+function applyVolume() {
+  const percent = Number($('opt-volume').value);
+  $('opt-volume-value').textContent = `${percent}%`;
+  // Squared, so the slider sounds even: halfway is about half as loud.
+  if (voiceGain) voiceGain.gain.setTargetAtTime((percent / 100) ** 2, audioCtx.currentTime, 0.02);
+}
+
+async function setUpVolume() {
+  const slider = $('opt-volume');
+  const valid = (v) => Number.isInteger(v) && v >= 0 && v <= 100;
+  const local = localStorage.getItem('opt-volume');
+  if (local !== null && valid(Number(local))) slider.value = local;
+  applyVolume();
+  slider.addEventListener('input', applyVolume);
+  slider.addEventListener('change', () => {
+    localStorage.setItem('opt-volume', slider.value);
+    fetch('/api/ui', {
+      method: 'PUT', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ voice_volume: Number(slider.value) }),
+    }).catch(() => {});
+  });
+  try {
+    const kept = await (await fetch('/api/ui', { cache: 'no-store' })).json();
+    if (valid(kept.voice_volume)) { slider.value = kept.voice_volume; applyVolume(); }
+  } catch { /* an older server: the browser's own memory will do */ }
 }
 
 function animate() {
@@ -273,6 +323,7 @@ function micOff() {
   if (!mic) return;
   mic.source.disconnect();
   mic.tap.port.onmessage = null;
+  mic.tap.port.postMessage('stop');  // or its processor keeps running after every switch-off
   mic.stream.getTracks().forEach((t) => t.stop());
   mic = null;
   resetHearing();
@@ -287,7 +338,7 @@ function setMic(on) {
   return Promise.resolve(on ? micOn() : micOff());
 }
 
-// The mic key (Insert, from any window: plugins/hotkeys.py) flips the switch.
+// The mic key ("listen_hotkey", from any window: plugins/hotkeys.py) flips the switch.
 // You may be looking elsewhere, so the new state is also put up as a note.
 let micNote = null;
 async function toggleMic() {
@@ -730,11 +781,15 @@ async function setUpModels() {
   $('models').hidden = false;
 }
 
+// Send whatever she has said so far and not yet spoken to her voice.
+function speakRest() {
+  if (!streaming) return;
+  const { clean } = parse(raw);
+  if (clean.trim()) speakStreamed(clean, true);
+}
+
 function endSegment() {
-  if (streaming) {
-    const { clean } = parse(raw);
-    if (clean.trim()) speakStreamed(clean, true);
-  }
+  speakRest();
   streaming = false; raw = ''; spokenUpTo = 0; gesturesDone = 0;
 }
 
@@ -752,9 +807,19 @@ function onEvent(ev) {
       break;
     }
     case 'segment_end': endSegment(); break;
-    case 'tool_start': toolCard(ev.id, ev.name, ev.args); setState('working…'); break;
+    // She has begun a tool call: her lead-in ("On it, checking your calendar")
+    // is spoken now, while the call is written and the tool runs.
+    case 'speak_now': speakRest(); break;
+    // ev.via: a tool she is running for a conversation held elsewhere (a Discord
+    // call). Its card is shown here like any other; this page is not the one waiting.
+    case 'tool_start': {
+      const card = toolCard(ev.id, ev.name, ev.args);
+      if (ev.via) card.querySelector('.title b').textContent += ` (${ev.via})`;
+      else setState('working…');
+      break;
+    }
     case 'approval_request': askApproval(ev.id, ev.reason); break;
-    case 'tool_result': finishTool(ev.id, ev.ok, ev.result); setState('thinking…'); break;
+    case 'tool_result': finishTool(ev.id, ev.ok, ev.result); if (!ev.via) setState('thinking…'); break;
     case 'images': showShared(ev.images, ev.screens); break;
     case 'unprompted':               // she is about to speak up by herself: a reminder came due
       stir();
@@ -766,7 +831,19 @@ function onEvent(ev) {
       break;
     case 'error': addNote(ev.message); break;
     case 'mic_toggle': toggleMic(); break;
+    // The stop key ("stop_hotkey", from any window: plugins/hotkeys.py). The server
+    // ends the reply itself; here her voice stops and what she had not yet said
+    // is dropped, so the 'done' that follows does not speak the rest of it.
+    case 'stop_all':
+      stopSpeaking();
+      streaming = false; raw = ''; spokenUpTo = 0; gesturesDone = 0;
+      break;
     case 'done':
+      if (staleDone) {               // the end of the reply you talked over, not of the one now coming
+        staleDone--;
+        streaming = false; raw = ''; spokenUpTo = 0; gesturesDone = 0;
+        break;
+      }
       endSegment();
       setBusy(false);
       refreshUsage();
@@ -792,7 +869,8 @@ function refreshState() {
 function setBusy(next) {
   busy = next;
   if (!busy) reacting = false;
-  $('btn-send').textContent = busy ? 'Stop' : 'Send';
+  $('btn-send').title = busy ? 'Stop' : 'Send';   // the icon swaps with the .stop class
+  $('btn-send').setAttribute('aria-label', busy ? 'Stop' : 'Send');
   $('btn-send').classList.toggle('stop', busy);
   refreshState();
   armIdleTimer();
@@ -810,6 +888,10 @@ function sendUser(text, screen = false) {
   endSegment();
   showCaption('');
   Avatar.gesture('nod');
+  // Sent over a reply still under way, this cuts that reply off, and the server
+  // then reports the old one done. That must not be taken for the new one's
+  // end, or the Stop button and Esc would have nothing to stop.
+  if (busy) staleDone++;
   const msg = { type: 'user', text };
   if (screen) msg.screen = true;
   else if (images.length) { msg.images = images; attached = []; renderAttachments(); }
@@ -1020,6 +1102,10 @@ function connect() {
   ws.onmessage = (e) => onEvent(JSON.parse(e.data));
   ws.onclose = () => {
     endSegment();
+    // Nothing more will be heard of the tools that were running or waiting for
+    // an OK: close their cards, or she would look busy for good.
+    for (const id of [...toolCards.keys()]) finishTool(id, false, 'The connection was lost before this finished.');
+    staleDone = 0;
     busy = false;
     setState('disconnected, retrying…');
     setTimeout(connect, 2000);
@@ -1107,10 +1193,12 @@ async function init() {
   if (window.parent !== window) {
     $('btn-wall').hidden = false;
     $('btn-wall').addEventListener('click', () => window.parent.postMessage('show-wall', '*'));
+    setInterval(tellWall, 2000);
   }
 
   setUpImages();
   setUpBackdrop();
+  setUpVolume();
   setUpTools();
   setUpModels();
   animate();
