@@ -38,6 +38,25 @@ class LLMError(RuntimeError):
     """A model server could not be used; the message is shown to the user as it is."""
 
 
+async def calling(on_delta):
+    """The model has begun writing a tool call. Whatever it said first (her
+    lead-in, "On it, checking your calendar") is complete, so the chat loop
+    can have it spoken now instead of when the call has been written out."""
+    hook = getattr(on_delta, "calling", None)
+    if hook:
+        await hook()
+
+
+def _relay(on_delta, heard):
+    """on_delta with heard(text) called on each piece first."""
+    async def relay(text):
+        heard(text)
+        await on_delta(text)
+
+    relay.calling = getattr(on_delta, "calling", None)
+    return relay
+
+
 # ----------------------------------------------------------------- usage ----
 # USD per million tokens: (input, output, cache read). Writing to the cache
 # costs 1.25x input. Matched by prefix, so dated model ids are covered too.
@@ -318,6 +337,8 @@ class ClaudeTurn:
             async for event in stream:
                 if event.type == "text":
                     await on_delta(event.text)
+                elif event.type == "content_block_start" and event.content_block.type == "tool_use":
+                    await calling(on_delta)
             response = await stream.get_final_message()
         _report_claude(self.cfg, response, model)
         return response
@@ -325,12 +346,11 @@ class ClaudeTurn:
     async def step(self, on_delta, allow_tools=True):
         spoke = False
 
-        async def relay(text):
+        def heard(text):
             nonlocal spoke
             spoke = spoke or bool(text.strip())
-            await on_delta(text)
 
-        response = await self._ask(self.model, relay, allow_tools)
+        response = await self._ask(self.model, _relay(on_delta, heard), allow_tools)
         if self.model != self.tool_model:
             refused = response.stop_reason == "refusal"
             if refused or any(b.type == "tool_use" for b in response.content):
@@ -672,6 +692,8 @@ class OpenAITurn:
                     if isinstance(delta.get("content"), str):
                         await say(spoken.feed(delta["content"]))
                     for part in delta.get("tool_calls") or []:
+                        if not parts:
+                            await calling(on_delta)  # her lead-in is complete
                         slot = parts.setdefault(part.get("index") or 0, {"id": "", "name": "", "args": ""})
                         fn = part.get("function") or {}
                         slot["id"] = part.get("id") or slot["id"]
@@ -797,13 +819,12 @@ class RoutedTurn:
         if self.role == "chat" and allow_tools:
             spoke = False
 
-            async def relay(text):
+            def heard(text):
                 nonlocal spoke
                 spoke = spoke or bool(text.strip())
-                await on_delta(text)
 
             try:
-                text, calls = await self.turn.step(relay, allow_tools)
+                text, calls = await self.turn.step(_relay(on_delta, heard), allow_tools)
                 redo = bool(calls) and not spoke
             except Refused:
                 if spoke:

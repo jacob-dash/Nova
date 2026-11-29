@@ -1,15 +1,22 @@
 fastapi
 uvicorn
 websockets
-httpx
+httpx[socks]   # socks: Tor proxy for !expand
 numpy
 faster-whisper
+kokoro-onnx            # app/local_voice.py: the local fallback voice, on the CPU
+misaki[ja,zh]          # ... and reading Japanese and Chinese for it
 av<19  # faster-whisper 1.2 passes an option that PyAV 19 removed
 anthropic
 pillow  # shrinking shared images and screenshots
+resvg-py>=0.5,<0.6       # render Claude subscription SVG illustrations locally
 mss     # screenshots of every monitor
 ddgs    # web search without an API key
+beautifulsoup4         # CSS selectors for public page captures and watches
 icalendar              # plugins/mailspring.py: reading calendar events
 recurring-ical-events  # ... and working out when repeating ones fall
 pycaw                  # plugins/media.py: muting the browser in the Windows volume mixer
 psutil                 # plugins/_win.py: which program a window belongs to
+pypdf                  # plugins/file_metadata.py: local PDF properties
+defusedxml             # plugins/file_metadata.py: safely parse document metadata
+phonenumbers           # plugins/people_search.py: local phone validation and numbering metadata

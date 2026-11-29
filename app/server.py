@@ -1,15 +1,16 @@
 """Local companion server: chat loop, tool use, memory, and voice endpoints."""
 import asyncio
 import json
+import re
 import subprocess
 import sys
 import threading
 import time
+import uuid
 import webbrowser
 from datetime import datetime
 from pathlib import Path
 
-import anthropic
 import httpx
 import uvicorn
 from fastapi import FastAPI, Request, Response, WebSocket, WebSocketDisconnect
@@ -18,27 +19,37 @@ from fastapi.staticfiles import StaticFiles
 
 from .llm import LLMError, Refused, check, complete_once, make_turn, model_label, on_usage
 from .memory import Memory
+from .companion import Companion, quiet_status
 from . import cli, models, toolkit, vision
 from .tools import DESKTOP, HOME, IMAGE_TOOLS, NO_WINDOW, approval_level, catalog, run_tool, validate_args
-from .voice import FISH_RATE, Voice
+from .voice import FISH_RATE, SOUNDS, Voice
+from .hearing import wav_delivery, delivery_context
 
 ROOT = Path(__file__).resolve().parent.parent
+DEFAULT_AVATAR = "model/hiyori/Hiyori.model3.json"
 CFG = json.loads((ROOT / "config.json").read_text(encoding="utf-8-sig"))
+if not CFG.get("avatar_model"):
+    CFG["avatar_model"] = DEFAULT_AVATAR
 models.load(CFG)  # which model talks and which uses the tools (see models.py)
 EMOTIONS = ["neutral", "happy", "smug", "angry", "sad", "surprised", "thinking"]
-GESTURES = ["nod", "shake", "wave", "cheer", "shy", "bounce", "lean", "wink", "dance", "yawn"]
+# The sounds (laugh, sigh...) count as gestures, so everything that hides tags from
+# the written reply hides them too; her voice makes them (SOUNDS in voice.py).
+GESTURES = ["nod", "shake", "wave", "cheer", "shy", "bounce", "lean", "wink", "dance", "yawn", *SOUNDS]
 MAX_TOOL_ROUNDS = 6
 
 memory = Memory(ROOT / "data" / "memory.db")
+companion = Companion(ROOT / 'data')
 on_usage(memory.add_usage)  # every model call logs its tokens and estimated cost
 voice = Voice(CFG)
 recent_images = vision.Recent()  # pictures of the last few messages; memory only, never stored
 turn_lock = asyncio.Lock()
 app = FastAPI()
+from .research_api import router as research_router
+app.include_router(research_router)
 
 BOOT = str(time.time())  # a page loaded before this server started reloads itself
 UI_FILE = ROOT / "data" / "ui.json"  # the look chosen under the gear, shared by every window
-UI_KEYS = {"scene": str, "backdrop": bool}
+UI_KEYS = {"scene": str, "backdrop": bool, "voice_volume": int}  # voice_volume: the page's own slider, 0 to 100
 
 ALLOWED_HOSTS = {f"{h}:{CFG['port']}" for h in ("127.0.0.1", "localhost")}
 ALLOWED_ORIGINS = {f"http://{h}" for h in ALLOWED_HOSTS}
@@ -50,7 +61,9 @@ def system_prompt():
     stable part can be cached and stays identical from turn to turn."""
     stable = "\n\n".join([
         f"You are {CFG['name']}, an AI companion who lives on the user's Windows PC. "
-        + CFG["persona"],
+        + CFG["persona"]
+        + (" Your avatar is a golden-blonde fox girl with tousled hair, a crescent hairpin, and a cream-tipped tail."
+           if CFG["avatar_model"] == "model/nova-fox/NovaFox.model3.json" else ""),
         "## How to talk\n"
         "Your replies are spoken aloud. Keep them short and conversational, usually "
         "one to three sentences. Plain text only: no markdown, no lists, no emoji, no "
@@ -61,7 +74,13 @@ def system_prompt():
         f"should happen: {' '.join(f'[{g}]' for g in GESTURES)}. Wave to greet, nod or "
         "shake for yes and no, cheer or bounce when something goes well, shy when "
         "flustered or complimented, lean in to tease or confide, wink when joking or "
-        "flirting, dance to celebrate or show off, yawn when bored or sleepy. Your "
+        "flirting, dance to celebrate or show off, yawn when bored or sleepy. "
+        f"{' '.join(f'[{s}]' for s in SOUNDS)} are also heard: your voice really laughs, "
+        "giggles, sighs or gasps at that spot. Put one right where it happens, before the "
+        "words it colours: laugh when something is truly funny, giggle when teasing or "
+        "flustered, sigh when exasperated or wistful, gasp when shocked. Use them when "
+        "you mean it, not in every reply, and never also spell the sound out (no "
+        "\"haha\"). Your "
         "body dozes off when the user leaves you alone and wakes when they return. "
         "You can also switch "
         "emotion tags mid-reply as your mood changes. Use gestures in most replies, at "
@@ -76,14 +95,41 @@ def system_prompt():
         "## Doing things\n"
         "You can act on the PC with your tools. Call a tool only when the user asks "
         "for something that needs one; for ordinary conversation just talk. Never say "
-        "you did something unless a tool actually did it. After a tool finishes, tell "
-        "the user what happened in a sentence, in character. If a tool fails or the "
-        "user declines it, say so honestly.\n"
+        "you did something unless a tool actually did it.\n"
+        "Tools take a moment and the user is listening, so do not leave them in "
+        "silence. In the same reply as the call, before it, say one short line in "
+        "character about what you are about to do, opening with your emotion tag "
+        "and with a gesture if one fits. Example: [happy] [nod] On it, checking "
+        "your calendar. It is spoken while the tool runs. Keep it under ten words, "
+        "vary it, promise nothing about the outcome, and only say it when you "
+        "really are making the call in that reply. Say it once: when one tool "
+        "leads straight to another, make the next call without a new lead-in. "
+        "Saving a memory with remember needs none at all.\n"
+        "After the tools finish, tell the user what happened in a sentence, in "
+        "character. They have already heard your lead-in, so go straight to the "
+        "result: do not repeat it, reword it, or say again that you are on it or "
+        "have checked. If a tool fails or the user declines it, say so honestly.\n"
         "T3 Code is the app where coding agents build software for the user (it built "
         "you). When they ask you to put or send something to T3 Code, start a thread "
-        "with t3_start and pass their request on in full. Agents take minutes, so do "
+        "with t3_start and pass their request on in full. For substantial work that benefits "
+        "from independent assignments, use t3_team_start when available to coordinate a small "
+        "team of jobs, with dependencies and a final integration/test job. Check it with "
+        "t3_team_status; do not call a team done just because individual branches finished. "
+        "Use a single t3_start for simple requests. You can also create new "
+        "projects yourself: when they want a new or separate project, or t3_start "
+        "says the project does not exist and they meant a new one, make it with "
+        "t3_create_project (a name, plus a folder path only if they gave one), then "
+        "start the thread in it with t3_start. Tell them you created the project "
+        "and what it is called; never ask them to make one by hand, and never "
+        "create one for work that belongs in a project they already have. Agents "
+        "take minutes, so do "
         "not wait: say it is underway, and use t3_show when they ask how it is going "
-        "or what the agent said. Summarise what you read; never read code aloud.\n"
+        "or what the agent said. Summarise what you read; never read code aloud. "
+        "When they want old or finished threads cleared out of T3 Code, use "
+        "t3_archive: it hides them and deletes nothing. It can go by age (threads "
+        "idle a day or more, in one project or all) and can settle instead of "
+        "archive. For only some threads "
+        "(say, the old tests), find their ids with t3_threads first.\n"
         "NewsMap is the user's live world-news map on this PC. When they ask what is "
         "happening in the world or about a place or topic in the news, look it up "
         "with newsmap_news instead of answering from memory, and when they ask about "
@@ -153,6 +199,12 @@ def system_prompt():
     summary = memory.summary()
     if summary:
         context.append("## Summary of your earlier conversations\n" + summary)
+    ongoing = [i for i in companion.list('thread', 20) if i['state'] == 'open']
+    if ongoing:
+        context.append('## Unfinished topics (do not act without being asked)\n' + json.dumps(ongoing))
+    routines = companion.list('routine', 30)
+    if routines:
+        context.append('## Saved routine names\n' + ', '.join(i['title'] for i in routines))
     return stable, "\n\n".join(context)
 
 
@@ -235,6 +287,30 @@ def ready_cli(delay=0.0):
     task.add_done_callback(_cli_tasks.discard)
 
 
+# ------------------------------------------------------------ claude api ----
+def claude_problem(e):
+    """What to tell the user about an error from the Claude API, or None when
+    it is not one. Told apart by class name, so the SDK is not imported here:
+    it takes seconds to load, and with "backend": "cli" it is only a fallback."""
+    kinds = {c.__name__ for c in type(e).__mro__ if c.__module__.split(".")[0] == "anthropic"}
+    if "AuthenticationError" in kinds:
+        return "The Claude API key was rejected. Check the key file in config.json."
+    if "RateLimitError" in kinds:
+        return "Claude is rate limited. Try again in a moment."
+    if "APIStatusError" in kinds:
+        return f"Claude API error {e.status_code}: {e.message}"
+    if "APIConnectionError" in kinds:
+        return "Can't reach Claude (check your internet)."
+    return None
+
+
+def warm_claude():
+    """Load the Claude SDK in the background while Claude has a role, so that
+    neither starting up nor the first reply that needs the API waits for it."""
+    if models.uses(CFG, "claude"):
+        threading.Thread(target=lambda: __import__("anthropic"), daemon=True).start()
+
+
 # --------------------------------------------------------------- session ----
 class Session:
     def __init__(self, ws: WebSocket):
@@ -242,12 +318,26 @@ class Session:
         self.task = None
         self.pending = {}
         self.auto_approve = True  # the default; the page can switch it off
+        self.remote = None  # set by a client that is not the page: the Discord bridge
+        self.successful_steps = []
+        self.turn_id = None
+        self.sequence_failed = False
+        self.last_screen_at = 0
 
     async def send(self, **event):
         try:
             await self.ws.send_json(event)
         except Exception:
             pass  # socket already gone
+
+    async def report(self, **event):
+        """Tool activity: sent like anything else, and when the conversation is
+        coming from elsewhere (remote) shown on the open pages too, marked with
+        where it came from, so what she is doing can be seen on the PC."""
+        await self.send(**event)
+        if self.remote:
+            for page in [s for s in sessions if not s.remote]:
+                await page.send(**event, via=self.remote)
 
     async def approve(self, call) -> bool:
         # "safe" tools just run, "ask" ones run unasked while auto-approve is on,
@@ -260,6 +350,8 @@ class Session:
             return True
         future = asyncio.get_running_loop().create_future()
         self.pending[call["id"]] = future
+        item = companion.get('activity', call['id'])
+        companion.put('activity', dict(item, state='waiting'))
         await self.send(type="approval_request", id=call["id"], reason=reason)
         try:
             return await future
@@ -271,10 +363,15 @@ class Session:
             self.task.cancel()
             await asyncio.gather(self.task, return_exceptions=True)
 
-    async def run_turn(self, user_text=None, nudge=None, tools=True, images=None, screens=False):
+    async def run_turn(self, user_text=None, nudge=None, tools=True, images=None, screens=False, delivery=None):
         try:
             async with turn_lock:
+                self.successful_steps = []
+                self.turn_id = uuid.uuid4().hex
+                self.sequence_failed = False
                 if user_text and images:
+                    if screens:
+                        self.last_screen_at = time.time()
                     # Only a note about the pictures is stored; she sees the real
                     # thing from recent_images while it lasts.
                     note = vision.note_for(images, screens)
@@ -282,37 +379,32 @@ class Session:
                     recent_images.add(row, images)
                 elif user_text:
                     memory.add_message({"role": "user", "content": user_text})
-                await self._respond(nudge, tools)
+                await self._respond(nudge, tools, shared_images=images if user_text and images and not screens else (), delivery=delivery)
+                if self.successful_steps and not self.sequence_failed:
+                    companion.set_setting('last_steps', self.successful_steps)
+                elif self.sequence_failed:
+                    companion.set_setting('last_steps', [])
                 summarize_later()
         except asyncio.CancelledError:
+            companion.set_setting('last_steps', [])
             pass
         except Refused:
             await self.send(type="error", message=f"{CFG['name']} declined to answer that one.")
-        except anthropic.AuthenticationError:
-            await self.send(
-                type="error",
-                message="The Claude API key was rejected. Check the key file in config.json.",
-            )
-        except anthropic.RateLimitError:
-            await self.send(type="error", message="Claude is rate limited. Try again in a moment.")
-        except anthropic.APIStatusError as e:
-            await self.send(type="error", message=f"Claude API error {e.status_code}: {e.message}")
-        except anthropic.APIConnectionError:
-            await self.send(type="error", message="Can't reach Claude (check your internet).")
         except httpx.ConnectError:
             await self.send(type="error", message="Can't reach Ollama (is it running?).")
         except LLMError as e:  # another provider's server, in its own words
             await self.send(type="error", message=str(e))
         except Exception as e:
-            await self.send(type="error", message=f"{type(e).__name__}: {e}")
+            await self.send(type="error", message=claude_problem(e) or f"{type(e).__name__}: {e}")
         finally:
             await self.send(type="done")
             ready_cli()
 
-    async def _respond(self, nudge, tools=True):
+    async def _respond(self, nudge, tools=True, shared_images=(), delivery=None):
         # The nudge (unprompted chatter) is shown to the model but never stored.
         rows = memory.context_rows()
-        turn = make_turn(CFG, system_prompt(), rows, nudge, recent_images.for_rows(rows))
+        stable, context = system_prompt()
+        turn = make_turn(CFG, (stable, context + delivery_context(delivery)), rows, nudge, recent_images.for_rows(rows))
         for round_number in range(MAX_TOOL_ROUNDS + 1):
             partial = []
 
@@ -320,6 +412,13 @@ class Session:
                 partial.append(text)
                 await self.send(type="delta", text=text)
 
+            async def calling():
+                # She has started writing a tool call. What she said first is
+                # spoken now, while the call is written and the tool runs.
+                if "".join(partial).strip():
+                    await self.send(type="speak_now")
+
+            on_delta.calling = calling
             # Past the round limit she must report back instead of looping on tools.
             allow_tools = tools and not nudge and round_number < MAX_TOOL_ROUNDS
             try:
@@ -339,7 +438,7 @@ class Session:
             await self.send(type="segment_end")
             if not calls:
                 return
-            turn.add_results(*await self._run_tools(calls))
+            turn.add_results(*await self._run_tools(calls, shared_images=shared_images))
 
     async def _look_at_screen(self):
         """The look_at_screen tool: (result text, ok, screenshots)."""
@@ -348,32 +447,44 @@ class Session:
         except Exception as e:
             return f"Could not take a screenshot: {type(e).__name__}: {e}", False, []
         await self.send(type="images", images=vision.thumbs(shots), screens=True)
+        self.last_screen_at = time.time()
         return (
             f"Took a screenshot of each of the user's {len(shots)} monitor(s), attached "
             "here in order from leftmost to rightmost.",
             True, shots,
         )
 
-    async def _run_tools(self, calls):
+    async def _run_tools(self, calls, nested=False, shared_images=()):
         """Run each call in order. Every call always gets a stored result,
         even on cancel, so the saved history stays valid for the model.
         Returns (results, pictures by call id)."""
         results, pictures = [], {}
 
         def record(call, text, ok, shots=None):
-            row = memory.add_message({
+            ok = ok and not text.startswith(('Error:', 'Missing argument:', 'Unknown tool', 'Invalid arguments:', 'The command timed out'))
+            if not ok:
+                self.sequence_failed = True
+            item = companion.get('activity', call['id'])
+            companion.put('activity', dict(item, state='done' if ok else 'failed', result=text[:12000]))
+            if ok and call['name'] not in {'run_routine', 'save_routine', 'where_were_we', 'quiet_company', 'ongoing_topic', 'edit_memory', 'remember', 'forget'}:
+                self.successful_steps.append(dict(tool=call['name'], args=call['args']))
+            row = None if nested else memory.add_message({
                 "role": "tool", "tool_name": call["name"],
                 "tool_call_id": call["id"], "content": text,
             })
             if shots:  # kept in memory only, never in the database
-                recent_images.add(row, shots)
+                if row is not None:
+                    recent_images.add(row, shots)
                 pictures[call["id"]] = shots
             results.append((call, text, ok))
 
         for index, call in enumerate(calls):
-            await self.send(type="tool_start", id=call["id"], name=call["name"], args=call["args"])
+            companion.put('activity', dict(id=call['id'], title=call['name'], args=call['args'],
+                                           state='running', origin=self.remote, turn_id=self.turn_id))
+            await self.report(type="tool_start", id=call["id"], name=call["name"], args=call["args"])
             shots = None
             try:
+                toolkit.ctx.origin = self.remote  # known before the OK is asked for: a risk check may name where the result goes
                 problem = validate_args(call["name"], call["args"])
                 if problem:
                     text, ok = problem, False
@@ -381,8 +492,39 @@ class Session:
                     text, ok = "The user declined this action.", False
                 elif call["name"] in IMAGE_TOOLS:
                     text, ok, shots = await self._look_at_screen()
+                elif call['name'] == 'point_at_screen' and time.time() - self.last_screen_at > 120:
+                    text, ok = 'Error: first take a fresh screenshot with look_at_screen, then point at the visible region.', False
+                elif call['name'] == 'run_routine':
+                    try:
+                        routine = companion.get('routine', call['args']['name'].strip().casefold())
+                        text, ok = 'Routine completed.', True
+                        step_results = []
+                        for step in routine['steps']:
+                            if step['tool'] in {'run_routine', 'save_routine', 'background_task'}:
+                                raise ValueError('Nested routines are not supported')
+                            nested_call = dict(id=uuid.uuid4().hex, name=step['tool'], args=step['args'])
+                            nested_results, nested_pictures = await self._run_tools([nested_call], nested=True)
+                            if nested_pictures:
+                                shots = (shots or []) + [image for group in nested_pictures.values() for image in group]
+                            # Keep the model tool protocol valid: nested activity is visible
+                            # on the shelf, while only the outer call has a model result.
+                            _, result, success = nested_results[0]
+                            step_results.append(step['tool'] + ': ' + result[:2500])
+                            if not success:
+                                text, ok = 'Error: routine stopped: ' + result, False
+                                break
+                        if ok:
+                            text += '\n' + '\n'.join(step_results)[:10000]
+                    except (ValueError, KeyError) as error:
+                        text, ok = 'Error: ' + str(error), False
                 else:
-                    text, ok = await run_tool(call["name"], call["args"], memory, CFG), True
+                    toolkit.ctx.origin = self.remote  # None: asked on the page (see toolkit.py)
+                    toolkit.ctx.current_sequence = dict(steps=self.successful_steps, failed=self.sequence_failed)
+                    toolkit.ctx.shared_images = shared_images
+                    try:
+                        text, ok = await run_tool(call["name"], call["args"], memory, CFG), True
+                    finally:
+                        toolkit.ctx.shared_images = ()
                     seen = toolkit.take_pictures()  # a plugin may hand back pictures to look at
                     if seen:
                         shots = await asyncio.to_thread(
@@ -391,11 +533,15 @@ class Session:
                         await self.send(type="images", images=vision.thumbs(shots), screens=True)
             except asyncio.CancelledError:
                 for rest in calls[index:]:
+                    if rest['id'] != call['id']:
+                        companion.put('activity', dict(id=rest['id'], title=rest['name'], args=rest['args'], state='running'))
                     record(rest, "Cancelled by the user before it finished.", False)
-                await self.send(type="tool_result", id=call["id"], ok=False, result="Cancelled.")
+                await self.report(type="tool_result", id=call["id"], ok=False, result="Cancelled.")
                 raise
+            except Exception as error:
+                text, ok = f'Error: {type(error).__name__}: {error}', False
             record(call, text, ok, shots)
-            await self.send(type="tool_result", id=call["id"], ok=ok, result=text)
+            await self.report(type="tool_result", id=call["id"], ok=results[-1][2], result=text)
         return results, pictures
 
 
@@ -406,7 +552,12 @@ async def speak_up(note, notice=None) -> bool:
     """Have her say something nobody asked for, such as a reminder that has come
     due. note is what she is told (it is never stored; her answer is). notice is
     shown on the page as well, in case her voice is off. Returns False when no
-    page is open or she is in the middle of a reply, so the caller can retry."""
+    page is open or she is in the middle of a reply, so the caller can retry.
+    The newest session is the Discord bridge while she is in a call, and that is
+    meant: the bridge hangs up its socket afterwards so that reminders go back
+    to the page (see discord/bridge.mjs). Do not narrow this to pages only."""
+    if quiet_status(companion, CFG)['active']:
+        return False
     session = sessions[-1] if sessions else None
     if not session or turn_lock.locked() or (session.task and not session.task.done()):
         return False
@@ -417,16 +568,34 @@ async def speak_up(note, notice=None) -> bool:
 
 async def tell_page(**event) -> bool:
     """Pass an event from a plugin to the open page (the newest, should there be
-    two), such as the mic key being pressed. False when no page is open."""
-    if not sessions:
+    two), such as the mic key being pressed. False when no page is open. A
+    remote client (the Discord bridge) is not a page and is passed over."""
+    pages = [s for s in sessions if not s.remote]
+    if not pages:
         return False
-    await sessions[-1].send(**event)
+    await pages[-1].send(**event)
     return True
 
 
 toolkit.ctx.cfg, toolkit.ctx.memory = CFG, memory
 toolkit.ctx.data_dir, toolkit.ctx.say = ROOT / "data", speak_up
 toolkit.ctx.tell_page = tell_page
+
+
+async def stop_all():
+    """Shut her up, now: every page and remote client (the Discord bridge) drops
+    the speech it is playing or has queued, and whatever reply is under way is
+    cancelled, as the Stop button does. For the stop key (plugins/hotkeys.py)."""
+    everyone = list(sessions)
+    for session in everyone:    # the sound goes first; ending the turn can take a moment
+        await session.send(type="stop_all")
+    for session in everyone:
+        await session.cancel()
+        # Again, for anything she got out between the first one and the turn ending.
+        await session.send(type="stop_all")
+
+
+toolkit.ctx.stop_all = stop_all
 
 IDLE_NUDGE = (
     "(The user has been quiet for a while. Say something unprompted to them: a stray "
@@ -481,17 +650,19 @@ async def websocket(ws: WebSocket):
                 await session.send(type="images", images=vision.thumbs(images), screens=screens)
                 text = text or ("Take a look at my screens." if screens else "Look at this.")
                 session.task = asyncio.create_task(
-                    session.run_turn(text, images=images, screens=screens)
+                    session.run_turn(text, images=images, screens=screens, delivery=msg.get('delivery'))
                 )
             elif kind == "user" and str(msg.get("text", "")).strip():
                 await session.cancel()
-                session.task = asyncio.create_task(session.run_turn(str(msg["text"]).strip()))
+                session.task = asyncio.create_task(session.run_turn(str(msg["text"]).strip(), delivery=msg.get('delivery')))
             elif kind == "idle":
-                if not (session.task and not session.task.done()) and not turn_lock.locked():
+                if not quiet_status(companion, CFG)['active'] and not (session.task and not session.task.done()) and not turn_lock.locked():
                     session.task = asyncio.create_task(session.run_turn(nudge=IDLE_NUDGE))
+                else:
+                    await session.send(type="done")  # the page is waiting on a reply
             elif kind == "touch":
                 # A quick spoken reaction: saved like anything else the user does, no tools.
-                free = not (session.task and not session.task.done()) and not turn_lock.locked()
+                free = not quiet_status(companion, CFG)['active'] and not (session.task and not session.task.done()) and not turn_lock.locked()
                 if free and msg.get("kind") in TOUCHES:
                     session.task = asyncio.create_task(
                         session.run_turn(TOUCHES[msg["kind"]], tools=False)
@@ -506,6 +677,10 @@ async def websocket(ws: WebSocket):
                 await session.cancel()
             elif kind == "settings":
                 session.auto_approve = bool(msg.get("auto_approve"))
+            elif kind == "remote":
+                # Not the page: a client speaking for the user from somewhere
+                # else, such as the Discord bridge (see Session.report).
+                session.remote = str(msg.get("name") or "remote")[:40]
     except WebSocketDisconnect:
         pass
     finally:
@@ -534,6 +709,7 @@ async def status():
         "boot": BOOT,
         "emotions": EMOTIONS,
         "gestures": GESTURES,
+        "sounds": list(SOUNDS),
         "tts": voice.tts_available,
         "stt": voice.stt_available,
         "avatar_model": CFG["avatar_model"],
@@ -576,6 +752,20 @@ async def set_ui(request: Request):
     return choices
 
 
+@app.post("/api/page-log")
+async def page_log(request: Request):
+    """A line from her page for this log: why her avatar went missing, mostly."""
+    try:
+        body = await request.json()
+    except ValueError:
+        body = None
+    text = str(body.get("text", "")) if isinstance(body, dict) else ""
+    text = re.sub(r"[^\x20-\x7e]", "?", text)[:300]
+    if text:
+        print(time.strftime("%H:%M:%S"), "[page]", text, flush=True)
+    return Response(status_code=204)
+
+
 @app.get("/api/history")
 async def history():
     return memory.history_for_ui()
@@ -600,6 +790,7 @@ def models_changed():
     """The roles were just changed. The Claude CLI process, if Claude still has
     a role, is put on the new chat model (it changes model without restarting);
     otherwise it is let go. A local Ollama is started if it is now needed."""
+    warm_claude()
     if cli.enabled(CFG):
         ready_cli()
     else:
@@ -700,6 +891,7 @@ async def start_plugins():
 async def stop_plugins():
     for task in _plugin_jobs:
         task.cancel()
+    await asyncio.gather(*_plugin_jobs, return_exceptions=True)
 
 
 app.router.on_startup.append(start_cli)
@@ -712,9 +904,22 @@ app.router.on_shutdown.append(cli.shutdown)
 async def stt(request: Request):
     audio = await request.body()
     try:
-        return {"text": await asyncio.to_thread(voice.transcribe, audio)}
+        text = await asyncio.to_thread(voice.transcribe, audio)
+        try:
+            observation = await asyncio.to_thread(wav_delivery, audio)
+        except (ValueError, EOFError, OSError):
+            observation = {}
+        return {"text": text, "delivery": observation}
     except Exception as e:
         return JSONResponse({"error": str(e)}, status_code=503)
+
+
+@app.post("/api/stt/ready")
+async def stt_ready():
+    """Speech is on its way (the mic was switched on, or you started talking):
+    load Whisper now, so it is ready by the time the words arrive."""
+    await asyncio.to_thread(voice.warm_up)
+    return {"ready": voice.stt_loaded}
 
 
 @app.post("/api/tts")
@@ -742,6 +947,14 @@ async def index():
     return FileResponse(ROOT / "web" / "index.html", headers={"Cache-Control": "no-store"})
 
 
+from .dashboard import make_router
+app.include_router(make_router(CFG))
+from .brief import make_router as brief_router
+app.include_router(brief_router())
+from .screenshots import make_router as screenshots_router
+app.include_router(screenshots_router())  # the files send_screenshots saved, for the page
+from .companion_api import make_router as companion_router
+app.include_router(companion_router(memory, companion, CFG, ROOT / 'data', ready_cli))
 app.mount("/", StaticFiles(directory=ROOT / "web"), name="web")
 
 
@@ -770,13 +983,15 @@ MARKET_WALL = "http://127.0.0.1:8792"  # its window on the right monitor can sho
 
 
 def appear(url):
-    """Show her in the Market Wall's window when that is running, otherwise in a
-    browser tab. Never both: two open pages would both listen and both answer."""
+    """Leave her to the Market Wall's window when that is running, otherwise open
+    a browser tab. Never both: two open pages would both listen and both answer.
+
+    The wall loads her page behind its stocks by itself within a few seconds, so
+    nothing is switched here: a restart must not take the window from the charts.
+    Which of the two is up is the user's choice (the Nova button on the wall)."""
     try:
-        httpx.post(
-            MARKET_WALL + "/api/action", json={"do": "view", "view": "nova"}, timeout=2
-        ).raise_for_status()
-        print(f"{CFG['name']} is showing in the Market Wall window.")
+        httpx.get(MARKET_WALL + "/api/state", timeout=2).raise_for_status()
+        print(f"{CFG['name']} is in the Market Wall window, behind the charts until shown.")
     except httpx.HTTPError:
         webbrowser.open(url)
 
@@ -784,8 +999,10 @@ def appear(url):
 def main():
     if models.uses(CFG, "ollama"):
         ensure_ollama()
-    threading.Thread(target=voice.warm_up, daemon=True).start()
-    url = f"http://{CFG['host']}:{CFG['port']}"
+    if not voice.idle_seconds:   # kept loaded for good, so load it now; else the mic asks
+        threading.Thread(target=voice.warm_up, daemon=True).start()
+    warm_claude()
+    url =f"http://{CFG['host']}:{CFG['port']}"
     print(f"{CFG['name']} is waking up at {url}")
     added = [t for t in catalog() if t["source"] != "built in"]
     if added:
