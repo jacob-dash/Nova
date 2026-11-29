@@ -1,15 +1,30 @@
 """Bridge to T3 Code, the coding-agent app on this PC, through its own `t3`
-command-line tool: start threads, message them, and read what they did."""
+command-line tool: start threads, message them, and read what they did.
+Archiving is not in that tool, so it goes through the app's local MCP
+endpoint, which the user signs Nova in to once (see _sign_in)."""
 import asyncio
+import base64
+import hashlib
 import json
 import os
 import re
+import secrets
 import sqlite3
+import subprocess
+import webbrowser
+from datetime import datetime, timezone
 from pathlib import Path
+from urllib.parse import parse_qs, urlencode, urlsplit
+
+import httpx
 
 T3_HOME = Path(os.environ.get("T3CODE_HOME") or Path.home() / ".t3")
 LAUNCHER = T3_HOME / "bin" / "t3.cmd"
 STATE_DB = T3_HOME / "userdata" / "statev2.sqlite"
+RUNTIME_STATE = T3_HOME / "userdata" / "server-runtime.json"   # where the running app listens
+# Nova's sign-in to T3 Code. A .key file in this folder is never read into chat.
+MCP_TOKEN = Path(os.environ.get("LOCALAPPDATA", Path.home())) / "waifu" / "t3-mcp.key"
+FINISHED = {"completed", "interrupted", "failed", "cancelled", "rolled_back"}   # thread statuses with no work left
 NO_WINDOW = 0x08000000   # subprocess.CREATE_NO_WINDOW
 
 
@@ -85,6 +100,54 @@ async def list_projects() -> str:
     return "\n".join(f"{p['title']}  ({p['path']})" for p in found) or "No projects in T3 Code yet."
 
 
+def _same_folder(a, b) -> bool:
+    return os.path.normcase(os.path.abspath(a)) == os.path.normcase(os.path.abspath(b))
+
+
+async def create_project(name: str, path: str = "") -> str:
+    """Make a new T3 Code project: a folder (made if missing) registered with
+    the app under `name`. Without a path it goes in T3 Code's own projects
+    folder, where the app puts the ones made by hand."""
+    name = " ".join(str(name).split()).strip('"')
+    if not name:
+        return "A project needs a name."
+    known = projects()
+    if any(p["title"].lower() == name.lower() for p in known):
+        return f"There is already a T3 Code project called '{name}'. Nothing was created."
+    path = str(path or "").strip().strip('"')
+    if path:
+        folder = Path(os.path.expandvars(os.path.expanduser(path)))
+        if not folder.is_absolute():
+            return "The folder must be a full path, such as C:\\Users\\me\\code\\thing. Nothing was created."
+    else:
+        # Folder name from the project name: lower case, dashes, nothing Windows refuses.
+        slug = re.sub(r"[^a-z0-9._-]+", "-", name.lower()).strip("-.")
+        if not slug:
+            return "That name has no letters or numbers to name a folder with. Nothing was created."
+        folder = T3_HOME / "projects" / slug
+    taken = next((p for p in known if _same_folder(p["path"], folder)), None)
+    if taken:
+        return f"The folder {folder} already belongs to the project '{taken['title']}'. Nothing was created."
+    if folder.exists() and not folder.is_dir():
+        return f"{folder} is a file, not a folder. Nothing was created."
+    existed = folder.is_dir()
+    folder.mkdir(parents=True, exist_ok=True)
+    try:
+        await _t3("project", "add", str(folder), "--title", name)
+    except BaseException:
+        if not existed:
+            try:
+                folder.rmdir()   # only ever removes the empty folder made just now
+            except OSError:
+                pass
+        raise
+    kind = "the existing folder" if existed else "a new empty folder,"
+    return (
+        f"Created the T3 Code project '{name}' in {kind} {folder}. "
+        "Start work in it with t3_start, using that name as the project."
+    )
+
+
 async def list_threads(project: str) -> str:
     threads = json.loads(await _t3("thread", "list", "--project", _project_path(project), "--json"))
     if not threads:
@@ -92,8 +155,47 @@ async def list_threads(project: str) -> str:
     return "\n".join(f"{t['status']:<10} {t['title']}  (id {t['threadId']})" for t in threads[:15])
 
 
-async def start_thread(project: str, message: str, cfg: dict) -> str:
+async def all_threads(timeout: float = 30) -> tuple[list[dict], list[str]]:
+    """Every top-level thread in every project, each with its project's title
+    added as "project". One `t3 thread list` per project, run side by side
+    (about two seconds for twenty projects). Returns (threads, problems): a
+    project that could not be listed is reported, never fatal."""
+    known = await asyncio.to_thread(projects)
+    answers = await asyncio.gather(
+        *(_t3("thread", "list", "--project", p["path"], "--json", timeout=timeout) for p in known),
+        return_exceptions=True,
+    )
+    threads, problems = [], []
+    for project, answer in zip(known, answers):
+        if isinstance(answer, BaseException):
+            problems.append(f"{project['title']}: {str(answer)[:160]}")
+            continue
+        try:
+            listed = json.loads(answer)
+        except ValueError:
+            problems.append(f"{project['title']}: T3 Code's answer could not be read")
+            continue
+        for thread in listed:
+            if not thread.get("parentThreadId"):   # subagents belong to their parent
+                threads.append({**thread, "project": project["title"]})
+    return threads, problems
+
+
+async def thread_detail(thread_id: str, messages: int = 2) -> dict:
+    """`t3 thread show` as data: {"thread": {...}, "messages": [...]}."""
+    return json.loads(await _t3("thread", "show", thread_id.strip(), "--messages", str(messages), "--json", timeout=30))
+
+
+async def start_job(project: str, message: str, cfg: dict, *, title: str = "",
+                    worktree: str = "", branch: str = "") -> dict:
+    """Start a job and return its structured identity for persistent orchestration."""
     command = ["thread", "start", _project_path(project), "-", "--json"]
+    if title:
+        command += ["--title", title]
+    if worktree:
+        command += ["--worktree", worktree]
+        if branch:
+            command += ["--branch", branch]
     try:
         out = await _t3(*command, stdin=message)
     except RuntimeError as e:
@@ -101,12 +203,16 @@ async def start_thread(project: str, message: str, cfg: dict) -> str:
             raise
         # The project has never picked a model, so name the configured one.
         out = await _t3(*command, "--provider", cfg["t3_provider"], "--model", cfg["t3_model"], stdin=message)
-    try:
-        thread = json.loads(out)
-        thread = thread.get("thread", thread)
-        return f"Started a thread (id {thread['threadId']}). The agent is working on it now."
-    except (ValueError, KeyError, AttributeError):
-        return f"Started. T3 Code said: {out[:300]}"
+    thread = json.loads(out)
+    thread = thread.get("thread", thread)
+    if not thread.get("threadId"):
+        raise RuntimeError("T3 Code did not return a thread id; check its thread list before starting again.")
+    return thread
+
+
+async def start_thread(project: str, message: str, cfg: dict) -> str:
+    thread = await start_job(project, message, cfg)
+    return f"Started a thread (id {thread['threadId']}). The agent is working on it now."
 
 
 async def send_to_thread(thread: str, message: str) -> str:
@@ -125,4 +231,259 @@ async def show_thread(thread: str) -> str:
         if len(text) > 1500:
             text = text[:1500] + " ... (cut)"
         lines.append(f"[{message.get('role')}] {text}")
+    return "\n".join(lines)
+
+
+# ------------------------------------------------------------- archiving ----
+class NotSignedIn(Exception):
+    pass
+
+
+def _origin() -> str:
+    try:
+        return json.loads(RUNTIME_STATE.read_text(encoding="utf-8"))["origin"]
+    except (OSError, ValueError, KeyError):
+        raise RuntimeError("T3 Code is not running. Open it and try again.")
+
+
+_sign_in_task = None
+
+
+async def _sign_in():
+    """T3 Code's own sign-in for outside agents (OAuth with PKCE): open its
+    approval page in the browser, wait for the user to approve there, and keep
+    the token it hands back. T3 Code makes these last 30 days."""
+    origin = _origin()
+    verifier, state = secrets.token_urlsafe(48), secrets.token_urlsafe(16)
+    challenge = base64.urlsafe_b64encode(hashlib.sha256(verifier.encode()).digest()).rstrip(b"=").decode()
+    answer = asyncio.get_running_loop().create_future()
+
+    async def callback(reader, writer):
+        try:
+            query = parse_qs(urlsplit((await reader.readline()).split()[1].decode()).query)
+            mine = query.get("state") == [state]
+            text = ("Nova is connected to T3 Code." if mine and "code" in query
+                    else "Nova was not connected to T3 Code.") + " You can close this tab."
+            writer.write(
+                f"HTTP/1.1 200 OK\r\nContent-Type: text/plain; charset=utf-8\r\n"
+                f"Content-Length: {len(text)}\r\nConnection: close\r\n\r\n{text}".encode()
+            )
+            await writer.drain()
+            if mine and not answer.done():
+                answer.set_result(query)
+        except (IndexError, OSError, ValueError):
+            pass
+        finally:
+            writer.close()
+
+    server = await asyncio.start_server(callback, "127.0.0.1", 0)
+    try:
+        redirect = f"http://127.0.0.1:{server.sockets[0].getsockname()[1]}/callback"
+        async with httpx.AsyncClient(timeout=20) as http:
+            registered = await http.post(f"{origin}/oauth/mcp/register", json={
+                "client_name": "Nova", "redirect_uris": [redirect], "token_endpoint_auth_method": "none",
+            })
+            registered.raise_for_status()
+            client_id = registered.json()["client_id"]
+            webbrowser.open(f"{origin}/oauth/mcp/authorize?" + urlencode({
+                "response_type": "code", "client_id": client_id, "redirect_uri": redirect,
+                "code_challenge": challenge, "code_challenge_method": "S256",
+                "state": state, "resource": f"{origin}/mcp",
+            }))
+            query = await asyncio.wait_for(answer, 600)
+            if "code" not in query:
+                return   # denied
+            token = await http.post(f"{origin}/oauth/mcp/token", data={
+                "grant_type": "authorization_code", "code": query["code"][0], "redirect_uri": redirect,
+                "client_id": client_id, "code_verifier": verifier, "resource": f"{origin}/mcp",
+            })
+            token.raise_for_status()
+            MCP_TOKEN.parent.mkdir(parents=True, exist_ok=True)
+            MCP_TOKEN.write_text(token.json()["access_token"], encoding="utf-8")
+    finally:
+        server.close()
+
+
+# What a pairing code must carry for T3 Code's "full access" level. Nothing
+# lower will do: T3 Code refuses to let a session touch a thread that runs
+# with more access than the session has, and the threads Nova starts run with
+# full access.
+FULL_ACCESS = ("orchestration:read", "orchestration:operate", "settings:write", "source-control:write")
+
+
+async def _start_sign_in() -> str:
+    global _sign_in_task
+    if _sign_in_task and not _sign_in_task.done():
+        return "The T3 Code approval page is already open and waiting for the user. Nothing was archived."
+    _origin()   # fail now, with a clear message, if the app is not running
+    # The page wants a pairing code unless that browser is already signed in to
+    # T3 Code. Make a short-lived one and leave it on the clipboard, so it never
+    # has to be read out or typed.
+    code_note = "If it asks for a pairing code, make one in T3 Code under Settings, Sharing and access."
+    try:
+        made = json.loads(await _t3(
+            "auth", "pairing", "create", *(part for scope in FULL_ACCESS for part in ("--scope", scope)),
+            "--ttl", "10m", "--label", "Nova sign-in", "--json",
+        ))
+        await asyncio.to_thread(
+            subprocess.run, ["clip.exe"], input=made["credential"].encode(), check=True, creationflags=NO_WINDOW
+        )
+        code_note = "If it asks for a pairing code, one is on the clipboard: paste it in. It works for ten minutes."
+    except (RuntimeError, OSError, ValueError, KeyError, subprocess.SubprocessError):
+        pass
+    _sign_in_task = asyncio.create_task(_sign_in())
+    # Never approved, or refused: nothing to do but let the next request ask again.
+    _sign_in_task.add_done_callback(lambda task: task.cancelled() or task.exception())
+    return (
+        "Nothing was archived yet: T3 Code needs the user to approve Nova once (it lasts 30 days). "
+        "The approval page is now open in their browser. They should pick Full access (anything "
+        "lower cannot archive threads that run with full access, as the ones started from here do) "
+        f"and press Approve. {code_note} Then ask again and it will work."
+    )
+
+
+class _Mcp:
+    """One short conversation with T3 Code's MCP endpoint."""
+
+    def __init__(self, http, origin, token):
+        self.http, self.url, self.sent = http, f"{origin}/mcp", 0
+        self.headers = {"Authorization": f"Bearer {token}", "Accept": "application/json, text/event-stream"}
+
+    async def _post(self, method, params=None, notify=False):
+        body = {"jsonrpc": "2.0", "method": method, **({"params": params} if params is not None else {})}
+        if not notify:
+            self.sent += 1
+            body["id"] = self.sent
+        reply = await self.http.post(self.url, headers=self.headers, json=body)
+        if reply.status_code in (401, 403):
+            raise NotSignedIn()
+        reply.raise_for_status()
+        if reply.headers.get("mcp-session-id"):
+            self.headers["Mcp-Session-Id"] = reply.headers["mcp-session-id"]
+        if notify:
+            return None
+        text = reply.text
+        if "event-stream" in reply.headers.get("content-type", ""):
+            # Server-sent events: the answer is the data line carrying our id.
+            for line in text.splitlines():
+                if line.startswith("data:") and f'"id":{self.sent}' in line.replace(" ", ""):
+                    text = line[5:]
+        message = json.loads(text)
+        if "error" in message:
+            raise RuntimeError(message["error"].get("message") or "T3 Code refused the request.")
+        return message["result"]
+
+    async def open(self):
+        await self._post("initialize", {
+            "protocolVersion": "2025-03-26", "capabilities": {}, "clientInfo": {"name": "Nova", "version": "1"},
+        })
+        await self._post("notifications/initialized", notify=True)
+
+    async def call(self, tool, **args):
+        result = await self._post("tools/call", {"name": tool, "arguments": args})
+        if result.get("isError"):
+            text = next((part.get("text") for part in result.get("content") or [] if part.get("text")), "")
+            try:
+                text = json.loads(text)["message"]
+            except (ValueError, KeyError, TypeError):
+                pass
+            raise RuntimeError(text or f"T3 Code's {tool} failed.")
+        return result.get("structuredContent") or {}
+
+
+ALL_PROJECTS = {"all", "*", "all projects", "every project", "everything"}
+
+
+def _hours_idle(thread: dict, now: datetime) -> float:
+    """Hours since T3 Code last recorded activity on the thread. One whose
+    age cannot be read counts as fresh, so it is never swept up by age."""
+    try:
+        return (now - datetime.fromisoformat(thread["updatedAt"].replace("Z", "+00:00"))).total_seconds() / 3600
+    except (KeyError, ValueError, AttributeError, TypeError):
+        return 0.0
+
+
+async def archive_threads(project: str = "", threads: str = "", idle_hours=None, settle: bool = False) -> str:
+    """Archive the named threads, or with none named the finished threads in
+    the project (or in every project, with project "all") that have had no
+    activity for `idle_hours`. Archived threads leave the thread list but
+    keep everything, and can be brought back from T3 Code. With `settle`
+    they go to T3 Code's Settled group instead and stay in the list."""
+    wanted = [t for t in re.split(r"[\s,;]+", str(threads or "").strip()) if t]
+    project = str(project or "").strip().strip('"')
+    everywhere = project.lower() in ALL_PROJECTS
+    action, verb = ("settle", "Settled") if settle else ("archive", "Archived")
+    nothing = f"Nothing was {verb.lower()}."
+    if not wanted and not project:
+        return f"Say which project to tidy (or all), or which thread ids to {action}. {nothing}"
+    try:
+        # Unasked, a sweep of every project or into Settled only takes threads idle for a day.
+        hours = (24.0 if everywhere or settle else 0.0) if idle_hours in (None, "") else max(0.0, float(idle_hours))
+    except (TypeError, ValueError):
+        return f"idle_hours must be a number of hours. {nothing}"
+    folder = None if wanted or everywhere else _project_path(project)
+    try:
+        token = MCP_TOKEN.read_text(encoding="utf-8").strip()
+    except OSError:
+        return await _start_sign_in()
+    titles, skipped, recent, done, failed = {}, 0, 0, [], []
+    try:
+        async with httpx.AsyncClient(timeout=30) as http:
+            mcp = _Mcp(http, _origin(), token)
+            await mcp.open()
+            if not wanted:
+                scope = {"allProjects": True}
+                if not everywhere:
+                    found, cursor = [], 0
+                    while cursor is not None:
+                        page = await mcp.call("t3_project_list", cursor=cursor, limit=100)
+                        found += page["projects"]
+                        cursor = page.get("nextCursor")
+                    project_id = next((p["id"] for p in found if _same_folder(p["workspaceRoot"], folder)), None)
+                    if project_id is None:
+                        return f"T3 Code did not list that project. {nothing}"
+                    scope = {"projectId": project_id}
+                now, cursor = datetime.now(timezone.utc), 0
+                while cursor is not None:
+                    page = await mcp.call("t3_thread_list", **scope, cursor=cursor, limit=100, includeSubagents=False)
+                    for thread in page["threads"]:
+                        if thread["status"] not in FINISHED:
+                            skipped += 1
+                        elif settle and thread.get("settled"):
+                            pass   # already there
+                        elif hours and _hours_idle(thread, now) < hours:
+                            recent += 1
+                        else:
+                            titles[thread["threadId"]] = thread["title"]
+                    cursor = page.get("nextCursor")
+                wanted = list(titles)
+            for thread_id in wanted:
+                try:
+                    await mcp.call("t3_thread_organize", action=action, threadId=thread_id)
+                    done.append(titles.get(thread_id, thread_id))
+                except RuntimeError as e:
+                    failed.append(f"{thread_id}: {e}")
+    except NotSignedIn:
+        MCP_TOKEN.unlink(missing_ok=True)   # expired, or revoked in T3 Code
+        return await _start_sign_in()
+    except httpx.HTTPError as e:
+        return f"Could not reach T3 Code ({e.__class__.__name__}). Is it open? {verb} {len(done)} before that."
+    if any("broader than parent mode" in f for f in failed):
+        # Signed in with less access than those threads run with: sign in again.
+        MCP_TOKEN.unlink(missing_ok=True)
+        return f"{verb} {len(done)}, but the rest need a sign-in with full access. " + await _start_sign_in()
+    lines = [f"{verb} {len(done)} thread{'' if len(done) == 1 else 's'}." if done else nothing]
+    lines += [f"  {title[:80]}" for title in done[:30]]
+    if len(done) > 30:
+        lines.append(f"  ... and {len(done) - 30} more")
+    if skipped:
+        lines.append(f"Left alone {skipped} that {'is' if skipped == 1 else 'are'} still working, waiting on the user or not started.")
+    if recent:
+        lines.append(f"Left alone {recent} finished but active within the last {hours:g} hours.")
+    if failed:
+        lines += [f"Could not {action}:"] + [f"  {f}" for f in failed[:10]]
+    if done and settle:
+        lines.append("They are in T3 Code's Settled group: still in the app, nothing archived or deleted, and any can be unsettled there.")
+    elif done:
+        lines.append("They are kept, not deleted, and can be restored from the archived threads in T3 Code.")
     return "\n".join(lines)

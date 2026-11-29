@@ -210,7 +210,7 @@ def key(cfg, role) -> str:
         env = PROVIDERS[chosen["provider"]].get("env")
         found = os.environ.get(env, "").strip() if env else ""
     if not found and chosen["provider"] == "openai":
-        found = _read(KEY_DIR / "openai.key")  # the one her backup voice already uses
+        found = _read(KEY_DIR / "openai.key")  # an older key file, if one is still there
     return found
 
 

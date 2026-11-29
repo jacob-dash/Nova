@@ -5,9 +5,25 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Companion</title>
 <link rel="stylesheet" href="style.css">
+<link rel="stylesheet" href="companion.css">
 </head>
 <body>
 <div id="app">
+  <button type="button" id="btn-companion" aria-controls="companion-panel" aria-expanded="false">Companion</button>
+  <aside id="companion-panel" aria-label="Companion workspace" hidden>
+    <header><strong>Here with you</strong><button type="button" id="close-companion" aria-label="Close companion panel">×</button></header>
+    <nav aria-label="Companion sections">
+      <button type="button" data-companion-tab="recap" aria-pressed="true">Where were we?</button>
+      <button type="button" data-companion-tab="memory" aria-pressed="false">Notebook</button>
+      <button type="button" data-companion-tab="tasks" aria-pressed="false">Task shelf</button>
+      <button type="button" data-companion-tab="routines" aria-pressed="false">Routines</button>
+    </nav>
+    <div id="companion-quiet"><label><input type="checkbox" id="quiet-company"> Quiet company</label>
+      <label><input type="checkbox" id="auto-quiet" checked> Respect Windows busy / fullscreen</label>
+      <small id="quiet-reason" role="status"></small></div>
+    <p id="companion-error" role="alert" hidden></p>
+    <div id="companion-content"></div>
+  </aside>
   <section id="stage">
     <!-- The scene behind her, a picture from assets/backgrounds chosen under the gear. -->
     <div id="backdrop" aria-hidden="true"></div>
@@ -23,9 +39,17 @@
     <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="3"/><path d="M12.22 2h-.44a2 2 0 0 0-2 2v.18a2 2 0 0 1-1 1.73l-.43.25a2 2 0 0 1-2 0l-.15-.08a2 2 0 0 0-2.73.73l-.22.38a2 2 0 0 0 .73 2.73l.15.1a2 2 0 0 1 1 1.72v.51a2 2 0 0 1-1 1.74l-.15.09a2 2 0 0 0-.73 2.73l.22.38a2 2 0 0 0 2.73.73l.15-.08a2 2 0 0 1 2 0l.43.25a2 2 0 0 1 1 1.73V20a2 2 0 0 0 2 2h.44a2 2 0 0 0 2-2v-.18a2 2 0 0 1 1-1.73l.43-.25a2 2 0 0 1 2 0l.15.08a2 2 0 0 0 2.73-.73l.22-.39a2 2 0 0 0-.73-2.73l-.15-.08a2 2 0 0 1-1-1.74v-.5a2 2 0 0 1 1-1.74l.15-.09a2 2 0 0 0 .73-2.73l-.22-.38a2 2 0 0 0-2.73-.73l-.15.08a2 2 0 0 1-2 0l-.43-.25a2 2 0 0 1-1-1.73V4a2 2 0 0 0-2-2z"/></svg>
   </button>
   <div id="settings" hidden>
+    <p><a href="research.html" target="_blank" rel="noopener">Research workspace · investigations, jobs & briefings</a></p>
+    <p><a href="/brief" target="_blank" rel="noopener" style="color:inherit">Morning brief ↗</a></p>
+    <a href="/dashboard" target="_blank" rel="noopener" style="color:inherit">Application dashboard ↗</a>
     <label title="Keep listening and answer whenever you speak"><input type="checkbox" id="opt-mic" checked> Mic</label>
     <label title="Let your voice cut her off mid-sentence. Use headphones, or she will interrupt herself."><input type="checkbox" id="opt-interrupt"> Interrupt her by voice</label>
     <label title="Speak replies aloud"><input type="checkbox" id="opt-voice" checked> Voice</label>
+    <div id="volume-row" title="How loud her voice is here. Changes nothing else: not the PC's volume, not other programs, not what she sends to Discord.">
+      <label for="opt-volume">Voice volume</label>
+      <input type="range" id="opt-volume" min="0" max="100" step="5" value="100">
+      <span id="opt-volume-value">100%</span>
+    </div>
     <label title="Run commands, write files and start T3 Code work without asking first. Tools marked 'always asks' under Tools still ask."><input type="checkbox" id="opt-auto" checked> Auto-approve actions</label>
     <label title="Let her start conversations when you go quiet"><input type="checkbox" id="opt-idle"> Unprompted chatter</label>
     <label title="Let her say something when you pat, boop or poke her. She reacts with her body either way."><input type="checkbox" id="opt-touch" checked> Talk back when touched</label>
@@ -69,7 +93,7 @@
     <form id="composer">
       <!-- Pictures waiting to go with your next message. -->
       <div id="attachments" hidden></div>
-      <button type="button" id="btn-mic" title="Turn hands-free listening on or off (Insert, from any window)" aria-label="Microphone">
+      <button type="button" id="btn-mic" title="Turn hands-free listening on or off (Mouse Button 5, from any window)" aria-label="Microphone">
         <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="9" y="3" width="6" height="11" rx="3"/><path d="M5 11a7 7 0 0 0 14 0M12 18v3"/></svg>
       </button>
       <button type="button" id="btn-image" class="tool-btn" title="Show her a picture (you can also paste one or drop it anywhere)" aria-label="Attach a picture">
@@ -80,7 +104,10 @@
       </button>
       <input type="file" id="file-image" accept="image/*" multiple hidden>
       <textarea id="input" rows="1" placeholder="Say something…"></textarea>
-      <button type="submit" id="btn-send">Send</button>
+      <button type="submit" id="btn-send" title="Send" aria-label="Send">
+        <svg class="icon-send" viewBox="0 0 24 24" aria-hidden="true"><path d="M21 3L10 14M21 3l-7 18-4-7-7-4z"/></svg>
+        <svg class="icon-stop" viewBox="0 0 24 24" aria-hidden="true"><rect x="6" y="6" width="12" height="12" rx="2"/></svg>
+      </button>
     </form>
   </div>
 </div>
@@ -90,5 +117,6 @@
 <script src="vendor/cubism4.min.js"></script>
 <script src="avatar.js"></script>
 <script src="app.js"></script>
+<script src="companion.js"></script>
 </body>
 </html>

@@ -1,0 +1,100 @@
+<!doctype html>
+<!-- Nova's face for a Discord call: only the avatar and a room behind her, no
+     chat and no socket. bridge.mjs opens this in a hidden browser, films it and
+     moves her mouth and mood from outside (Avatar.mouth, Avatar.setEmotion)
+     and shows what her tools are doing (toolStart, toolEnd).
+     Everything except this file is served straight from ../web. -->
+<html>
+<head>
+<meta charset="utf-8">
+<title>Nova call view</title>
+<style>
+  html, body { height: 100%; margin: 0; overflow: hidden; background: #1c1626; }
+  #stage { position: absolute; inset: 0; overflow: hidden; background: center / cover no-repeat; }
+  #avatar { position: absolute; inset: 0; width: 100%; height: 100%; display: block; }
+
+  /* What she is doing: the page's tool cards (web/style.css, .tool), drawn
+     1.75 times the size because this picture is watched on a phone. --u is one
+     of the page's pixels. Kept below the top edge, where Discord puts its own
+     buttons over the picture. */
+  :root {
+    --u: 1.75px;
+    --ink: #3a1436; --ink-soft: #8a5f88; --glass: #ffffffd9; --glass-line: #ffb6dc;
+    --accent-2: #b98cff; --danger: #f0647a; --ok: #3fc98a;
+  }
+  #toasts {
+    position: absolute; top: 8%; left: calc(14 * var(--u)); width: calc(100% - 28 * var(--u));
+    display: flex; flex-direction: column; gap: calc(8 * var(--u));
+    color: var(--ink); font: calc(13 * var(--u))/1.5 "Segoe UI Variable Text", "Segoe UI", system-ui, sans-serif;
+  }
+  .tool {
+    box-sizing: border-box; max-width: calc(380 * var(--u)); align-self: flex-start; min-width: 40%;
+    background: var(--glass); border: calc(1.5 * var(--u)) solid var(--glass-line);
+    border-left: calc(4 * var(--u)) solid var(--accent-2); border-radius: calc(14 * var(--u));
+    box-shadow: 0 calc(8 * var(--u)) calc(28 * var(--u)) #c66aa038; backdrop-filter: blur(10px);
+    padding: calc(9 * var(--u)) calc(13 * var(--u)); animation: pop .25s ease-out;
+  }
+  .tool.done { border-left-color: var(--ok); }
+  .tool.failed { border-left-color: var(--danger); }
+  .tool .title { color: var(--ink-soft); }
+  .tool .title b { color: var(--ink); }
+  .tool pre {
+    margin: calc(6 * var(--u)) 0 0; padding: calc(7 * var(--u)) calc(9 * var(--u)); background: #3a14360f;
+    border-radius: calc(8 * var(--u)); overflow: hidden; max-height: calc(120 * var(--u));
+    white-space: pre-wrap; overflow-wrap: anywhere; font: calc(12 * var(--u))/1.45 Consolas, monospace;
+  }
+  .tool pre:empty { display: none; }
+  .leaving { opacity: 0; transform: translateX(calc(-12 * var(--u))); transition: opacity .5s, transform .5s; }
+  @keyframes pop { from { opacity: 0; transform: translateY(calc(-6 * var(--u))); } }
+</style>
+</head>
+<body>
+<section id="stage"><canvas id="avatar"></canvas><div id="toasts"></div></section>
+<script src="vendor/live2dcubismcore.min.js"></script>
+<script src="vendor/pixi.min.js"></script>
+<script src="vendor/cubism4.min.js"></script>
+<script src="avatar.js"></script>
+<script>
+  const query = new URLSearchParams(location.search);
+  const scene = query.get('scene');
+  if (scene) document.getElementById('stage').style.backgroundImage = `url("${scene}")`;
+  let talking = false;
+  const cards = new Map();      // the tools running now, by call id
+  Avatar.activity = () => (cards.size ? 'working' : talking ? 'speaking' : 'idle');
+  window.setTalking = (on) => { talking = on; };
+
+  // Her tool cards, as on the page (toolCard and finishTool in web/app.js):
+  // one appears when a tool starts, turns to "done" or "not run" when it ends
+  // and fades a few seconds later. Nobody can click a video, so there is no
+  // Allow / Deny and no result to unfold.
+  const leave = (el, afterMs) => setTimeout(() => {
+    el.classList.add('leaving');
+    setTimeout(() => el.remove(), 600);
+  }, afterMs);
+  window.toolStart = (id, name, text) => {
+    const el = Object.assign(document.createElement('div'), { className: 'tool' });
+    const title = Object.assign(document.createElement('div'), { className: 'title' });
+    title.innerHTML = '<b></b> <span></span>';
+    title.firstChild.textContent = name.replace(/_/g, ' ');
+    el.append(title, Object.assign(document.createElement('pre'), { textContent: text }));
+    document.getElementById('toasts').append(el);
+    cards.get(id)?.remove();
+    cards.set(id, el);
+  };
+  window.toolEnd = (id, ok) => {
+    const el = cards.get(id);
+    if (!el) return;
+    cards.delete(id);
+    Avatar.gesture(ok ? 'nod' : 'shake');
+    el.classList.add(ok ? 'done' : 'failed');
+    el.querySelector('.title span').textContent = ok ? '— done' : '— not run';
+    leave(el, ok ? 7000 : 14000);
+  };
+  // The conversation was cut off: nothing more will be heard about these.
+  window.toolsGone = () => { for (const el of cards.values()) leave(el, 0); cards.clear(); };
+  Avatar.load(query.get('model'))
+    .then(() => { window.avatarReady = true; })
+    .catch((e) => { window.avatarError = String(e); });
+</script>
+</body>
+</html>

@@ -1,0 +1,31 @@
+[package]
+name = "nova-bridge"
+version = "0.1.0"
+edition = "2021"
+description = "Nova's Discord bridge: the part that is always running"
+publish = false
+
+[[bin]]
+name = "nova-bridge"
+path = "src/main.rs"
+
+[dependencies]
+anyhow = "1"
+base64 = "0.22"
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+fancy-regex = "0.14"
+fastrand = "2"
+futures-util = { version = "0.3", default-features = false, features = ["sink", "std"] }
+iana-time-zone = "0.1"
+regex = "1"
+reqwest = { version = "0.12", default-features = false, features = ["native-tls", "json", "stream", "multipart"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["preserve_order"] }
+tokio = { version = "1", features = ["rt", "macros", "time", "process", "io-util", "sync", "signal"] }
+tokio-tungstenite = { version = "0.26", features = ["native-tls"] }
+
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1
+strip = true

@@ -1,0 +1,99 @@
+{
+  "Version": 3,
+  "FileReferences": {
+    "Moc": "NovaFox.moc3",
+    "Textures": [
+      "texture_00.png",
+      "texture_01.png",
+      "texture_02.png"
+    ],
+    "Physics": "NovaFox.physics3.json",
+    "DisplayInfo": "NovaFox.cdi3.json",
+    "Motions": {
+      "Idle": [
+        {
+          "File": "motions/quiet.motion3.json",
+          "FadeInTime": 0.55,
+          "FadeOutTime": 0.55
+        },
+        {
+          "File": "motions/listen.motion3.json",
+          "FadeInTime": 0.5,
+          "FadeOutTime": 0.5
+        },
+        {
+          "File": "motions/settle.motion3.json",
+          "FadeInTime": 0.55,
+          "FadeOutTime": 0.55
+        }
+      ],
+      "Wave": [
+        {
+          "File": "motions/wave.motion3.json",
+          "FadeInTime": 0.22,
+          "FadeOutTime": 0.22
+        }
+      ],
+      "Cheer": [
+        {
+          "File": "motions/cheer.motion3.json",
+          "FadeInTime": 0.19,
+          "FadeOutTime": 0.19
+        }
+      ],
+      "Shy": [
+        {
+          "File": "motions/shy.motion3.json",
+          "FadeInTime": 0.26,
+          "FadeOutTime": 0.26
+        }
+      ],
+      "TapBody": [
+        {
+          "File": "motions/startle.motion3.json",
+          "FadeInTime": 0.12,
+          "FadeOutTime": 0.12
+        }
+      ]
+    }
+  },
+  "Groups": [
+    {
+      "Target": "Parameter",
+      "Name": "EyeBlink",
+      "Ids": [
+        "ParamEyeLOpen",
+        "ParamEyeROpen"
+      ]
+    },
+    {
+      "Target": "Parameter",
+      "Name": "LipSync",
+      "Ids": [
+        "ParamMouthOpenY"
+      ]
+    }
+  ],
+  "HitAreas": [
+    {
+      "Id": "ArtFace",
+      "Name": "Head"
+    },
+    {
+      "Id": "ArtBody",
+      "Name": "Body"
+    },
+    {
+      "Id": "ArtEarLeft",
+      "Name": "EarLeft"
+    },
+    {
+      "Id": "ArtEarRight",
+      "Name": "EarRight"
+    },
+    {
+      "Id": "ArtTail",
+      "Name": "Tail"
+    }
+  ]
+}

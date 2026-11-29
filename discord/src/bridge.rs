@@ -1,0 +1,1417 @@
+// The bridge itself: who wrote what where, and what is done about it. Written
+// conversation, the ! commands, reminders and pictures all happen here. A call
+// is handed to the call helper (bridge.mjs, started for the length of the call
+// and gone again afterwards), which is told what the owner writes meanwhile.
+use crate::discord::{run_gateway, Account, Event, Fatal};
+use crate::nova::{Notice, Nova, Reply};
+use crate::text::{self, pieces, u16len, MESSAGE_ROOM};
+use crate::{fail, Cfg};
+use anyhow::{anyhow, Result};
+use base64::Engine;
+use futures_util::StreamExt;
+use regex::Regex;
+use serde_json::{json, Value};
+use std::cell::{Cell, RefCell};
+use std::collections::{HashSet, VecDeque};
+use std::future::Future;
+use std::path::{Path, PathBuf};
+use std::pin::Pin;
+use std::process::Stdio;
+use std::rc::Rc;
+use std::sync::LazyLock;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::sync::{mpsc, oneshot, Notify};
+use tokio::task::spawn_local;
+
+const NO_WINDOW: u32 = 0x0800_0000; // nothing the bridge starts ever shows a console
+
+pub struct Test {
+    pub text: String,
+    pub answer: String,
+    pub pictures: Vec<String>,
+}
+
+/// Somewhere an answer can be posted.
+#[derive(Clone)]
+pub enum Channel {
+    Discord { account: Rc<Account>, id: String, name: Option<String> },
+    /// --selftest-text: the console stands in for the DM.
+    Console { name: Option<String> },
+}
+
+impl Channel {
+    fn is(&self, other: &Channel) -> bool {
+        match (self, other) {
+            (Channel::Discord { id: a, .. }, Channel::Discord { id: b, .. }) => a == b,
+            (Channel::Console { .. }, Channel::Console { .. }) => true,
+            _ => false,
+        }
+    }
+    /// How a place that is not the DM is called: "#general" or "a group chat".
+    fn place(&self) -> String {
+        match self {
+            Channel::Discord { name: Some(name), .. } | Channel::Console { name: Some(name) } => format!("#{name}"),
+            _ => "a group chat".to_string(),
+        }
+    }
+}
+
+/// A picture attached to a message. The name only decides what counts as a
+/// picture; it is never used as a file name here.
+#[derive(Clone)]
+pub struct Shared {
+    url: String,
+    name: String,
+    size: u64,
+}
+
+/// One reply of hers. A newer message (or the stop key) aborts it: what is
+/// left of it is then not posted.
+struct Turn {
+    aborted: Cell<bool>,
+    wake: Notify,
+    line: tokio::sync::Mutex<()>, // her posts go out one at a time, in order
+}
+
+impl Turn {
+    fn new() -> Rc<Self> {
+        Rc::new(Turn { aborted: Cell::new(false), wake: Notify::new(), line: tokio::sync::Mutex::new(()) })
+    }
+    fn abort(&self) {
+        self.aborted.set(true);
+        self.wake.notify_waiters();
+    }
+    async fn cancelled(&self) {
+        while !self.aborted.get() {
+            self.wake.notified().await;
+        }
+    }
+}
+
+/// Her request for an OK, waiting for the owner's yes or no.
+struct Asking {
+    id: u64,
+    place: Channel,
+    answer: RefCell<Option<oneshot::Sender<bool>>>,
+}
+
+#[derive(Default)]
+struct State {
+    asking: Option<Rc<Asking>>,
+    turn: Option<Rc<Turn>>,
+    picture_to: Option<Channel>, // where a picture she makes is posted
+    drawing: HashSet<String>,    // her generate_image calls under way, by id
+    sherlock_waiting: VecDeque<(Vec<String>, Channel)>,
+    sherlock_running: bool,
+    record_search_running: bool,
+    discovery_running: bool,
+    helper: Option<mpsc::UnboundedSender<String>>, // the call helper, while a call is on
+    ringing: bool,
+    unsent: bool,
+    handing: bool,
+    counter: u64,
+}
+
+pub struct App {
+    cfg: Cfg,
+    nova: Rc<Nova>,
+    web: reqwest::Client, // for Discord's file servers: no redirects followed
+    user: Option<Rc<Account>>,
+    bot: RefCell<Option<Rc<Account>>>,
+    test: Option<Test>,
+    voice: bool, // Nova has a voice
+    st: RefCell<State>,
+}
+
+struct Typing(tokio::task::JoinHandle<()>);
+impl Drop for Typing {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+fn now_ms() -> f64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).map_or(0.0, |d| d.as_millis() as f64)
+}
+
+fn cut(text: &str, most: usize) -> String {
+    if u16len(text) > most { format!("{}…", &text[..text::prefix_u16(text, most)]) } else { text.to_string() }
+}
+
+fn id_text(v: &Value) -> String {
+    v.as_str().map_or_else(|| v.to_string(), str::to_string)
+}
+
+static SHARED_NAME: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)\.(png|jpe?g|webp|gif)$").unwrap());
+static SHARED_FILE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^shared-[\w-]+\.(png|jpg|gif|webp)$").unwrap());
+static PICTURE_FILE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)\.(png|jpe?g|webp)$").unwrap());
+static IMAGE_SAVED: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?m)^(?:Image|Screenshot) saved: (.+)$").unwrap());
+/// Her tools whose result names pictures to post ("Image saved:" or
+/// "Screenshot saved:" lines): plugins/image_gen.py and plugins/screenshots.py.
+const PICTURE_TOOLS: [&str; 2] = ["generate_image", "send_screenshots"];
+/// Tools the owner is asked about even with DISCORD_APPROVE_ALL=1: what they
+/// send cannot be taken back, and a screen can show anything.
+const ALWAYS_ASKS: [&str; 1] = ["send_screenshots"];
+static REPORT_LINE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?m)^Report: (.+)$").unwrap());
+static REPORT_NAME: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^search-[a-f0-9]{32}\.txt$").unwrap());
+static OUTBOX_NAME: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^job-(\d+)\.json$").unwrap());
+static CANCEL_REMINDER: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)^(?:cancel|delete|remove)\s+#?(\d+)$").unwrap());
+static NUMBER: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^#?(\d+)$").unwrap());
+static VOICE_WORD: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)^!(enroll|enrol|forgetvoice)(?:\s+(\w+))?$").unwrap());
+static SUBMIT: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^--submit(?:\s|$)").unwrap());
+
+const SHARED_HOSTS: [&str; 2] = ["cdn.discordapp.com", "media.discordapp.net"];
+const SHARED_MAX: usize = 4; // pictures taken from one message
+const SHARED_BYTES: u64 = 8 << 20; // the most one picture may weigh
+const SHARED_TOTAL: u64 = 11 << 20; // and all of one message's: as base64 they must fit one 16 MB websocket message
+const SHARED_KEEP_MS: f64 = 3600e3; // a file older than this is left over
+const SHARED_KEEP_BYTES: u64 = 64 << 20; // the folder never holds more than this
+
+/// The image attachments on a message.
+fn shared_in(msg: &Value) -> Vec<Shared> {
+    let mut out = Vec::new();
+    for a in msg["attachments"].as_array().into_iter().flatten() {
+        let Some(url) = a["url"].as_str() else { continue };
+        let mut name = a["filename"].as_str().unwrap_or("").to_string();
+        if !SHARED_NAME.is_match(&name) {
+            if let Ok(parsed) = reqwest::Url::parse(url) {
+                name = parsed.path().rsplit('/').next().unwrap_or("").to_string();
+            }
+        }
+        if SHARED_NAME.is_match(&name) {
+            out.push(Shared { url: url.to_string(), name, size: a["size"].as_u64().unwrap_or(0) });
+        }
+    }
+    out
+}
+
+impl App {
+    fn on(&self, key: &str, fallback: bool) -> bool {
+        self.cfg.on(key, fallback)
+    }
+    fn calls(&self) -> bool {
+        self.user.is_some()
+    }
+    fn rings(&self) -> bool {
+        self.calls() && self.on("DISCORD_REMINDER_CALL", true)
+    }
+    fn in_call(&self) -> bool {
+        self.st.borrow().helper.is_some()
+    }
+
+    // ------------------------------------------------------------- posting ----
+    /// One message. quiet: it can hold any text, so nobody is pinged by it.
+    async fn send(self: &Rc<Self>, channel: &Channel, words: &str, quiet: bool) -> Result<()> {
+        match channel {
+            Channel::Discord { account, id, .. } => account.send(id, words, quiet).await,
+            Channel::Console { .. } => {
+                println!("--- message, {} characters ---\n{words}", u16len(words));
+                // Her question gets the answer the test was given.
+                let question = self.st.borrow().asking.as_ref().map(|a| a.id);
+                if let (Some(question), Some(test)) = (question, self.test.as_ref()) {
+                    let (app, channel, answer) = (self.clone(), channel.clone(), test.answer.clone());
+                    spawn_local(async move {
+                        tokio::time::sleep(Duration::from_millis(50)).await;
+                        if app.st.borrow().asking.as_ref().map(|a| a.id) == Some(question) {
+                            println!("--- you: {answer} ---");
+                            app.wrote_boxed(channel, answer, "user", Vec::new()).await;
+                        }
+                    });
+                }
+                Ok(())
+            }
+        }
+    }
+
+    /// Post text in a channel, in as many messages as it takes.
+    async fn post(self: &Rc<Self>, channel: &Channel, words: &str, quiet: bool) -> Result<()> {
+        for piece in pieces(words, MESSAGE_ROOM) {
+            self.send(channel, &piece, quiet).await?;
+        }
+        Ok(())
+    }
+
+    async fn send_file(&self, channel: &Channel, file: &Path, name: &str, words: &str) -> Result<()> {
+        match channel {
+            Channel::Discord { account, id, .. } => account.send_file(id, file, name, words).await,
+            Channel::Console { .. } => {
+                println!("--- attachment: {} ---{}", file.display(), if words.is_empty() { String::new() } else { format!("\n{words}") });
+                Ok(())
+            }
+        }
+    }
+
+    /// Show her as typing in a channel until the returned value is dropped.
+    /// Discord drops the line after ten seconds, so it is sent again before
+    /// that; not while she is only waiting for the owner (waits).
+    fn show_typing(self: &Rc<Self>, channel: &Channel, waits: bool) -> Typing {
+        let (app, channel) = (self.clone(), channel.clone());
+        Typing(spawn_local(async move {
+            loop {
+                if !(waits && app.st.borrow().asking.is_some()) {
+                    match &channel {
+                        Channel::Discord { account, id, .. } => account.typing(id).await,
+                        Channel::Console { .. } => println!("  (typing)"),
+                    }
+                }
+                tokio::time::sleep(Duration::from_secs(8)).await;
+            }
+        }))
+    }
+
+    /// Post a picture as an attachment. Only a file image_gen.py saved in its
+    /// own folder, or a screenshot in hers (app/screenshots.py), is ever sent,
+    /// whatever path is asked for.
+    async fn send_picture(&self, channel: &Channel, file: &str) -> Result<()> {
+        let real = std::path::absolute(file)?;
+        let shown = real.to_string_lossy();
+        let inside = ["images", "screenshots"].iter().any(|name| {
+            let folder = format!("{}{}", self.cfg.home.join(name).to_string_lossy().to_lowercase(), std::path::MAIN_SEPARATOR);
+            shown.to_lowercase().starts_with(&folder)
+        });
+        if !inside || !PICTURE_FILE.is_match(&shown) || !real.is_file() {
+            return Err(anyhow!("that is not a picture in the images or screenshots folder"));
+        }
+        let name = real.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        self.send_file(channel, &real, &name, "").await
+    }
+
+    // -------------------------------------------------------------- Python ----
+    /// Run one of the Python scripts beside the bridge with Nova's Python. No
+    /// shell: the words go to it as separate arguments, exactly as written.
+    /// Gives back what it printed, its notes when asked for, and why it failed.
+    async fn python(&self, script: &str, words: &[String], seconds: u64, notes: bool) -> (String, String, Option<String>) {
+        let mut command = tokio::process::Command::new(self.cfg.python());
+        command
+            .arg(self.cfg.here.join(script))
+            .args(words)
+            .current_dir(&self.cfg.root)
+            .env("PYTHONIOENCODING", "utf-8")
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(if notes { Stdio::piped() } else { Stdio::null() })
+            .kill_on_drop(true);
+        #[cfg(windows)]
+        command.creation_flags(NO_WINDOW);
+        let mut child = match command.spawn() {
+            Ok(child) => child,
+            Err(e) => return (String::new(), String::new(), Some(format!("Python did not start ({e})"))),
+        };
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        let (mut stdout, stderr) = (child.stdout.take().unwrap(), child.stderr.take());
+        let read = async {
+            let notes = async {
+                if let Some(mut stderr) = stderr {
+                    let _ = stderr.read_to_end(&mut err).await;
+                }
+            };
+            let _ = tokio::join!(stdout.read_to_end(&mut out), notes);
+        };
+        let why = match tokio::time::timeout(Duration::from_secs(seconds), read).await {
+            Err(_) => {
+                let _ = child.kill().await;
+                Some("it took too long".to_string())
+            }
+            Ok(()) => match child.wait().await {
+                Ok(status) if status.success() => None,
+                Ok(status) => Some(format!("exit code {}", status.code().unwrap_or(-1))),
+                Err(e) => Some(e.to_string()),
+            },
+        };
+        out.truncate(1 << 20);
+        (String::from_utf8_lossy(&out).into_owned(), String::from_utf8_lossy(&err).into_owned(), why)
+    }
+
+    /// Run lookup.py and give back what it printed.
+    async fn lookup(&self, what: &str, words: &[String]) -> String {
+        let mut all = vec![what.to_string()];
+        all.extend_from_slice(words);
+        let (out, _, why) = self.python("lookup.py", &all, text::lookup_seconds(what), false).await;
+        if !out.trim().is_empty() {
+            return out.trim().to_string();
+        }
+        log!("lookup {what} failed: {}", why.unwrap_or_else(|| "it printed nothing".into()));
+        "I couldn't look that up just now (the reason is in the bridge's log).".to_string()
+    }
+
+    /// Make a picture: the saved file's path, or one plain line saying why not.
+    async fn make_image(&self, shape: &str, quality: &str, prompt: &str) -> Result<String, String> {
+        let words = [shape.to_string(), quality.to_string(), prompt.to_string()];
+        let (out, notes, why) = self.python("image.py", &words, 420, true).await;
+        // Diagnostic output; never contains a provider API key.
+        for note in notes.lines().filter(|n| n.starts_with("[image]")) {
+            log!(" {}", cut(note.trim(), 300).trim_end_matches('…'));
+        }
+        let made: Value = out.trim().lines().last().and_then(|l| serde_json::from_str(l).ok()).unwrap_or(Value::Null);
+        if let Some(path) = made["path"].as_str().filter(|p| !p.is_empty()) {
+            return Ok(path.to_string());
+        }
+        if let Some(error) = made["error"].as_str().filter(|e| !e.is_empty()) {
+            return Err(error.to_string());
+        }
+        log!("image failed: {}", why.unwrap_or_else(|| "it printed nothing".into()));
+        Err("I couldn't make that picture just now (the reason is in the bridge's log).".to_string())
+    }
+
+    // ------------------------------------------------------------ sherlock ----
+    /// Only attach reports generated inside Nova's Sherlock report directory.
+    async fn send_sherlock_report(&self, channel: &Channel, answer: &str) -> String {
+        let Some(found) = REPORT_LINE.captures(answer) else { return answer.to_string() };
+        let line = found.get(0).unwrap().as_str();
+        let attach = async {
+            let folder = std::fs::canonicalize(self.cfg.root.join("data").join("sherlock"))?;
+            let file = std::fs::canonicalize(found[1].trim())?;
+            let name = file.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+            let inside = file.parent().is_some_and(|p| p.to_string_lossy().to_lowercase() == folder.to_string_lossy().to_lowercase());
+            if !inside || !REPORT_NAME.is_match(&name) {
+                return Err(anyhow!("invalid report path"));
+            }
+            self.send_file(channel, &file, "sherlock-report.txt", "").await
+        };
+        match attach.await {
+            Ok(()) => answer.replace(line, "Full report attached."),
+            Err(e) => {
+                log!("could not attach Sherlock report: {e}");
+                answer.replace(line, "The report is saved on the PC; I could not attach it here.")
+            }
+        }
+    }
+
+    /// !sherlock lookups run one after another: a lookup takes a minute or
+    /// more, so a second one asked for meanwhile waits its turn. Each result
+    /// is posted where it was asked for as soon as it is done.
+    async fn run_sherlock_queue(self: &Rc<Self>) {
+        self.st.borrow_mut().sherlock_running = true;
+        loop {
+            let next = self.st.borrow_mut().sherlock_waiting.pop_front();
+            let Some((words, channel)) = next else { break };
+            let typed = self.show_typing(&channel, false);
+            let found = self.lookup("sherlock", &words).await;
+            let answer = self.send_sherlock_report(&channel, &found).await;
+            match self.post(&channel, &answer, true).await {
+                Ok(()) => log!("  sherlock lookup for {} posted, {} still waiting", words[0], self.st.borrow().sherlock_waiting.len()),
+                Err(e) => log!("could not post a Sherlock result: {e}"), // the next one still runs
+            }
+            drop(typed);
+        }
+        self.st.borrow_mut().sherlock_running = false;
+    }
+
+    /// Sherlock lookups she was asked for over Discord. Her sherlock_search
+    /// tool only queues a lookup and Nova runs it in the background, long after
+    /// the reply that asked for it is over (plugins/sherlock.py). Each finished
+    /// one is left as a file in data/sherlock/outbox/ and posted here, in the
+    /// owner's DM, with its report. One that cannot be posted yet stays there.
+    async fn hand_over_sherlock(self: &Rc<Self>) {
+        if std::mem::replace(&mut self.st.borrow_mut().handing, true) {
+            return;
+        }
+        self.hand_over().await;
+        self.st.borrow_mut().handing = false;
+    }
+
+    async fn hand_over(self: &Rc<Self>) {
+        let outbox = self.cfg.root.join("data").join("sherlock").join("outbox");
+        let Ok(entries) = std::fs::read_dir(&outbox) else { return };
+        let mut jobs: Vec<(u64, String)> = entries
+            .flatten()
+            .filter_map(|e| {
+                let name = e.file_name().to_string_lossy().into_owned();
+                let number = OUTBOX_NAME.captures(&name)?[1].parse().ok()?;
+                Some((number, name))
+            })
+            .collect();
+        jobs.sort(); // in the order they were asked for
+        for (_, name) in jobs {
+            let file = outbox.join(&name);
+            let words = std::fs::read_to_string(&file)
+                .ok()
+                .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
+                .and_then(|job| job["text"].as_str().map(|t| t.trim().to_string()))
+                .unwrap_or_default();
+            if !words.is_empty() {
+                let Some(channel) = self.owner_channel("bot").await else { return }; // not signed in yet: at the next look
+                let answer = self.send_sherlock_report(&channel, &words).await;
+                if let Err(e) = self.post(&channel, &answer, true).await {
+                    return log!("could not post a queued Sherlock result yet: {e}");
+                }
+                log!("queued sherlock result posted: {name}");
+            }
+            if let Err(e) = std::fs::remove_file(&file) {
+                return log!("could not clear a posted Sherlock result: {e}");
+            }
+        }
+    }
+
+    // ----------------------------------------- pictures the owner shows her ----
+    // Each is downloaded from Discord's own file servers (nowhere else,
+    // whatever address the message carries) into a folder beside the log,
+    // handed to Nova with the message the way her page hands over a dropped
+    // picture, and deleted when her answer is done. Anything left behind (a
+    // crash, a restart) is swept away by age and by the folder's size.
+    fn shared_dir(&self) -> PathBuf {
+        self.cfg.work.join("shared")
+    }
+
+    fn sweep_shared(&self) {
+        let Ok(entries) = std::fs::read_dir(self.shared_dir()) else { return };
+        let mut files: Vec<(f64, u64, PathBuf)> = entries
+            .flatten()
+            .filter(|e| SHARED_FILE.is_match(&e.file_name().to_string_lossy()))
+            .filter_map(|e| {
+                let info = e.metadata().ok()?;
+                let at = info.modified().ok()?.duration_since(UNIX_EPOCH).ok()?.as_millis() as f64;
+                Some((at, info.len(), e.path()))
+            })
+            .collect();
+        files.sort_by(|a, b| a.0.total_cmp(&b.0));
+        let mut total: u64 = files.iter().map(|f| f.1).sum();
+        for (at, size, file) in files {
+            if now_ms() - at < SHARED_KEEP_MS && total <= SHARED_KEEP_BYTES {
+                continue;
+            }
+            if std::fs::remove_file(file).is_ok() {
+                total -= size;
+            }
+        }
+    }
+
+    /// Download one shared picture into the shared folder. room is how many
+    /// bytes it may still weigh. Fails with a line for the owner.
+    async fn fetch_shared(&self, picture: &Shared, room: u64) -> Result<PathBuf, String> {
+        let megabytes = SHARED_BYTES >> 20;
+        let heavy = || if room < SHARED_BYTES { "together they are too large for me".to_string() } else { format!("it is over {megabytes} MB") };
+        let from = reqwest::Url::parse(&picture.url).ok().filter(|u| {
+            u.scheme() == "https" && u.host_str().is_some_and(|h| SHARED_HOSTS.contains(&h)) && u.port().is_none() && u.username().is_empty() && u.password().is_none()
+        });
+        let Some(from) = from else { return Err("it is not on Discord's own file servers".into()) };
+        if picture.size > room {
+            return Err(heavy());
+        }
+        let reply = self.web.get(from).send().await.map_err(|_| "the download failed".to_string())?;
+        if !reply.status().is_success() {
+            return Err(format!("the download failed ({})", reply.status().as_u16()));
+        }
+        if reply.content_length().is_some_and(|n| n > room) {
+            return Err(heavy());
+        }
+        let mut data: Vec<u8> = Vec::new();
+        let mut body = reply.bytes_stream();
+        while let Some(part) = body.next().await {
+            data.extend_from_slice(&part.map_err(|_| "the download failed".to_string())?);
+            if data.len() as u64 > room {
+                return Err(heavy()); // whatever size was promised
+            }
+        }
+        let Some(kind) = text::picture_kind(&data) else { return Err("it is not a PNG, JPEG, WebP or GIF picture".into()) };
+        let folder = self.shared_dir();
+        let random: String = (0..8).map(|_| fastrand::alphanumeric().to_ascii_lowercase()).collect();
+        let file = folder.join(format!("shared-{}-{random}.{kind}", now_ms() as u64));
+        std::fs::create_dir_all(&folder).and_then(|_| std::fs::write(&file, &data)).map_err(|e| format!("I could not keep it on the PC ({e})"))?;
+        Ok(file)
+    }
+
+    /// Download a message's pictures: the files, and why any were left out,
+    /// one plain line each.
+    async fn fetch_all_shared(&self, shared: &[Shared]) -> (Vec<PathBuf>, Vec<String>) {
+        self.sweep_shared();
+        let (mut files, mut problems) = (Vec::new(), Vec::new());
+        let mut room = SHARED_TOTAL;
+        for (i, picture) in shared.iter().take(SHARED_MAX).enumerate() {
+            match self.fetch_shared(picture, SHARED_BYTES.min(room)).await {
+                Ok(file) => {
+                    room = room.saturating_sub(std::fs::metadata(&file).map_or(0, |m| m.len()));
+                    files.push(file);
+                }
+                Err(why) => problems.push(format!("{}: {why}", if shared.len() > 1 { format!("picture {}", i + 1) } else { "that picture".to_string() })),
+            }
+        }
+        if shared.len() > SHARED_MAX {
+            problems.push(format!("{} left out, I take {SHARED_MAX} pictures from one message at most", shared.len() - SHARED_MAX));
+        }
+        (files, problems)
+    }
+
+    /// Inspect original attachment bytes, before Nova's vision resizing.
+    async fn attachment_metadata(&self, attachments: &[Shared]) -> String {
+        let (files, problems) = self.fetch_all_shared(attachments).await;
+        let mut results = vec!["Metadata from the image(s) attached to this message. Discord may strip metadata; filesystem timestamps describe the downloaded copy.".to_string()];
+        for (index, file) in files.iter().enumerate() {
+            let path = file.to_string_lossy().into_owned();
+            let result = self.lookup("metadata", std::slice::from_ref(&path)).await;
+            let escaped = serde_json::to_string(&path).unwrap_or_default();
+            let shown = result.replace(escaped.trim_matches('"'), "[Discord attachment]").replace(&path, "[Discord attachment]");
+            results.push(format!("**Attached image {}**\n{shown}", index + 1));
+        }
+        if !problems.is_empty() {
+            results.push(format!("Images not inspected:\n{}", problems.join("\n")));
+        }
+        for file in files {
+            let _ = std::fs::remove_file(file);
+        }
+        results.join("\n\n")
+    }
+
+    async fn attachment_reverse(&self, attachments: &[Shared], rest: &str) -> String {
+        if attachments.len() != 1 {
+            return "Attach one image per `!reverse --submit` request.".to_string();
+        }
+        match self.fetch_shared(&attachments[0], SHARED_BYTES).await {
+            Ok(file) => {
+                let answer = self.lookup("reverse", &[rest.to_string(), file.to_string_lossy().into_owned()]).await;
+                let _ = std::fs::remove_file(file);
+                answer
+            }
+            Err(_) => "I could not download the attached image for reverse search. Please attach it again.".to_string(),
+        }
+    }
+
+    // ----------------------------------------------------------- reminders ----
+    // Kept by the bridge, so they come due whether or not Nova's page is open,
+    // and delivered as a DM, which is what makes the phone buzz. The list
+    // lives beside the log and is read and written whole at every change, so a
+    // restart loses nothing.
+    fn reminders_file(&self) -> PathBuf {
+        self.cfg.work.join(if self.test.is_some() { "reminders.test.json" } else { "reminders.json" })
+    }
+
+    fn reminders(&self) -> Vec<Value> {
+        let saved: Value = std::fs::read_to_string(self.reminders_file()).ok().and_then(|raw| serde_json::from_str(&raw).ok()).unwrap_or(Value::Null);
+        saved.as_array().map(|list| list.iter().filter(|r| r["due"].is_number() && r["text"].is_string()).cloned().collect()).unwrap_or_default()
+    }
+
+    fn save_reminders(&self, list: &[Value]) {
+        let file = self.reminders_file();
+        let partial = file.with_extension("json.tmp");
+        let saved = serde_json::to_string_pretty(list).map_err(anyhow::Error::from).and_then(|raw| {
+            std::fs::write(&partial, raw)?;
+            std::fs::rename(&partial, &file)?; // never a half-written list
+            Ok(())
+        });
+        if let Err(e) = saved {
+            log!("could not save the reminders: {e}");
+        }
+    }
+
+    fn remind(&self, rest: &str, via: &str) -> String {
+        if let Some(found) = CANCEL_REMINDER.captures(rest) {
+            return self.unremind(&found[1]);
+        }
+        if rest.eq_ignore_ascii_case("list") {
+            return self.list_reminders();
+        }
+        let (due, words) = match text::parse_reminder(rest, now_ms()) {
+            Ok(parsed) => parsed,
+            Err(line) => return line,
+        };
+        let mut list = self.reminders();
+        let id = list.iter().filter_map(|r| r["id"].as_i64()).max().unwrap_or(0) + 1;
+        list.push(json!({ "id": id, "text": words, "due": due.round() as i64, "via": via, "created": now_ms() as i64 }));
+        self.save_reminders(&list);
+        format!("Got it, reminder #{id}. I'll {} in our DM {}: {words}", if self.rings() { "call you and put it" } else { "message you" }, text::stamp(due))
+    }
+
+    fn list_reminders(&self) -> String {
+        let mut list = self.reminders();
+        if list.is_empty() {
+            return "No reminders are waiting. Set one with `!remind 20m take the pizza out`.".to_string();
+        }
+        list.sort_by(|a, b| a["due"].as_f64().unwrap_or(0.0).total_cmp(&b["due"].as_f64().unwrap_or(0.0)));
+        let mut lines = vec!["**Reminders waiting:**".to_string()];
+        lines.extend(list.iter().map(|r| format!("#{}: {}: {}", r["id"].as_i64().unwrap_or(0), text::stamp(r["due"].as_f64().unwrap_or(0.0)), r["text"].as_str().unwrap_or(""))));
+        lines.push("`!unremind <number>` cancels one.".to_string());
+        lines.join("\n")
+    }
+
+    fn unremind(&self, rest: &str) -> String {
+        let id = NUMBER.captures(rest).and_then(|m| m[1].parse::<i64>().ok()).unwrap_or(0);
+        let mut list = self.reminders();
+        let Some(at) = list.iter().position(|r| id != 0 && r["id"].as_i64() == Some(id)) else {
+            return if id != 0 {
+                format!("There is no reminder #{id}. `!reminders` shows what is waiting.")
+            } else {
+                "Which one? Use it like `!unremind 3`; `!reminders` shows the numbers.".to_string()
+            };
+        };
+        let gone = list.remove(at);
+        self.save_reminders(&list);
+        format!("Cancelled reminder #{id}: {}", gone["text"].as_str().unwrap_or(""))
+    }
+
+    /// The owner's DM, to post in unprompted: with the account the reminder was
+    /// set through when it is signed in, else the other. Always the owner's
+    /// own DM and nobody else's; None while neither account is connected.
+    async fn owner_channel(&self, via: &str) -> Option<Channel> {
+        if self.test.is_some() {
+            return Some(Channel::Console { name: None });
+        }
+        let ready = |a: Option<Rc<Account>>| a.filter(|a| a.ready.get());
+        let (bot, user) = (ready(self.bot.borrow().clone()), ready(self.user.clone()));
+        let first = if via == "bot" { bot.clone() } else { user.clone() };
+        for account in [first, bot, user].into_iter().flatten() {
+            if let Ok(id) = account.owner_dm(&self.cfg.owner).await {
+                return Some(Channel::Discord { account, id, name: None });
+            }
+        }
+        None
+    }
+
+    /// Post every reminder that has come due. One that cannot be posted (no
+    /// connection yet) stays on the list and is tried again at the next look.
+    async fn ring(self: &Rc<Self>) {
+        if std::mem::replace(&mut self.st.borrow_mut().ringing, true) {
+            return;
+        }
+        let now = now_ms();
+        let mut told = Vec::new();
+        for item in self.reminders().into_iter().filter(|r| r["due"].as_f64().unwrap_or(f64::MAX) <= now) {
+            let due = item["due"].as_f64().unwrap_or(now);
+            let words = item["text"].as_str().unwrap_or("");
+            let late = if now - due > 120e3 { format!("\n(This was due <t:{}:R>; I couldn't reach you until now.)", (due / 1000.0).round() as i64) } else { String::new() };
+            let posted = match self.owner_channel(item["via"].as_str().unwrap_or("")).await {
+                Some(channel) => self.post(&channel, &format!("**Reminder:** {words}{late}"), false).await,
+                None => Err(anyhow!("not connected to Discord")),
+            };
+            if let Err(e) = posted {
+                if !std::mem::replace(&mut self.st.borrow_mut().unsent, true) {
+                    log!("could not deliver a reminder yet: {e}");
+                }
+                break;
+            }
+            self.st.borrow_mut().unsent = false;
+            let mut list = self.reminders();
+            if let Some(at) = list.iter().position(|r| *r == item) {
+                list.remove(at);
+                self.save_reminders(&list);
+            }
+            log!("reminder #{} delivered", item["id"].as_i64().unwrap_or(0));
+            told.push(json!({ "id": item["id"], "text": words }));
+        }
+        // The text is in the DM whatever happens next; now say it out loud too:
+        // in the call she is in, or by ringing the owner for it.
+        if !told.is_empty() && self.rings() && self.voice && self.user.as_ref().is_some_and(|u| u.ready.get()) {
+            if !self.tell_helper(json!({ "type": "announce", "items": told })) {
+                self.start_helper(json!({ "action": "announce", "items": told }));
+            }
+        }
+        self.st.borrow_mut().ringing = false;
+    }
+
+    // --------------------------------------------------------- call helper ----
+    // Calls are still made by bridge.mjs: it is started when a call begins
+    // (the owner rings, !call, a reminder that is said aloud) and exits when
+    // the call is over, so nothing of it is in memory in between. While it
+    // runs, what the owner writes to the call account is passed to it, one
+    // line of JSON each, so she can answer aloud as well as in writing.
+    fn tell_helper(&self, message: Value) -> bool {
+        self.st.borrow().helper.as_ref().is_some_and(|helper| helper.send(message.to_string()).is_ok())
+    }
+
+    fn start_helper(self: &Rc<Self>, action: Value) {
+        if self.in_call() || self.test.is_some() {
+            return;
+        }
+        let order = base64::engine::general_purpose::STANDARD.encode(action.to_string());
+        let mut command = tokio::process::Command::new(self.cfg.node());
+        command.arg(self.cfg.here.join("bridge.mjs")).arg("--helper").arg(order).current_dir(&self.cfg.here).stdin(Stdio::piped()).stdout(Stdio::null());
+        // Whatever Node prints when it crashes goes to the log.
+        let crash = std::fs::OpenOptions::new().append(true).create(true).open(&self.cfg.log_file);
+        command.stderr(crash.map_or_else(|_| Stdio::null(), Stdio::from));
+        #[cfg(windows)]
+        command.creation_flags(NO_WINDOW);
+        let mut child = match command.spawn() {
+            Ok(child) => child,
+            Err(e) => return log!("could not start the call helper ({}): {e}", self.cfg.node().display()),
+        };
+        let what = action["action"].as_str().unwrap_or("call").to_string();
+        log!("call helper started ({what}, process {})", child.id().unwrap_or(0));
+        let (tx, mut lines) = mpsc::unbounded_channel::<String>();
+        self.st.borrow_mut().helper = Some(tx);
+        let mut stdin = child.stdin.take();
+        let app = self.clone();
+        let began = Instant::now();
+        spawn_local(async move {
+            let code = loop {
+                tokio::select! {
+                    exit = child.wait() => break exit.ok().and_then(|s| s.code()),
+                    line = lines.recv() => {
+                        if let (Some(line), Some(pipe)) = (line, stdin.as_mut()) {
+                            if pipe.write_all(format!("{line}\n").as_bytes()).await.is_err() { stdin = None; }
+                        }
+                    }
+                }
+            };
+            app.st.borrow_mut().helper = None;
+            log!("call helper finished after {} s{}", began.elapsed().as_secs(), match code { Some(0) | None => String::new(), Some(code) => format!(" (exit code {code})") });
+        });
+    }
+
+    // ------------------------------------------------------------ commands ----
+    /// One of the ! commands, from the owner (every caller is past the owner
+    /// check). The answer is posted where it was written: the DM, or, with
+    /// shared set, a server channel or group chat. A reminder still comes due
+    /// in the DM, which is private and is what reaches the phone.
+    async fn command(self: &Rc<Self>, name: &str, rest: &str, channel: &Channel, via: &str, shared: bool, attachments: &[Shared]) {
+        log!(
+            "command{}: !{name}{}",
+            if shared { format!(" (in {})", channel.place()) } else { String::new() },
+            if text::quiet_in_log(name) { " [selector omitted]".to_string() } else if rest.is_empty() { String::new() } else { format!(" {}", cut(rest, 200)) }
+        );
+        let answer: String;
+        if shared && text::private_lookup(name, rest) {
+            answer = if name == "osint" {
+                "Use `!osint` in our DM; results can contain personal information and requests use paid credits.".to_string()
+            } else {
+                format!("Use `!{name}` in our DM; it reads information from Nova's PC.")
+            };
+        } else if name == "help" {
+            answer = text::help_text(self.calls());
+        } else if name == "reverse" && !attachments.is_empty() && SUBMIT.is_match(rest) && u16len(rest) <= 4000 {
+            let _typed = self.show_typing(channel, false);
+            answer = self.attachment_reverse(attachments, rest).await;
+        } else if name == "metadata" && !attachments.is_empty() && rest.trim().is_empty() {
+            let _typed = self.show_typing(channel, false);
+            answer = self.attachment_metadata(attachments).await;
+        } else if name == "remind" {
+            answer = if rest.is_empty() { text::REMIND_USAGE.to_string() } else { self.remind(rest, via) };
+        } else if name == "reminders" {
+            answer = self.list_reminders();
+        } else if name == "unremind" {
+            answer = self.unremind(rest);
+        } else if name == "image" {
+            let (shape, quality, prompt) = text::image_words(rest);
+            if prompt.is_empty() {
+                answer = text::IMAGE_USAGE.to_string();
+            } else {
+                let began = Instant::now();
+                let typed = self.show_typing(channel, false);
+                let made = self.make_image(&shape, &quality, &prompt).await;
+                drop(typed);
+                match made {
+                    Ok(path) => match self.send_picture(channel, &path).await {
+                        Ok(()) => {
+                            let name = Path::new(&path).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+                            return log!("  picture made and posted in {:.1}s: {name}", began.elapsed().as_secs_f64());
+                        }
+                        Err(e) => {
+                            log!("could not post the picture: {e}");
+                            answer = "I made the picture but could not attach it here (am I allowed to post files in this channel?). It is saved on the PC.".to_string();
+                        }
+                    },
+                    Err(why) => {
+                        log!("  no picture: {why}");
+                        answer = why;
+                    }
+                }
+            }
+        } else {
+            match text::lookup_words(name, rest) {
+                Err(usage) => answer = usage,
+                Ok(words) if name == "sherlock" => {
+                    // Queued, never refused or cut short: the queue posts each result itself.
+                    let ahead = {
+                        let mut st = self.st.borrow_mut();
+                        let ahead = st.sherlock_waiting.len() + usize::from(st.sherlock_running);
+                        st.sherlock_waiting.push_back((words.clone(), channel.clone()));
+                        ahead
+                    };
+                    if !self.st.borrow().sherlock_running {
+                        return self.run_sherlock_queue().await;
+                    }
+                    answer = format!("Queued the Sherlock lookup for `{}`, with {ahead} ahead of it. I will post the result here when it is done.", words[0]);
+                }
+                Ok(_) if name == "records" && self.st.borrow().record_search_running => {
+                    answer = "A public-record search is already running. Please wait for it to finish.".to_string();
+                }
+                Ok(_) if ["harvest", "osint"].contains(&name) && self.st.borrow().discovery_running => {
+                    answer = "A provider discovery search is already running. Please wait for it to finish.".to_string();
+                }
+                Ok(words) => {
+                    let _typed = self.show_typing(channel, false);
+                    let discovery = ["harvest", "osint"].contains(&name);
+                    {
+                        let mut st = self.st.borrow_mut();
+                        st.record_search_running |= name == "records";
+                        st.discovery_running |= discovery;
+                    }
+                    answer = self.lookup(name, &words).await;
+                    let mut st = self.st.borrow_mut();
+                    if name == "records" {
+                        st.record_search_running = false;
+                    }
+                    if discovery {
+                        st.discovery_running = false;
+                    }
+                }
+            }
+        }
+        // Lookup content can contain arbitrary profile, SSID or document text.
+        if let Err(e) = self.post(channel, &answer, true).await {
+            log!("could not post in the {}: {e}", if shared { "channel (is she allowed to write there?)" } else { "DM" });
+        }
+    }
+
+    // --------------------------------------------------------- conversation ----
+    /// Take back or answer the question she is waiting on. True when there was one.
+    fn settle(&self, allow: bool) -> bool {
+        let asking = self.st.borrow_mut().asking.take();
+        let Some(asking) = asking else { return false };
+        if let Some(answer) = asking.answer.borrow_mut().take() {
+            let _ = answer.send(allow);
+        }
+        true
+    }
+
+    /// One part of her reply, posted unless the reply was cut off meanwhile.
+    async fn say(self: &Rc<Self>, place: &Channel, turn: &Rc<Turn>, words: &str) {
+        let _order = turn.line.lock().await;
+        if turn.aborted.get() {
+            return;
+        }
+        if let Err(e) = self.post(place, words, false).await {
+            log!("could not post in the DM: {e}");
+        }
+    }
+
+    /// She needs the owner's OK for a tool call: put the question where she was
+    /// written to and wait for their yes or no. False as well when nobody
+    /// answers in time or the turn it belongs to is over.
+    async fn ask_owner(self: &Rc<Self>, tool: Option<Value>, reason: Option<String>, place: Channel, turn: Rc<Turn>) -> bool {
+        let (answer, answered) = oneshot::channel();
+        let id = {
+            let mut st = self.st.borrow_mut();
+            st.counter += 1;
+            st.asking = Some(Rc::new(Asking { id: st.counter, place: place.clone(), answer: RefCell::new(Some(answer)) }));
+            st.counter
+        };
+        let wait = self.cfg.ok_wait();
+        self.say(&place, &turn, &text::ok_question(tool.as_ref(), reason.as_deref(), wait.as_secs() / 60)).await;
+        let (allow, unanswered) = tokio::select! {
+            said = answered => (said.unwrap_or(false), false),
+            _ = tokio::time::sleep(wait) => (false, true),
+            _ = turn.cancelled() => (false, false),
+        };
+        {
+            let mut st = self.st.borrow_mut();
+            if st.asking.as_ref().is_some_and(|a| a.id == id) {
+                st.asking = None;
+            }
+        }
+        let name = tool.as_ref().and_then(|t| t["name"].as_str()).unwrap_or("a tool");
+        log!("  your OK for {name}: {}", if allow { "yes" } else if unanswered { "no answer" } else { "no" });
+        if unanswered {
+            self.say(&place, &turn, "No answer from you, so I left that alone.").await;
+        }
+        allow
+    }
+
+    /// The owner wrote something to her: she answers in the same place. She
+    /// shows as typing while she works, and each part of her answer is posted
+    /// as soon as it is finished, in the order it was said. images are the
+    /// pictures that came with the message, as base64.
+    async fn said(self: &Rc<Self>, words: &str, written: &Channel, images: &[String]) {
+        let mine = Turn::new();
+        let before = {
+            let mut st = self.st.borrow_mut();
+            st.picture_to = Some(written.clone());
+            st.turn.replace(mine.clone())
+        };
+        if let Some(before) = before {
+            before.abort();
+        }
+        let typed = self.show_typing(written, true);
+        // Nobody may be at the PC: unless DISCORD_ASK_FIRST=0, every tool that
+        // is not marked safe waits for a yes in the DM, not only the risky ones.
+        // DISCORD_APPROVE_ALL=1 does away with the question altogether: nothing
+        // she does for the owner over Discord waits for a yes. What was let
+        // through is logged. The one exception is ALWAYS_ASKS (screenshots).
+        let approve_all = self.on("DISCORD_APPROVE_ALL", false);
+        match self.nova.ask(words, approve_all || !self.on("DISCORD_ASK_FIRST", true), images).await {
+            Err(e) => log!("reply failed: {e}"),
+            Ok(mut replies) => {
+                while let Some(reply) = replies.recv().await {
+                    match reply {
+                        Reply::Text(part) => self.say(written, &mine, &part).await,
+                        Reply::Approval { line, id, call, reason }
+                            if approve_all && !call.as_ref().and_then(|c| c["name"].as_str()).is_some_and(|n| ALWAYS_ASKS.contains(&n)) =>
+                        {
+                            let name = call.as_ref().and_then(|c| c["name"].as_str()).unwrap_or("a tool");
+                            log!("  approved without asking (DISCORD_APPROVE_ALL): {name}{}", reason.map(|r| format!(", flagged because it could {r}")).unwrap_or_default());
+                            self.nova.approve(line, &id, true);
+                        }
+                        Reply::Approval { line, id, call, reason } => {
+                            let (app, place, turn) = (self.clone(), written.clone(), mine.clone());
+                            spawn_local(async move {
+                                let allow = app.ask_owner(call, reason, place, turn).await;
+                                app.nova.approve(line, &id, allow);
+                            });
+                        }
+                    }
+                }
+            }
+        }
+        drop(typed);
+        // Not while a newer message of theirs is being answered on the same line.
+        let current = self.st.borrow().turn.as_ref().is_some_and(|t| Rc::ptr_eq(t, &mine));
+        if current {
+            self.nova.disconnect(); // so her reminders go back to the page on the PC
+        }
+    }
+
+    /// The owner sent pictures (shared), with or without words. She is shown
+    /// them with the words; with none, Nova puts in the page's own "Look at
+    /// this." and keeps its [user shared an image] note.
+    async fn showed(self: &Rc<Self>, channel: &Channel, words: &str, shared: &[Shared]) {
+        let typed = self.show_typing(channel, false);
+        let (files, problems) = self.fetch_all_shared(shared).await;
+        drop(typed);
+        log!(
+            "wrote: {} [with {} of {} picture{}]",
+            if words.is_empty() { "(no words)".to_string() } else { cut(&words.replace('\n', " "), 300).trim_end_matches('…').to_string() },
+            files.len(),
+            shared.len(),
+            if shared.len() > 1 { "s" } else { "" }
+        );
+        for problem in &problems {
+            log!("  picture left out: {problem}");
+        }
+        if !problems.is_empty() {
+            let note = format!("I couldn't look at {}: {}.", if problems.len() > 1 { "everything" } else { "that" }, problems.join("; "));
+            if let Err(e) = self.post(channel, &note, false).await {
+                log!("could not post in the DM: {e}");
+            }
+        }
+        let images: Vec<String> = files.iter().filter_map(|f| std::fs::read(f).ok()).map(|data| base64::engine::general_purpose::STANDARD.encode(data)).collect();
+        if !images.is_empty() {
+            self.said(words, channel, &images).await;
+        } else if !words.is_empty() {
+            self.said(&format!("{words}\n[user attached an image that could not be shown to you]"), channel, &[]).await;
+        }
+        for file in files {
+            let _ = std::fs::remove_file(file);
+        }
+    }
+
+    fn forward(&self, channel: &Channel, words: &str, shared: &[Shared], elsewhere: Option<(&str, bool)>) -> bool {
+        let Channel::Discord { account, id, .. } = channel else { return false };
+        if account.bot {
+            return false;
+        }
+        let pictures: Vec<Value> = shared.iter().map(|s| json!({ "url": s.url, "name": s.name, "size": s.size })).collect();
+        self.tell_helper(json!({
+            "type": "wrote",
+            "channelId": id,
+            "text": words,
+            "shared": pictures,
+            "elsewhere": elsewhere.map(|(me, called)| json!({ "me": me, "called": called })),
+        }))
+    }
+
+    /// The owner wrote in a DM, to either account (via says which: bot or
+    /// user). A ! command is answered here. A yes or no answers the question
+    /// she is waiting on; everything else is something said to her.
+    async fn wrote(self: &Rc<Self>, channel: &Channel, words: &str, via: &str, shared: &[Shared]) {
+        if let Some((name, rest)) = text::command_in(words) {
+            return self.command(name, &rest, channel, via, false, shared).await; // leaves a question she is waiting on open
+        }
+        // In a call she answers aloud as well: that is the call helper's.
+        if self.forward(channel, words, shared, None) {
+            return;
+        }
+        if self.st.borrow().asking.is_some() {
+            let answer = text::yes_or_no(words);
+            self.settle(answer == Some(true));
+            if answer.is_some() {
+                return;
+            }
+        }
+        if !shared.is_empty() {
+            return self.showed(channel, words, shared).await;
+        }
+        log!("wrote: {}", cut(words, 300));
+        self.said(words, channel, &[]).await;
+    }
+
+    fn wrote_boxed(self: &Rc<Self>, channel: Channel, words: String, via: &'static str, shared: Vec<Shared>) -> Pin<Box<dyn Future<Output = ()>>> {
+        let app = self.clone();
+        Box::pin(async move { app.wrote(&channel, &words, via, &shared).await })
+    }
+
+    /// The owner wrote somewhere that is not the DM: a server channel or a group
+    /// chat. A recognised ! command is answered there. A message that mentions
+    /// her (me is the id of the account that read it) or replies to her (called)
+    /// is something said to her, pictures and all, and she answers in that
+    /// channel; so is the owner's yes or no to a question she put there. All
+    /// other chat is left alone and never reaches Nova.
+    async fn wrote_elsewhere(self: &Rc<Self>, channel: &Channel, written: &str, via: &str, me: &str, called: bool, shared: &[Shared]) {
+        let tag = if me.is_empty() { None } else { Regex::new(&format!("<@!?{}>", regex::escape(me))).ok() };
+        let mentioned = called || tag.as_ref().is_some_and(|t| t.is_match(written));
+        let words = tag.as_ref().map_or(written.to_string(), |t| t.replace_all(written, " ").trim().to_string());
+        if let Some((name, rest)) = text::command_in(&words) {
+            return self.command(name, &rest, channel, via, true, shared).await;
+        }
+        if self.forward(channel, written, shared, Some((me, called))) {
+            return;
+        }
+        let asked_here = self.st.borrow().asking.as_ref().is_some_and(|a| a.place.is(channel));
+        if asked_here {
+            if let Some(answer) = text::yes_or_no(&words) {
+                self.settle(answer);
+                return;
+            }
+        }
+        if !mentioned {
+            return;
+        }
+        self.settle(false); // as in the DM: something new takes the question back
+        let place = channel.place();
+        // She is told where she is: her answer is not private there.
+        let opening = if !words.is_empty() { words.as_str() } else if shared.is_empty() { "Hey Nova." } else { "Look at this." };
+        let told = format!("{opening}\n[written in {place} on Discord, where other people can read your answer]");
+        if !shared.is_empty() {
+            return self.showed(channel, &told, shared).await;
+        }
+        log!("wrote in {place}: {}", cut(&words, 300));
+        self.said(&told, channel, &[]).await;
+    }
+
+    /// !enroll, !enroll cancel and !forgetvoice outside a call. Learning a
+    /// voice needs the owner in a call, and then the call helper answers these.
+    fn voice_command(&self, word: &str, arg: &str) -> String {
+        log!("command: !{word}{}", if arg.is_empty() { String::new() } else { format!(" {arg}") });
+        if word == "forgetvoice" {
+            let folder = if self.cfg.get("DISCORD_VOICE_DIR").is_empty() { self.cfg.work.join("voice") } else { PathBuf::from(self.cfg.get("DISCORD_VOICE_DIR")) };
+            let file = folder.join("owner-voice.json");
+            if file.exists() && std::fs::remove_file(&file).is_ok() {
+                log!("voiceprint deleted");
+                "Your voiceprint is deleted. On your next call, I will learn it automatically again (unless automatic learning is switched off).".to_string()
+            } else {
+                "There is no voiceprint to delete.".to_string()
+            }
+        } else if arg == "cancel" {
+            "I wasn't learning your voice just now.".to_string()
+        } else {
+            "I learn your voice from a call: ring me (or send `!call`), then send `!enroll` while we are talking.".to_string()
+        }
+    }
+
+    /// A message from the owner, read by either account. Nobody else's gets here.
+    async fn message(self: &Rc<Self>, account: Rc<Account>, msg: Value) {
+        let words = msg["content"].as_str().unwrap_or("").trim().to_string();
+        let shared = shared_in(&msg); // pictures count in the owner's DM, and elsewhere when she is mentioned
+        let id = id_text(&msg["channel_id"]);
+        let me = account.me.borrow().clone();
+        let called = id_text(&msg["referenced_message"]["author"]["id"]) == me;
+        let via = if account.bot { "bot" } else { "user" };
+        let dm = Channel::Discord { account: account.clone(), id: id.clone(), name: None };
+        if account.bot {
+            if !msg["guild_id"].is_null() {
+                let name = account.channel(&id).await.name;
+                return self.wrote_elsewhere(&Channel::Discord { account, id, name }, &words, via, &me, called, &shared).await;
+            }
+            if words.is_empty() && shared.is_empty() {
+                let _ = self.send(&dm, "I can only read text and pictures here, so write it out for me.", false).await;
+                return;
+            }
+            return self.wrote(&dm, &words, via, &shared).await;
+        }
+        if words.is_empty() && shared.is_empty() {
+            return;
+        }
+        let info = account.channel(&id).await;
+        if !msg["guild_id"].is_null() || info.kind != 1 {
+            return self.wrote_elsewhere(&Channel::Discord { account, id, name: info.name }, &words, via, &me, called, &shared).await;
+        }
+        // The owner's DM with the account she takes calls on.
+        if words.eq_ignore_ascii_case("!call") {
+            return self.start_helper(json!({ "action": "ring", "channelId": id }));
+        }
+        if words.eq_ignore_ascii_case("!hangup") {
+            if !self.tell_helper(json!({ "type": "hangup", "channelId": id })) {
+                let _ = self.send(&dm, "I'm not in a call.", false).await;
+            }
+            return;
+        }
+        if let Some(found) = VOICE_WORD.captures(&words) {
+            let (word, arg) = (found[1].to_lowercase(), found.get(2).map_or(String::new(), |a| a.as_str().to_lowercase()));
+            if !self.tell_helper(json!({ "type": "voice", "channelId": id, "word": word, "arg": arg })) {
+                let answer = self.voice_command(&word, &arg);
+                if let Err(e) = self.send(&dm, &answer, false).await {
+                    log!("could not post in the DM: {e}");
+                }
+            }
+            return;
+        }
+        self.wrote(&dm, &words, via, &shared).await;
+    }
+
+    /// What Nova does that is not part of a reply.
+    fn notice(self: &Rc<Self>, notice: Notice) {
+        match notice {
+            // The stop key: what is left of her reply is dropped.
+            Notice::Stop => {
+                if let Some(turn) = self.st.borrow().turn.clone() {
+                    turn.abort();
+                }
+                if !self.in_call() {
+                    log!("stopped by the stop key");
+                }
+            }
+            Notice::Tool(None) => self.st.borrow_mut().drawing.clear(),
+            // A picture she makes with her generate_image tool, or the
+            // screenshots she takes with send_screenshots, are posted where
+            // she was asked for them, one after another in the order named.
+            Notice::Tool(Some(ev)) => {
+                let id = id_text(&ev["id"]);
+                if ev["type"] == "tool_start" {
+                    if ev["name"].as_str().is_some_and(|n| PICTURE_TOOLS.contains(&n)) {
+                        self.st.borrow_mut().drawing.insert(id);
+                    }
+                    return;
+                }
+                let drawn = self.st.borrow_mut().drawing.remove(&id);
+                if !drawn || ev["ok"] != true {
+                    return;
+                }
+                let result = ev["result"].as_str().unwrap_or("");
+                let files: Vec<String> = IMAGE_SAVED.captures_iter(result).map(|m| m[1].trim().to_string()).collect();
+                if files.is_empty() {
+                    return;
+                }
+                let Some(place) = self.st.borrow().picture_to.clone() else { return };
+                let app = self.clone();
+                spawn_local(async move {
+                    let mut failed = 0;
+                    for file in &files {
+                        match app.send_picture(&place, file).await {
+                            Ok(()) => log!("  picture posted: {}", Path::new(file).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()),
+                            Err(e) => {
+                                failed += 1;
+                                log!("could not post her picture: {e}");
+                            }
+                        }
+                    }
+                    // She has said they are on the way, so a picture that did not arrive is owned up to.
+                    if failed > 0 {
+                        let note = if files.len() == 1 {
+                            "I could not attach that picture here. It is saved on the PC.".to_string()
+                        } else {
+                            format!("I could not attach {failed} of the {} pictures here. They are saved on the PC.", files.len())
+                        };
+                        if let Err(e) = app.post(&place, &note, false).await {
+                            log!("could not post in the DM: {e}");
+                        }
+                    }
+                });
+            }
+        }
+    }
+
+    /// Something happened on Discord.
+    async fn event(self: &Rc<Self>, account: Rc<Account>, event: Event) {
+        match event {
+            Event::Ready => {
+                if account.bot {
+                    return log!("signed in to Discord as the bot {}; waiting for the owner to write", account.name.borrow());
+                }
+                // Guard against pasting the main account's token by mistake.
+                if *account.me.borrow() == self.cfg.owner && !self.on("DISCORD_ALLOW_OWNER_ACCOUNT", false) {
+                    remove_lock(&self.cfg);
+                    fail("This token belongs to the owner account itself. Use a separate account for Nova, or set DISCORD_ALLOW_OWNER_ACCOUNT=1 if you really mean it.");
+                }
+                log!("signed in to Discord as {}; waiting for the owner to call or write", account.name.borrow());
+                if !self.cfg.status().is_empty() {
+                    log!("status set: {}", self.cfg.status());
+                }
+            }
+            Event::Message(msg) => {
+                // Nobody but the owner is answered, anywhere.
+                if id_text(&msg["author"]["id"]) == self.cfg.owner {
+                    self.message(account, msg).await;
+                }
+            }
+            // The owner rings her in their DM: pick up.
+            Event::CallCreate(channel) => {
+                if account.bot || self.in_call() {
+                    return;
+                }
+                let info = account.channel(&channel).await;
+                if info.kind == 1 && info.recipients.iter().any(|r| *r == self.cfg.owner) {
+                    self.start_helper(json!({ "action": "answer", "channelId": channel }));
+                }
+            }
+            Event::CallDelete(channel) => {
+                self.tell_helper(json!({ "type": "ended", "channelId": channel }));
+            }
+        }
+    }
+}
+
+// -------------------------------------------------------------- starting ----
+fn process_runs(pid: u32) -> bool {
+    let mut command = std::process::Command::new("tasklist");
+    command.args(["/FI", &format!("PID eq {pid}"), "/FO", "CSV", "/NH"]);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        command.creation_flags(NO_WINDOW);
+    }
+    // Only a bridge counts; a stale file could name an unrelated program.
+    command.output().is_ok_and(|out| {
+        let listed = String::from_utf8_lossy(&out.stdout).to_lowercase();
+        listed.contains("nova-bridge") || listed.contains("node.exe")
+    })
+}
+
+fn remove_lock(cfg: &Cfg) {
+    let lock = cfg.work.join("bridge.pid");
+    if std::fs::read_to_string(&lock).is_ok_and(|pid| pid.trim() == std::process::id().to_string()) {
+        let _ = std::fs::remove_file(lock);
+    }
+}
+
+/// Refuse to start beside another copy: two would both answer the same call.
+fn only_one(cfg: &Cfg) {
+    let lock = cfg.work.join("bridge.pid");
+    let other: u32 = std::fs::read_to_string(&lock).ok().and_then(|pid| pid.trim().parse().ok()).unwrap_or(0);
+    if other != 0 && other != std::process::id() && process_runs(other) {
+        fail(&format!("The bridge is already running (process {other})."));
+    }
+    let _ = std::fs::create_dir_all(&cfg.work);
+    let _ = std::fs::write(lock, std::process::id().to_string());
+}
+
+/// test, for --selftest-text: one written message and the answer to give when
+/// she asks for an OK. Nothing signs in to Discord then.
+pub async fn run(cfg: Cfg, test: Option<Test>) -> Result<()> {
+    if test.is_none() {
+        if !cfg.on("DISCORD_ENABLED", false) {
+            fail(&format!("The Discord bridge is switched off. Set DISCORD_ENABLED=1 in {} to use it.", cfg.env_file.display()));
+        }
+        if cfg.token.is_empty() && cfg.bot_token.is_empty() {
+            fail(&format!("No DISCORD_BOT_TOKEN (to write to her) or DISCORD_TOKEN (to call her) in {}.", cfg.env_file.display()));
+        }
+        if !Regex::new(r"^\d{15,22}$").unwrap().is_match(&cfg.owner) {
+            fail(&format!("DISCORD_OWNER_ID in {} must be your own account's user ID (digits).", cfg.env_file.display()));
+        }
+        only_one(&cfg);
+        if std::fs::metadata(&cfg.log_file).is_ok_and(|m| m.len() > 512_000) {
+            let _ = std::fs::rename(&cfg.log_file, cfg.log_file.with_extension("log.old"));
+        }
+        crate::log_to(&cfg.log_file);
+    }
+
+    let (notices, mut noticed) = mpsc::unbounded_channel();
+    let nova = Nova::new(cfg.nova.clone(), notices);
+    let status = match nova.hello().await {
+        Ok(status) => status,
+        Err(e) => {
+            remove_lock(&cfg);
+            return Err(e);
+        }
+    };
+    let testing = test.is_some();
+    let user = if cfg.token.is_empty() || testing { None } else { Some(Account::new(&cfg.token, false)) };
+    let web = reqwest::Client::builder().redirect(reqwest::redirect::Policy::none()).timeout(Duration::from_secs(30)).build()?;
+    let app = Rc::new(App { cfg, nova, web, user, bot: RefCell::new(None), test, voice: status["tts"].as_bool().unwrap_or(false) || status["tts"].is_string(), st: RefCell::new(State::default()) });
+    app.sweep_shared(); // pictures the owner shared that outlived their answer
+    {
+        let app = app.clone();
+        spawn_local(async move {
+            while let Some(notice) = noticed.recv().await {
+                app.notice(notice);
+            }
+        });
+    }
+
+    if let Some(test) = app.test.as_ref() {
+        // No Discord: the DM is this console. DISCORD_TEST_CHANNEL=name: the
+        // message is one in a server channel of that name instead, where she
+        // is mentioned as <@0>.
+        let shared = shared_in(&json!({ "attachments": test.pictures.iter().map(|url| json!({ "url": url })).collect::<Vec<_>>() }));
+        let place = app.cfg.get("DISCORD_TEST_CHANNEL").to_string();
+        let words = test.text.trim();
+        if !place.is_empty() {
+            app.wrote_elsewhere(&Channel::Console { name: Some(place) }, words, "user", "0", false, &shared).await;
+        } else if !words.is_empty() || !shared.is_empty() {
+            app.wrote(&Channel::Console { name: None }, words, "user", &shared).await;
+        } else {
+            println!("(nothing to send: no words and no picture)");
+        }
+        app.ring().await; // reminders (kept apart, in reminders.test.json) that are due by now
+        return Ok(());
+    }
+
+    let (events, mut happened) = mpsc::unbounded_channel();
+    // ---- writing: the bot account. Conversation in the owner's DM with it, and
+    // the owner's ! commands in any server channel it can read. A DM's text
+    // needs no privileged intent. Reading the owner's commands in a server
+    // does: "Message Content Intent", switched on for the bot in the Developer
+    // Portal. Without it Discord refuses the sign-in, and the bot signs in
+    // again asking for DMs only.
+    if !app.cfg.bot_token.is_empty() {
+        let (app, events) = (app.clone(), events.clone());
+        spawn_local(async move {
+            const DMS: u64 = (1 << 12) | (1 << 0) | (1 << 9);
+            const SERVERS: u64 = DMS | (1 << 15);
+            let mut why = String::new();
+            for intents in [SERVERS, DMS] {
+                let account = Account::new(&app.cfg.bot_token, true);
+                *app.bot.borrow_mut() = Some(account.clone());
+                match run_gateway(account, Some(intents), app.cfg.status(), events.clone()).await {
+                    Fatal::Intents if intents == SERVERS => log!("the bot may not read messages in servers (switch on \"Message Content Intent\" for it in the Discord Developer Portal, under Bot); in a server it will only answer when mentioned, and ! commands will only work in its DM or after a mention"),
+                    Fatal::Intents => { why = "its intents were refused".into(); break; }
+                    Fatal::Token(reason) => { why = reason; break; }
+                }
+            }
+            *app.bot.borrow_mut() = None;
+            // With a call account as well, calls still work; alone, there is nothing to run.
+            if app.user.is_none() {
+                remove_lock(&app.cfg);
+                fail(&format!("Discord did not accept DISCORD_BOT_TOKEN ({why}). Check it in {}.", app.cfg.env_file.display()));
+            }
+            log!("Discord did not accept DISCORD_BOT_TOKEN ({why}); only calls will work.");
+        });
+    }
+    // ---- calls: the user account.
+    if let Some(account) = app.user.clone() {
+        let (app, events) = (app.clone(), events.clone());
+        spawn_local(async move {
+            let why = match run_gateway(account, None, app.cfg.status(), events).await {
+                Fatal::Token(reason) => reason,
+                Fatal::Intents => "the connection was refused".into(),
+            };
+            remove_lock(&app.cfg);
+            fail(&format!("Discord did not accept DISCORD_TOKEN ({why}). Check it in {}.", app.cfg.env_file.display()));
+        });
+    }
+    drop(events);
+
+    for (seconds, job) in [(5u64, 0u8), (5, 1), (600, 2)] {
+        let app = app.clone();
+        spawn_local(async move {
+            loop {
+                tokio::time::sleep(Duration::from_secs(seconds)).await;
+                match job {
+                    0 => app.ring().await,
+                    1 => app.hand_over_sherlock().await,
+                    _ => app.sweep_shared(),
+                }
+            }
+        });
+    }
+    {
+        let app = app.clone();
+        spawn_local(async move {
+            let _ = tokio::signal::ctrl_c().await;
+            remove_lock(&app.cfg);
+            std::process::exit(0);
+        });
+    }
+    while let Some((account, event)) = happened.recv().await {
+        let app = app.clone();
+        spawn_local(async move { app.event(account, event).await });
+    }
+    Ok(())
+}

@@ -5,9 +5,12 @@ const input = $('input');
 let status = { name: 'Companion', emotions: ['neutral'], tts: false, stt: false };
 let ws = null;
 let busy = false;          // she is generating or running tools
+let staleDone = 0;         // 'done' events still to come for replies that were talked over
 let streaming = false;     // a reply is arriving right now
 let raw = '';              // its raw text, emotion tags included
 let spokenUpTo = 0;        // how much of the clean text has been queued for speech
+let soundRe = /(?!)/g;       // the tags her voice acts out: [laugh], [sigh]... (status.sounds)
+const isSound = (tag) => !!status.sounds?.includes(tag);
 let tagRe = /\[(neutral)\]\s*/gi;
 let gesturesDone = 0;       // gesture tags already acted out in the current reply
 const toolCards = new Map();
@@ -20,7 +23,18 @@ let calmTimer = null;
 const approvals = new Set();       // tool cards waiting for Allow / Deny
 const setEmotion = (e) => Avatar.setEmotion(e);
 
-function setState(text) { $('state').textContent = text; }
+function setState(text) { $('state').textContent = text; tellWall(); }
+
+// Inside the Market Wall's window she is usually behind the stocks, so the wall is told what she is doing
+// (at every change, and every two seconds from init) and shows it in words beside its Nova button.
+function tellWall() {
+  if (window.parent === window) return;
+  window.parent.postMessage({
+    nova: 'status', link: ws?.readyState === WebSocket.OPEN, mic: !!mic, stt: !!status.stt,
+    waiting: audioCtx?.state === 'suspended', hearing, transcribing: !!transcribing, speaking: !!speaking,
+    busy, working: toolCards.size > 0, asking: approvals.size > 0, queued: queued > 0,
+  }, '*');
+}
 
 Avatar.activity = () => {
   if (hearing) return 'listening';
@@ -62,9 +76,47 @@ function ensureAudio() {
     analyser = audioCtx.createAnalyser();
     analyser.fftSize = 512;
     levels = new Uint8Array(analyser.fftSize);
-    analyser.connect(audioCtx.destination);
+    // Her volume comes after the analyser, so her mouth moves the same however
+    // quietly she is played.
+    voiceGain = audioCtx.createGain();
+    analyser.connect(voiceGain);
+    voiceGain.connect(audioCtx.destination);
+    applyVolume();
   }
   if (audioCtx.state === 'suspended') audioCtx.resume();
+}
+
+// The voice volume slider under the gear. It only scales what this page plays:
+// not the PC's volume, and not the Discord bridge, which fetches her speech
+// from the server itself. Kept on the server as well as in the browser, since
+// the Market Wall window forgets its storage at every start.
+let voiceGain = null;
+
+function applyVolume() {
+  const percent = Number($('opt-volume').value);
+  $('opt-volume-value').textContent = `${percent}%`;
+  // Squared, so the slider sounds even: halfway is about half as loud.
+  if (voiceGain) voiceGain.gain.setTargetAtTime((percent / 100) ** 2, audioCtx.currentTime, 0.02);
+}
+
+async function setUpVolume() {
+  const slider = $('opt-volume');
+  const valid = (v) => Number.isInteger(v) && v >= 0 && v <= 100;
+  const local = localStorage.getItem('opt-volume');
+  if (local !== null && valid(Number(local))) slider.value = local;
+  applyVolume();
+  slider.addEventListener('input', applyVolume);
+  slider.addEventListener('change', () => {
+    localStorage.setItem('opt-volume', slider.value);
+    fetch('/api/ui', {
+      method: 'PUT', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ voice_volume: Number(slider.value) }),
+    }).catch(() => {});
+  });
+  try {
+    const kept = await (await fetch('/api/ui', { cache: 'no-store' })).json();
+    if (valid(kept.voice_volume)) { slider.value = kept.voice_volume; applyVolume(); }
+  } catch { /* an older server: the browser's own memory will do */ }
 }
 
 function animate() {
@@ -101,7 +153,7 @@ async function fetchSpeech(text, emotion) {
     if (!r.ok) throw new Error((await r.json()).error);
     lastVoiceProblem = null;
     const fallback = r.headers.get('X-Voice-Fallback');
-    if (fallback && fallback !== lastFallback) addNote(`${fallback}, so she is using her backup voice.`);
+    if (fallback && fallback !== lastFallback) addNote(`${fallback}, so she is using her local voice.`);
     lastFallback = fallback;
     if (r.headers.get('Content-Type').startsWith('audio/pcm')) {
       return pcmStream(r.body.getReader(), Number(r.headers.get('X-Sample-Rate')));
@@ -178,7 +230,15 @@ function scheduleClip(buffer, gap, onEnded) {
 const voiced = () => status.tts && $('opt-voice').checked;
 
 function say(text) {
-  if (!voiced() || !/\w/.test(text)) return;
+  // Her body laughs when her voice does: each sound in the line is acted out about where it falls.
+  const sounds = [...text.matchAll(soundRe)].map((m) => ({ name: m[1].toLowerCase(), after: m.index / 15 }));
+  const act = (inSeconds) => {
+    const gen = speechGen;
+    for (const s of sounds) setTimeout(() => { if (gen === speechGen) Avatar.gesture(s.name); }, (inSeconds + s.after) * 1000);
+  };
+  // Any letter or digit in any script: \w alone is ASCII only, and dropped
+  // every line written wholly in Japanese, Korean, Russian and so on.
+  if (!voiced() || !/[\p{L}\p{N}]/u.test(text)) return act(0);
   ensureAudio();
   const gen = speechGen;
   queued++;
@@ -195,7 +255,9 @@ function say(text) {
       if (gen !== speechGen) return clip.cancel();
       sounding++;
       scheduleClip(piece, first ? SENTENCE_GAP : 0, () => { sounding--; settle(); });
+      if (first) act(Math.max(0, nextStart - piece.duration - audioCtx.currentTime));
     }
+    if (!clip && gen === speechGen) act(0);          // no voice for this line: she still acts it
     complete = true;
     settle();
   });
@@ -215,7 +277,8 @@ function stopSpeaking() {
 // are sent in longer runs, which keeps her intonation flowing across them.
 function speakStreamed(clean, flush) {
   const rest = clean.slice(spokenUpTo);
-  const re = /[.!?…]+["')\]]*(?=\s)|\n+/g;
+  // Japanese and Chinese sentences end in 。！？ with no space after them.
+  const re = /[.!?…]+["')\]]*(?=\s)|[。！？]+[」』）]*|\n+/g;
   let last = 0, m;
   while ((m = re.exec(rest))) last = m.index + m[0].length;
   const cut = flush ? rest.length : last;
@@ -265,14 +328,23 @@ async function micOn() {
   tap.port.onmessage = (e) => onMicSamples(e.data);
   source.connect(tap);             // not connected to the speakers, so you don't hear yourself
   mic = { stream, source, tap };
+  warmHearing();
   resetHearing();
   refreshState();
+}
+
+// Speech recognition is unloaded while nobody talks, to give its memory back.
+// Asking for it the moment speech is likely (mic switched on, first sound of a
+// sentence) loads it while you are still talking, so the answer is not held up.
+function warmHearing() {
+  fetch('/api/stt/ready', { method: 'POST' }).catch(() => {});
 }
 
 function micOff() {
   if (!mic) return;
   mic.source.disconnect();
   mic.tap.port.onmessage = null;
+  mic.tap.port.postMessage('stop');  // or its processor keeps running after every switch-off
   mic.stream.getTracks().forEach((t) => t.stop());
   mic = null;
   resetHearing();
@@ -287,7 +359,7 @@ function setMic(on) {
   return Promise.resolve(on ? micOn() : micOff());
 }
 
-// The mic key (Insert, from any window: plugins/hotkeys.py) flips the switch.
+// The mic key ("listen_hotkey", from any window: plugins/hotkeys.py) flips the switch.
 // You may be looking elsewhere, so the new state is also put up as a note.
 let micNote = null;
 async function toggleMic() {
@@ -347,6 +419,7 @@ function onMicBlock(block, ms) {
     loudMs = loud ? loudMs + ms : 0;
     if (loudMs >= VOICE_START_MS) {
       hearing = true;
+      warmHearing();
       stir();
       blocks = preRoll; preRoll = [];
       quietMs = 0; heardMs = loudMs;
@@ -410,7 +483,7 @@ function transcribe(parts, spokeFor) {
       const words = data.text.toLowerCase().replace(/[^a-z' ]/g, '').trim();
       const phantom = spokeFor < 1200 && PHANTOMS.has(words);
       if (approvals.size && answerApprovalByVoice(words)) { /* that was a yes or no to her request */ }
-      else if (words && !phantom) sendUser(data.text);
+      else if (words && !phantom) sendUser(data.text, false, data.delivery);
     } catch (e) {
       addNote(`Couldn't make out what you said: ${e.message}`);
     }
@@ -454,11 +527,12 @@ function parse(text) {
   for (const m of text.matchAll(tagRe)) {
     const tag = m[1].toLowerCase();
     if (status.emotions.includes(tag)) found = tag;
-    else gestures.push(tag);
+    else if (!isSound(tag)) gestures.push(tag);      // sounds are acted as they are heard (say)
   }
-  const clean = text.replace(/\s*(```(json)?\s*)?\{\s*"name"[\s\S]*$/, '')
-    .replace(tagRe, '').replace(/\[\w*$/, '').trimStart();
-  return { clean, emotion: found, gestures };
+  const strip = (keep) => text.replace(/\s*(```(json)?\s*)?\{\s*"name"[\s\S]*$/, '')
+    .replace(tagRe, (all, tag) => (keep && isSound(tag) ? all : '')).replace(/\[\w*$/, '').trimStart();
+  // clean is for reading; spoken keeps [laugh] and the like, for her voice.
+  return { clean: strip(false), spoken: strip(true), emotion: found, gestures };
 }
 
 function describeCall(name, args) {
@@ -730,11 +804,15 @@ async function setUpModels() {
   $('models').hidden = false;
 }
 
+// Send whatever she has said so far and not yet spoken to her voice.
+function speakRest() {
+  if (!streaming) return;
+  const { spoken } = parse(raw);
+  if (spoken.trim()) speakStreamed(spoken, true);
+}
+
 function endSegment() {
-  if (streaming) {
-    const { clean } = parse(raw);
-    if (clean.trim()) speakStreamed(clean, true);
-  }
+  speakRest();
   streaming = false; raw = ''; spokenUpTo = 0; gesturesDone = 0;
 }
 
@@ -743,19 +821,37 @@ function onEvent(ev) {
     case 'delta': {
       streaming = true;
       raw += ev.text;
-      const { clean, emotion: e, gestures } = parse(raw);
+      const { clean, spoken, emotion: e, gestures } = parse(raw);
       if (e) { setEmotion(e); currentEmotion = e; }
       for (const g of gestures.slice(gesturesDone)) Avatar.gesture(g);
       gesturesDone = gestures.length;
       showCaption(clean);
-      speakStreamed(clean, false);
+      speakStreamed(spoken, false);
       break;
     }
     case 'segment_end': endSegment(); break;
-    case 'tool_start': toolCard(ev.id, ev.name, ev.args); setState('working…'); break;
+    // She has begun a tool call: her lead-in ("On it, checking your calendar")
+    // is spoken now, while the call is written and the tool runs.
+    case 'speak_now': speakRest(); break;
+    // ev.via: a tool she is running for a conversation held elsewhere (a Discord
+    // call). Its card is shown here like any other; this page is not the one waiting.
+    case 'tool_start': {
+      const card = toolCard(ev.id, ev.name, ev.args);
+      if (ev.via) card.querySelector('.title b').textContent += ` (${ev.via})`;
+      else setState('working…');
+      break;
+    }
     case 'approval_request': askApproval(ev.id, ev.reason); break;
-    case 'tool_result': finishTool(ev.id, ev.ok, ev.result); setState('thinking…'); break;
+    case 'tool_result': finishTool(ev.id, ev.ok, ev.result); if (!ev.via) setState('thinking…'); break;
+    case 'research_changed':
+      if (window.NovaCompanion?.quiet) { window.NovaCompanion.defer(); break; }
+      addNote('Research workspace updated', 'notice', 5000); break;
+    case 'background_task_done':
+      if (window.NovaCompanion?.quiet) { window.NovaCompanion.defer(); break; }
+      addNote(`Task ${ev.task_id}: ${ev.title} (${ev.state}). Ask Nova for the results.`, 'notice', 60000);
+      break;
     case 'images': showShared(ev.images, ev.screens); break;
+    case 'screenshots': showScreenshots(ev.shots || [], ev.folder || ''); break;
     case 'unprompted':               // she is about to speak up by herself: a reminder came due
       stir();
       stopSpeaking();
@@ -766,7 +862,19 @@ function onEvent(ev) {
       break;
     case 'error': addNote(ev.message); break;
     case 'mic_toggle': toggleMic(); break;
+    // The stop key ("stop_hotkey", from any window: plugins/hotkeys.py). The server
+    // ends the reply itself; here her voice stops and what she had not yet said
+    // is dropped, so the 'done' that follows does not speak the rest of it.
+    case 'stop_all':
+      stopSpeaking();
+      streaming = false; raw = ''; spokenUpTo = 0; gesturesDone = 0;
+      break;
     case 'done':
+      if (staleDone) {               // the end of the reply you talked over, not of the one now coming
+        staleDone--;
+        streaming = false; raw = ''; spokenUpTo = 0; gesturesDone = 0;
+        break;
+      }
       endSegment();
       setBusy(false);
       refreshUsage();
@@ -792,7 +900,8 @@ function refreshState() {
 function setBusy(next) {
   busy = next;
   if (!busy) reacting = false;
-  $('btn-send').textContent = busy ? 'Stop' : 'Send';
+  $('btn-send').title = busy ? 'Stop' : 'Send';   // the icon swaps with the .stop class
+  $('btn-send').setAttribute('aria-label', busy ? 'Stop' : 'Send');
   $('btn-send').classList.toggle('stop', busy);
   refreshState();
   armIdleTimer();
@@ -800,7 +909,7 @@ function setBusy(next) {
 
 // Whatever pictures are waiting in the tray go along with the message, typed or
 // spoken. screen: true asks the server to screenshot every monitor instead.
-function sendUser(text, screen = false) {
+function sendUser(text, screen = false, delivery = null) {
   text = text.trim();
   const images = screen ? [] : attached.map((a) => ({ data: a.data }));
   if ((!text && !images.length && !screen) || !ws || ws.readyState !== WebSocket.OPEN) return;
@@ -810,7 +919,11 @@ function sendUser(text, screen = false) {
   endSegment();
   showCaption('');
   Avatar.gesture('nod');
-  const msg = { type: 'user', text };
+  // Sent over a reply still under way, this cuts that reply off, and the server
+  // then reports the old one done. That must not be taken for the new one's
+  // end, or the Stop button and Esc would have nothing to stop.
+  if (busy) staleDone++;
+  const msg = { type: 'user', text, delivery };
   if (screen) msg.screen = true;
   else if (images.length) { msg.images = images; attached = []; renderAttachments(); }
   ws.send(JSON.stringify(msg));
@@ -889,6 +1002,36 @@ function showShared(images, screens) {
   dismiss(el, 30000);
 }
 
+// Screenshots she took for the user to keep (send_screenshots): the saved PNG
+// files, one per monitor. Click one for the full picture; the card stays until
+// it is closed, since these were asked for.
+function showScreenshots(shots, folder) {
+  if (!shots.length) return;
+  const el = document.createElement('div');
+  el.className = 'toast shown';
+  const title = document.createElement('div');
+  title.textContent = `${shots.length > 1 ? `${shots.length} screenshots` : 'Screenshot'} saved in ${folder}`;
+  const thumbs = document.createElement('div');
+  thumbs.className = 'thumbs';
+  for (const shot of shots) {
+    const img = Object.assign(document.createElement('img'), { src: shot.thumb, alt: shot.label || shot.name, title: shot.label || shot.name });
+    img.onclick = () => {
+      const big = img.classList.toggle('big');
+      img.src = big ? shot.src : shot.thumb;     // the full PNG is only fetched when asked for
+    };
+    thumbs.append(img);
+  }
+  const row = document.createElement('div');
+  row.className = 'ask';
+  const open = Object.assign(document.createElement('button'), { type: 'button', textContent: 'Open folder' });
+  open.onclick = () => fetch('/api/screenshots/open', { method: 'POST' }).catch(() => addNote('Could not open the folder.'));
+  const close = Object.assign(document.createElement('button'), { type: 'button', textContent: 'Close' });
+  close.onclick = () => dismiss(el, 0);
+  row.append(open, close);
+  el.append(title, thumbs, row);
+  $('toasts').append(el);
+}
+
 function setUpImages() {
   maxImages = status.max_images || maxImages;
   maxEdge = status.image_max_edge || maxEdge;
@@ -934,7 +1077,7 @@ let lastTouchLine = -TOUCH_LINE_GAP_MS;
 Avatar.onTouch = (kind) => {
   const now = performance.now();
   const tooSoon = now - lastTouchLine < TOUCH_LINE_GAP_MS && kind !== 'pester';   // pestering always gets an answer
-  if (!$('opt-touch').checked || tooSoon || busy || speaking || queued || hearing || transcribing) return;
+  if (window.NovaCompanion?.quiet || !$('opt-touch').checked || tooSoon || busy || speaking || queued || hearing || transcribing) return;
   if (ws?.readyState !== WebSocket.OPEN) return;
   lastTouchLine = now;
   ensureAudio();
@@ -996,7 +1139,7 @@ async function setUpBackdrop() {
 let idleTimer = null;
 function armIdleTimer() {
   clearTimeout(idleTimer);
-  if (!$('opt-idle').checked || busy) return;
+  if (window.NovaCompanion?.quiet || !$('opt-idle').checked || busy) return;
   idleTimer = setTimeout(() => {
     // She doesn't talk in her sleep.
     if (busy || hearing || transcribing || speaking || restLevel() === 2 || document.hidden || ws?.readyState !== WebSocket.OPEN) return armIdleTimer();
@@ -1020,6 +1163,10 @@ function connect() {
   ws.onmessage = (e) => onEvent(JSON.parse(e.data));
   ws.onclose = () => {
     endSegment();
+    // Nothing more will be heard of the tools that were running or waiting for
+    // an OK: close their cards, or she would look busy for good.
+    for (const id of [...toolCards.keys()]) finishTool(id, false, 'The connection was lost before this finished.');
+    staleDone = 0;
     busy = false;
     setState('disconnected, retrying…');
     setTimeout(connect, 2000);
@@ -1031,6 +1178,7 @@ async function init() {
   document.title = status.name;
   $('name').textContent = status.name;
   input.placeholder = `Talk to ${status.name}…`;
+  soundRe = new RegExp(`\\[(${(status.sounds?.length ? status.sounds : ['(?!)']).join('|')})\\]`, 'gi');
   tagRe = new RegExp(`\\[(${[...status.emotions, ...(status.gestures || [])].join('|')})\\]\\s*`, 'gi');
   if (!status.stt) { $('btn-mic').hidden = true; $('opt-mic').closest('label').hidden = true; $('opt-interrupt').closest('label').hidden = true; }
   // ?sleep=10 in the address makes her drowsy after 10 seconds, to try it out.
@@ -1040,7 +1188,7 @@ async function init() {
     window.addEventListener(type, stir, { capture: true, passive: true });
   }
   setInterval(() => { if (restLevel() !== shownRest) refreshState(); }, 1000);
-  if (!status.tts) addNote('No Fish Audio or OpenAI key found, so she has no voice. See the README.');
+  if (!status.tts) addNote('No Fish Audio key and no local voice installed, so she has no voice. See the README.');
 
   // The defaults are the boxes ticked in index.html: mic, voice and auto-approve
   // on, interrupting and unprompted chatter off. Anything you tick or untick
@@ -1065,6 +1213,13 @@ async function init() {
   $('composer').addEventListener('submit', (e) => {
     e.preventDefault();
     if (busy && !input.value.trim() && !attached.length) return stopEverything();
+    if (/^!brief\s*$/i.test(input.value.trim())) {
+      // The morning brief page, gathered fresh, in the same tab each time. No model call.
+      window.open('/brief?fresh=1', 'nova-brief');
+      input.value = '';
+      input.style.height = 'auto';
+      return;
+    }
     sendUser(input.value);
     input.value = '';
     input.style.height = 'auto';
@@ -1107,16 +1262,32 @@ async function init() {
   if (window.parent !== window) {
     $('btn-wall').hidden = false;
     $('btn-wall').addEventListener('click', () => window.parent.postMessage('show-wall', '*'));
+    setInterval(tellWall, 2000);
+    // The wall says whether she is the one showing; behind the charts she is not drawn.
+    addEventListener('message', (event) => {
+      if (event.source === window.parent && event.data?.wall === 'view') Avatar.setVisible(!!event.data.shown);
+    });
   }
 
   setUpImages();
   setUpBackdrop();
+  setUpVolume();
   setUpTools();
   setUpModels();
   animate();
   refreshUsage();
-  Avatar.load(status.avatar_model || 'model/hiyori/Hiyori.model3.json')
-    .catch((e) => { console.error(e); addNote(`Avatar failed to load: ${e.message}`); });
+  // She is kept on stage: built again if her files or the graphics fail. The reason goes to the
+  // server's log too, since a note here is gone in ten seconds.
+  const tell = (text) => fetch('/api/page-log', {
+    method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ text }),
+  }).catch(() => {});
+  Avatar.keep(status.avatar_model,
+    (why, tries) => {
+      console.error('avatar', why);
+      if (tries === 1) addNote(`Her avatar ${why}. Trying again…`);
+      if (tries <= 3 || tries % 20 === 0) tell(`avatar ${why} (attempt ${tries})`);
+    },
+    (tries) => tell(`avatar is back after ${tries} failed attempt${tries === 1 ? '' : 's'}`));
   connect();
 }
 

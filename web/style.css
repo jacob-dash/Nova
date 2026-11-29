@@ -99,6 +99,10 @@ button svg {
 }
 #settings label { display: flex; gap: 8px; align-items: center; cursor: pointer; }
 #backdrop-row { display: flex; gap: 8px; align-items: center; justify-content: space-between; }
+#volume-row { display: flex; gap: 8px; align-items: center; }
+#volume-row label { flex: none; }
+#opt-volume { flex: 1; min-width: 0; accent-color: var(--accent); cursor: pointer; }
+#opt-volume-value { flex: none; width: 4ch; text-align: right; font-size: 12.5px; color: var(--ink-soft); font-variant-numeric: tabular-nums; }
 #opt-scene {
   min-width: 0; padding: 2px 6px; border-radius: 9px; border: 1.5px solid var(--glass-line); background: #fff; cursor: pointer;
 }
@@ -160,7 +164,7 @@ button svg {
 }
 .tool pre:empty { display: none; }
 .tool details summary { cursor: pointer; color: var(--ink-soft); margin-top: 5px; }
-.tool .ask { display: flex; gap: 8px; margin-top: 8px; }
+.tool .ask, .shown .ask { display: flex; gap: 8px; margin-top: 8px; }
 .tool .ask .allow { background: var(--ok); color: #fff; border-color: transparent; font-weight: 700; }
 .leaving { opacity: 0; transform: translateX(-12px); transition: opacity .5s, transform .5s; }
 @keyframes pop { from { opacity: 0; transform: translateY(-6px); } }
@@ -196,7 +200,15 @@ button svg {
 }
 #input::placeholder { color: var(--ink-soft); opacity: .8; }
 #composer button { border: 0; box-shadow: none; }
-#btn-send { background: linear-gradient(135deg, #ff9fd0, #d59bff); font-weight: 700; min-width: 64px; }
+#btn-send {
+  width: 35px; height: 35px; padding: 0; display: grid; place-items: center; flex: none;
+  background: var(--ok); color: #fff; transition: background .2s, transform .15s;
+}
+#btn-send:hover { background: #34b278; }
+#btn-send:active { transform: scale(.92); }
+#btn-send.stop:hover { background: var(--danger); }
+#btn-send .icon-stop, #btn-send.stop .icon-send { display: none; }
+#btn-send.stop .icon-stop { display: block; }
 #btn-send.stop { background: var(--danger); color: #fff; }
 #btn-mic {
   width: 35px; height: 35px; padding: 0; display: grid; place-items: center; flex: none;

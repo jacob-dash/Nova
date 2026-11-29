@@ -1,0 +1,8 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="theme-color" content="#0d0d0d"><title>App Monitor</title><link rel="stylesheet" href="dashboard.css"><script src="dashboard.js" defer></script></head>
+<body>
+<section id="app-cards" class="tiles" aria-label="Application status"></section>
+<section class="panel health-panel"><div class="panel-head"><h2>Service health</h2><span class="sub">last 24 hours, 5-minute buckets</span><span class="key"><span><i class="shape up"></i>Up</span><span><i class="shape degraded"></i>Degraded</span><span><i class="shape down"></i>Down</span><span><i class="shape neutral"></i>No data</span></span></div><div id="health-chart" class="health"></div></section>
+<section class="panel latency-panel"><div class="panel-head"><h2>Response time</h2><span class="sub">average per 5 minutes, ms</span><span id="latency-legend" class="legend"></span></div><div id="latency-chart" class="chart"></div></section>
+<div id="tip" class="tip" hidden></div>
+</body></html>

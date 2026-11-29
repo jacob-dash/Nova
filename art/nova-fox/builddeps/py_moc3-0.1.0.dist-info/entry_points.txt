@@ -1,0 +1,2 @@
+[console_scripts]
+moc3 = moc3.__main__:main

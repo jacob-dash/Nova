@@ -1,0 +1,52 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>Nova · Research</title><link rel="stylesheet" href="research.css">
+</head>
+<body>
+  <header><a href="/">← Nova</a><h1>Research</h1><p>Sources, findings and questions worth keeping.</p><button id="refresh">Refresh</button></header>
+  <p id="message" role="status" aria-live="polite"></p>
+  <main>
+    <aside>
+      <h2>Investigations</h2><div id="cases"></div>
+      <form id="create-case"><label>New investigation<input name="title" required maxlength="200" placeholder="A company, domain or question"></label><label>Subject<input name="target" maxlength="2048" placeholder="Optional target"></label><button>Create investigation</button></form>
+      <h2>Services</h2><div id="services"></div>
+      <p class="muted">Credentials stay on this PC. Configure environment variables or key files; see docs/research.md.</p>
+    </aside>
+    <section>
+      <div class="section-heading"><h2 id="case-title">Choose an investigation</h2><button id="export" disabled>Export JSON</button><button id="archive" disabled>Archive</button></div>
+      <form id="search"><label>Search saved research<input name="query" required maxlength="500" placeholder="Find a source, finding or earlier question"></label><label class="check"><input type="checkbox" name="semantic"> Include local semantic search</label><button>Search</button><button type="button" id="clear-search">Show investigation</button></form>
+      <details><summary>Research a target</summary><form id="start-job">
+        <label>Target<input name="target" required maxlength="2048" placeholder="example.com"></label>
+        <label>Type<select name="target_type"><option>domain</option><option>ip</option><option>url</option><option>hash</option><option>username</option><option>email</option><option>records</option></select></label>
+        <label>Sources<input name="providers" placeholder="Automatic, or comma-separated providers"></label>
+        <label>CSS selector for webpage source<input name="selector" maxlength="200" placeholder="Optional, e.g. #pricing"></label>
+        <p class="muted">Runs in the background and saves source results. Email searches send the address to Have I Been Pwned. SpiderFoot uses only configured passive modules.</p>
+        <button>Start research</button>
+      </form></details>
+      <details><summary>Add evidence, a note or a question</summary><form id="add-item">
+        <label>Kind<select name="kind"><option>note</option><option>question</option><option>evidence</option><option>entity</option><option>relationship</option></select></label>
+        <label>Title<input name="title" required maxlength="300"></label><label>Excerpt or note<textarea name="text" maxlength="12000" rows="3"></textarea></label>
+        <label>Source URL<input name="source_url" type="url" placeholder="Required for evidence"></label>
+        <label>Confidence<select name="confidence"><option>candidate</option><option>observation</option><option>confirmed</option></select></label>
+        <label>Supporting evidence id<input name="evidence_id" placeholder="Required for confirmed claims and relationships"></label>
+        <div class="inline"><label>From entity id<input name="from_id"></label><label>To entity id<input name="to_id"></label></div>
+        <button>Save item</button>
+      </form></details>
+      <details><summary>Watch for changes</summary><form id="add-watch">
+        <label>Target<input name="target" required maxlength="2048"></label><label>Type<select name="target_type"><option>domain</option><option>ip</option><option>url</option><option>hash</option><option>email</option><option>records</option></select></label>
+        <label>Source<select name="provider"><option>subdomains</option><option>virustotal</option><option>urlscan</option><option>internetdb</option><option>hibp</option><option>records</option><option value="webpage">Webpage text</option></select></label>
+        <div id="watch-section" hidden><label>CSS selector<input name="selector" maxlength="200" placeholder="Optional, e.g. #pricing"></label></div>
+        <label>Every (hours)<input name="interval_hours" type="number" min="1" max="8760" value="24" step="1"></label>
+        <p class="muted">Creates recurring queries while Nova runs. HIBP watches send the email address on every check. The first successful check establishes a baseline.</p><button>Create recurring watch</button>
+      </form></details>
+      <h2>Evidence & notes</h2><div id="items" class="cards"><p class="muted">Select or create an investigation to get started.</p></div><button id="more" hidden>Load more</button>
+      <h2>Background jobs</h2><div id="jobs" class="cards"></div>
+      <h2>Watchlists & changes</h2><div id="watches" class="cards"></div><div id="alerts" class="cards"></div>
+      <h2>Daily briefing</h2><form id="brief-now"><label class="check"><input name="include_calendar" type="checkbox"> Include today's calendar</label><button>Prepare briefing</button></form>
+      <form id="schedule"><label class="check"><input name="enabled" type="checkbox"> Deliver a daily briefing</label><label>Local time<input name="at" type="time" value="09:00" required></label><label class="check"><input name="include_calendar" type="checkbox"> Include calendar every day</label><button>Save schedule</button></form>
+      <div id="briefings" class="cards"></div>
+    </section>
+  </main><script src="research.js"></script>
+</body></html>

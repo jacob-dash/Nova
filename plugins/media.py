@@ -3,13 +3,13 @@ itself: it works the browser the same two ways the user's own hotkeys do
 (Documents/ChatGPT/Pepsi/media_pause_key.py and ~/librewolf_mute.pyw), only
 addressed to LibreWolf by name instead of to whatever Windows picks.
 
-  play / pause   Windows' media controls, the route the Pause key takes. The
-                 hotkey presses the media key and Windows chooses the player;
+  play / pause   LibreWolf's Windows media session, the route the Pause key takes.
+                 Neither the hotkey nor this ever sends the global media key;
                  here LibreWolf's own media session is told to play or pause,
                  so the Stream Wall never gets it by mistake. No window is
                  focused and no key is typed into the page.
-  mute / unmute  LibreWolf's entry in the Windows volume mixer, as the Page Up
-                 hotkey does (pycaw). Only the browser goes quiet; Nova's voice
+  mute / unmute  LibreWolf's entry in the Windows volume mixer, as the Mouse
+                 Button 4 helper does (pycaw). Only the browser goes quiet; Nova's voice
                  and everything else keep their sound.
 
 The Stream Wall (the grid of live streams on the right monitor) is muted and
