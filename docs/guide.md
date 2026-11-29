@@ -1,0 +1,707 @@
+# Nova user guide
+
+The full reference for Nova: every feature, setting and tool. For the overview
+and quick start, see the [README](../README.md).
+
+## Using her
+
+- **Hearing in crowds (Discord bridge)**: Nova automatically learns your voice
+  on the first call; talk alone for about 20 seconds. Later calls reuse it. The bridge
+  now holds speech until enrollment and checks shorter sections to reject
+  mixed or uncertain speakers. Nova also gets limited pitch-movement cues.
+  Restart Nova and the bridge after updating. See [hearing setup and limits](hearing.md).
+
+- **Talk**: switch **Mic** on (the checkbox or the mic button) and just speak.
+  She notices when you start and stop, answers out loud, and keeps listening;
+  the setting is remembered. She ignores the mic while she is talking so she
+  doesn't hear herself. Tick **Interrupt her** to cut her off by speaking,
+  which needs headphones. You can always type instead, and **Esc** or the Stop
+  button cuts her off.
+- **Mic key**: **Mouse Button 5** switches her listening off and on again from
+  any window, without clicking on her. Her page shows which it is: a short "Mic
+  on" / "Mic off" note, the mic button (green when on), and the line under her
+  name ("listening", or "mic off" in red). Nova herself listens for F24, a
+  key no keyboard has, so no keyboard key is taken (it used to be Insert, an
+  ordinary key again). `"listen_hotkey"` in `config.json` picks another key
+  (`"f9"`, `"ctrl+alt+m"`), and `""` switches the key off. It lives in
+  `plugins/hotkeys.py`. (A small desktop helper outside this project can
+  map a mouse button to F24 for you. If you change the mic key, change the
+  helper to match.)
+- **Stop key**: none by default. Name a key as `"stop_hotkey"` in
+  `config.json` (`"f9"`, `"ctrl+alt+s"`) and it cuts her off at once from any
+  window, as the Stop button does: her voice stops (what is playing and what
+  was queued, on her page and in a Discord call) and the reply she was still
+  writing is cancelled. While she runs, that key goes to her alone. It used to
+  be Page Down; Page Up and Page Down are ordinary keys now, hooked by
+  nothing.
+- **Tasks**: ask in plain words ("open Spotify", "how much disk space is
+  left?", "make a notes file on my desktop"). What she is doing shows as a
+  small card at the top left. Actions run without asking by default; untick
+  *Auto-approve actions* under the gear to be asked first, and then answer
+  with the buttons or by saying "yes" / "go ahead" or "no".
+- **T3 Code**: she can hand work to T3 Code's coding agents and check on it:
+  "put this in T3 Code: add a dark mode to NewsMap", "how's that going?",
+  "what did the agent say?". She can list projects and threads, start a
+  thread, send follow-ups and read the latest messages. She can also create
+  a new project herself ("start a new project called CustomRemote and build
+  …"): it gets an empty folder in `~/.t3/projects/<name>`, or the folder you
+  name, and is added to T3 Code. New threads use the
+  project's default model, or `t3_provider` / `t3_model` from `config.json`
+  when a project has none. She can also tidy up: "archive the finished
+  threads in the nova project" hides every finished thread (ones still
+  working or waiting on you are left alone), and "archive the old test
+  threads" hides just those. She can go by age too: "archive the threads
+  nobody has touched for a day", in one project or all of them, takes only
+  finished threads idle for 24 hours (or the hours you say), and "settle"
+  instead of "archive" moves them to T3 Code's Settled group rather than
+  hiding them. Archiving deletes nothing; restore a thread
+  from the archived list in T3 Code. The first time, T3 Code asks you to
+  approve Nova on a page that opens in your browser: choose *Full access*
+  (T3 Code will not let a lower level touch threads that run with full
+  access) and paste the pairing code she left on your clipboard if it asks
+  for one. That approval lasts 30 days and is kept in
+  `%LOCALAPPDATA%\waifu\t3-mcp.key`. T3 Code offers outside apps no way to
+  delete a thread, so she cannot.
+- **Bot teams in T3 Code**: for larger requests Nova can split work into jobs,
+  run independent jobs in parallel, wait for dependencies, and hand their reports
+  and branch names to a final integration/test job. Try "Use a team for this:
+  build the API and UI separately, then integrate and test" or "How is that team
+  doing?" Small requests still use a single agent. Teams persist in
+  `data/bot_teams.db`; restart Nova once after installing this feature. By default
+  up to three team jobs run across all teams (`bot_team_max_parallel`, 1–4).
+  Git worktrees isolate parallel edits; a final shared integration job is required.
+  Jobs editing the same project folder run sequentially. Worktrees start from a
+  Git ref and omit uncommitted changes; use shared jobs when those edits matter.
+  "Pause that team" stops queued launches while existing agents keep working.
+  Failed jobs block their dependents and can be retried explicitly. Ambiguous
+  launches are held for attaching the existing T3 thread, never blindly duplicated.
+  See [team tools and examples](bot-teams.md).
+- **NewsMap**: she can read the news map and your anime list: "what's going
+  on in the world?", "anything new about Taiwan?", "what am I watching?",
+  "when does the next episode of Frieren air?". It is read-only. News comes
+  from the NewsMap server on this PC, so it has to be running. The anime list
+  is fetched from AniList with the account connected in NewsMap (its sealed
+  sign-in in `data/anilist.json` is opened in memory, never copied), so it
+  works without being logged in to NewsMap. `newsmap_dir` in `config.json`
+  says where NewsMap lives.
+- **Pictures**: show her things. Drop a picture anywhere on her window, paste
+  one, or use the picture button; it waits above the text box and goes with
+  your next message, typed or spoken. The monitor button (or saying "look at
+  my screens") screenshots every monitor, left to right, and shows her those.
+  What she was shown appears as small thumbnails at the top left. Pictures are
+  shrunk to `image_max_edge` pixels on the long side (default 1568) before
+  they are sent, which is roughly 2,000 tokens each. A new picture is studied
+  by the tool model; she can still see it for follow-up chat until two newer
+  ones arrive or she restarts. Only a note such as `[user shared an image]`
+  is saved to memory, never the picture.
+- **Screen**: nothing of the conversation is written on screen; she just
+  talks. Her line shows as a caption only while her voice is off, so she is
+  never mute. Everything is still saved to her memory. Settings are under the
+  gear and start as: mic, voice and auto-approve on; interrupting and
+  unprompted chatter off.
+- **Memory**: every message is saved in `data/memory.db`. She keeps durable
+  facts about you (ask her what she remembers, or to forget something),
+  summarizes old conversation automatically, and can search the full log.
+- **Unprompted chatter**: optional; she speaks up when you've been quiet.
+- **Token counter**: every model call's input and output tokens are logged in
+  `data/memory.db` with an estimated cost. The running totals for today and all
+  time sit at the foot of the settings panel (hover for the breakdown), or just
+  ask her what she has cost you. Calls made through the Claude subscription
+  (`"backend": "cli"`) are counted in tokens and shown as `subscription`: they
+  add nothing to the cost, and the hover text says what they would have cost
+  at API prices. The cost is an estimate from Anthropic's list
+  prices for the model that answered and does not include her voice; set
+  `claude_pricing` in `config.json` to `{"input": 4, "output": 20, "cache_read": 0.2}`
+  (USD per million tokens) if a price changes or your model is not in the table
+  in `app/llm.py`.
+
+## Watching your coding agents
+
+Nova keeps an eye on every T3 Code project (`plugins/agent_watch.py`). Every 30
+seconds she lists the threads, and she speaks up when an agent **finishes**
+(with the gist of its last message), **fails or is interrupted**, or is
+**waiting on you** to approve something or answer a question. News that arrives
+while you are away from the desk, or while Quiet company is on, is held and told
+when you are back. A thread that finished while Nova was closed is reported once
+she starts again; on the very first run she only takes note of what exists.
+Ask "what are my agents doing?" (`coding_agents`), or "stop telling me about
+agents for an hour" to mute her (the news is kept). What she saw lives in
+`data/agent_watch.json`. Settings: `"agent_watch": false` switches it off;
+`"agent_watch_seconds"` changes how often she looks (default 30). It only reads
+T3 Code through its `t3` command-line tool and never sends anything to a thread.
+
+## Morning brief
+
+Type **`!brief`** in Nova's chat (opens the brief, gathered fresh, in the same
+tab each time) or in your Discord DM (posts it as text with a link), or open
+<http://127.0.0.1:8777/brief> (also **Morning brief** under the gear). It is one
+screen with no scrolling, sized to fill a 4K monitor:
+
+- **Coding agents**: what changed since your last brief. What needs you
+  (waiting on approval, failed) first, then what finished, each with a line of
+  what the agent did, then what is still working, and the projects touched.
+- **Today**: holidays as a banner, the calendar, reminders, anime airing today,
+  and the next three days.
+- **Weather**: home (`brief_city`), or where the PC's IP says it is when that is
+  more than 60 km from home (`brief_location`: `auto`, `home` or `ip`).
+- **Inbox**: new mail since your last brief (at least the last 12 hours). Gmail's
+  Important and starred mail and account/security mail in full; the rest as a
+  count per sender.
+- **World news**: NewsMap's own written news brief.
+- **Markets**: the Market Wall as a ticker along the bottom.
+
+Building it calls no language model, so it costs no tokens; only asking Nova
+about it does. "Since your last brief" moves when you open the page or ask for
+`!brief`; visits less than two hours apart count as one sitting. The page
+updates itself every minute (the brief is rebuilt every five); press **R** or
+click the "updated" stamp to gather it now. Ask Nova "what did I miss?"
+(`morning_brief`) to hear the highlights. Settings in `config.json`:
+
+| Key | What it does |
+| --- | --- |
+| `brief_city` | Home, for the weather, e.g. `"Austin, Texas"` |
+| `brief_location` | `"auto"` (default): home unless the IP says you are elsewhere. `"home"` or `"ip"` to pin one |
+| `brief_speak_at` | `"08:30"` has her offer the brief out loud once a day, the first time after that time that you are at the desk. Empty (default) keeps it page-only |
+
+## Companion workspace
+
+The **Companion** button opens **Where were we?**, the editable and pinnable **Notebook**, the **Task shelf**, and saved **Routines**. Quiet company holds unsolicited speech, watches and reminders while explicit conversation continues. Automatic quiet uses Windows busy/fullscreen state and microphone-use signals from common call apps. See [controls, examples and limits](companion.md).
+
+Illustrations now use Claude's existing subscription and a local PNG renderer. There is no OpenAI/Codex or paid image-provider fallback.
+
+## Add-on tools (`plugins/`)
+
+**Interactive tools:** Nova can use a separate Playwright browser, operate named
+Windows accessibility controls, search indexed local documents and conversations,
+run saved read-only background plans, and discover/call configured MCP servers.
+Run `setup-tools.ps1` once and restart Nova. See
+[capability tools, setup and evaluations](capability-tools.md).
+
+**Application dashboard:** Open <http://127.0.0.1:8777/dashboard> for live status,
+graphs and app statistics from NewsMap, MarketWall, Nova and StreamWall. It is a
+single read-only monitoring page. See [monitoring details](operations-dashboard.md).
+
+**Nova tooling:** The security workbench, Burp XML imports, Canarytoken management,
+public research, risk register and signal observations are Nova tools. Discord DM commands
+include `!privateurl`, `!expandproxy`, `!dnssec`, `!dorks`, `!discordsearch`,
+`!discordarchive`, `!workbench`, `!risks`, `!kev`, `!canaries`, `!signals` and `!ops`.
+See [tool setup and commands](nova-tooling.md).
+
+**Research workspace:** Saved investigations, sourced evidence cards, full-text
+and optional local semantic search, resumable background research jobs, recurring
+change watches and daily briefings are available under **Settings → Research
+workspace**. Alongside VirusTotal, urlscan, InternetDB, Have I Been Pwned and
+SpiderFoot, Nova can now compare Wayback captures, watch public webpages, look up
+company records and run TinEye reverse image searches. Discord DM shortcuts
+include `!wayback`, `!pagecapture`, `!pagewatch`, `!company` and `!reverse`. See
+[research setup, tools and Discord commands](research.md).
+
+**People and telephone search:** Ask Nova to search IDCrawl or Findmypast for a
+name, find gift registries through Registry Finder, or validate a phone number
+and find its public web mentions. Discord shortcuts: `!people NAME`,
+`!idcrawl NAME`, `!registryfinder NAME`, `!findmypast NAME`, `!phone NUMBER`,
+`!phoneinfo NUMBER`, and `!peoplesources`. Use `!people --help` for options.
+Searches use public web indexes; full provider databases, paid records and
+caller-ID APIs require manual access. Restart Nova and the bridge to load them.
+See [commands, setup and coverage](people-search.md).
+
+**Public-source discovery:** `!emails DOMAIN` finds published email candidates;
+`!emailinfo EMAIL_OR_DOMAIN` checks MX/SPF/DMARC; `!identity GITHUB_USER` reads
+public linked accounts and GPG identities. `!harvest DOMAIN [SOURCES]` uses an
+optional local theHarvester installation, and `!osint TYPE QUERY` uses the
+official OSINT Industries API (paid credits, key required, DM only). All five
+are also Nova toolkit tools. Restart Nova and the bridge after updating.
+See [feature review, setup and coverage](osint-discovery.md).
+
+**Public records:** Nova can find and search U.S. court and public-record sources
+across all 50 states and D.C. Ask “search public court records nationwide for
+Brown v. Board of Education” or “find the official property search for Allegheny
+County, Pennsylvania.” The commands `public_record_sources`,
+`search_public_records` and `read_public_record` return cited sources and explain
+coverage gaps and manual portals. Restart Nova to load them. See
+[public-record commands and coverage](public-records.md).
+
+Discord shortcuts: `!records QUERY`, `!courts [STATE]` (also `!recordsources`),
+and `!recordread URL`. For example,
+`!records Brown v Board of Education 1954 --source govinfo-courts` or
+`!records parcel search --category property --state PA --county "Allegheny"`.
+Use `!records --help` for filters. Results include source links and coverage
+gaps; long reads provide a continuation command. Restart the Discord bridge
+to load the shortcuts.
+
+Extra tools live in the `plugins` folder, one `.py` file each. Nova loads every
+file there when she starts; nothing in `app/` changes. They come with:
+
+| Tool | File | What it does | Asks first? |
+| --- | --- | --- | --- |
+| `sherlock_search` | `sherlock.py` | Find public profiles for an exact username with Sherlock, across all supported sites or a comma-separated selection such as GitHub,Reddit. The lookup is queued and run in the background, so nothing you say or ask meanwhile cuts it off; the result is posted when it finishes. Saves text reports in `data/sherlock/`; opens no browser. Matches are candidates, not proof of identity | unless auto-approve is on |
+| `sherlock_status` | `sherlock.py` | List the Sherlock lookups that are running, waiting or recently finished, and where each report was saved | never |
+| `find_subdomains` | `domain_tools.py` | Finds subdomain names from seven free passive datasets at once (crt.sh, CertSpotter, HackerTarget, RapidDNS, urlscan.io, Wayback Machine, subdomain.center) and merges them, naming any source that was unavailable. Passive, historical and incomplete; does not scan hosts or verify current DNS. Up to 200 unique names shown per result | no |
+| `map_domain_hosts` | `domain_tools.py` | Resolves a domain's known subdomains through Cloudflare DNS over HTTPS, groups live hosts by IP with Shodan InternetDB's past ports/tags/CVE counts, flags dangling CNAMEs (possible takeover) and wildcard DNS. Never connects to the hosts; the domain's nameservers see the lookups, from Cloudflare | no |
+| `whois_lookup` | `domain_tools.py` | Public WHOIS-style registration details through RDAP: registrar, dates, status, nameservers and published contacts. Give the registered domain, such as `example.com`. Contacts may be redacted and some registries may not provide a record | no |
+| `expand_url` | `domain_tools.py` | Expands a short link and shows its HTTP redirect chain, up to 10 redirects. Checks for public addresses at every hop; does not download page bodies or run JavaScript. Contacting the link may count as a visit; expansion does not assess safety | no |
+| `set_reminder`, `list_reminders`, `cancel_reminder` | `reminders.py` | "Remind me in 20 minutes to…", "every day at 9…". She speaks up when one is due, and a note shows on her page. Kept in `data/reminders.json`; one that came due while she was off is delivered, marked late, once her page is open again. Nothing is announced to an empty desk: after 30 minutes without keyboard, mouse or a word to her (`reminder_away_minutes` in `config.json`; `0` turns this off) due reminders are held and delivered together when you are back | no |
+| `media_control` | `media.py` | Pause or play the video in LibreWolf and mute or unmute the browser's sound (only the browser's; she keeps her voice), plus what is playing and browser volume. Uses the same two routes as the Pause key and the Mouse Button 4 mute helper, addressed to LibreWolf. Also mutes or unmutes the Stream Wall. Plays nothing itself and cannot pick a video | no |
+| `market_wall` | `market_wall.py` | "How's the market looking?" Reads the Market Wall's live numbers from its local server (`localhost:8792`, GET only): futures and macro strip, breadth, sectors, your watchlist, the day's movers, or one symbol over a longer range. Read-only; the wall has to be running | no |
+| `stream_wall` | `stream_wall.py` | What is on the Stream Wall: each stream's title, channel and place, which one has sound, the topics it follows. Read from its local server (`localhost:8791`, GET only). Read-only | no |
+| `messenger_dock` | `messenger_dock.py` | `status`: which tab the dock is showing and which accounts it has. `look`: a picture of the dock window, so she can read the conversation on screen. Read-only; never the password vault, never login data | `look` always asks |
+| `computer_click`, `computer_type`, `computer_key` | `computer.py` | Click, scroll, type and press shortcuts anywhere on the PC, aimed from a screenshot | unless auto-approve is on; **anything risky always asks** |
+| `window_control` | `windows.py` | List the open windows, focus one, move it to a monitor or half of one, minimize, maximize, restore. Cannot close windows. Windows pinned by the layout lock go back, and she says so | no |
+| `look_at_window` | `windows.py` | A sharp picture of one window, for reading and for aiming clicks | unless auto-approve is on; messaging, mail and password windows always ask |
+| `volume_control` | `windows.py` | The PC's volume, or one program's: mute, unmute, set, up, down | no |
+| `check_calendar` | `mailspring.py` | Upcoming events, read from Mailspring's database on this PC. Read-only | unless auto-approve is on |
+| `check_email` | `mailspring.py` | Newest inbox mail (sender, subject, first line) or a search, read from Mailspring's database. Read-only: no sending, no full messages | always |
+| `read_clipboard` | `clipboard.py` | The text or file names you last copied | always |
+| `send_screenshots` | `screenshots.py` | "Send me a screenshot of my monitors." Saves one full-size PNG per monitor in `%LOCALAPPDATA%\waifu\screenshots` and hands the files over where you asked: attached in Discord (a JPEG copy when a PNG is over Discord's 10 MB), or as a card on her page with the pictures and an Open folder button. She is not shown the pictures herself. Optional `monitor` for just one. "One screenshot of all my monitors together" sets `combined`: a single PNG of the whole virtual screen, the monitors side by side as Windows arranges them, delivered the same way. `screenshot_keep` (default 300) is how many files the folder keeps | always, with a privacy warning; over Discord even with `DISCORD_APPROVE_ALL=1` |
+| `generate_image` | `image_gen.py` | Drawings, logos, diagrams and stylized scenes made as SVG by the existing Claude Code subscription, then rendered locally to PNG with resvg. No separate image API, API key or paid fallback; subscription usage limits still apply. Claude does not natively render photorealistic raster images. Discord `!image` and `!draw` use the same path. `image_claude_model` optionally overrides the tool model; `image_hourly_limit` defaults to 30. | no |
+
+### Network, metadata and GitHub contact tools
+
+These add-ons appear after restarting Nova. Examples:
+
+- "Where is IP 8.8.8.8, and who operates its network?" — `ip_information`
+  returns approximate city/region/country, ISP, ASN and timezone from ipwho.is.
+  Omit the address to check this connection's public IP. Private/local addresses
+  are classified locally. Public addresses are sent to ipwho.is; location can
+  reflect a VPN or ISP exit and does not identify a person or exact address.
+- "What's my Wi-Fi signal? Show nearby wireless networks." —
+  `wireless_network_info` reads Windows interface details and, when requested,
+  nearby SSIDs/BSSIDs, signal, channel and security. It never reads Wi-Fi
+  passwords or changes a connection. Windows may require Location permission;
+  the nearby list can be cached or incomplete.
+- "What webcam and driver do I have?" — `webcam_information` lists Windows
+  camera device/driver details without opening the camera or recording.
+- "Check the metadata in C:\\Photos\\original.jpg" — `inspect_file_metadata`
+  reads original local files: image dimensions and EXIF/GPS when present;
+  video/audio and webcam recordings' codecs, duration, stream and container
+  tags; DOCX/XLSX/PPTX (also DOCM/XLSM/PPTM), OpenDocument and PDF properties.
+  Files stay local and are not modified. Use the original path: chat's resized
+  images may have lost their metadata. Legacy DOC/XLS/PPT and other unsupported
+  formats return filesystem properties only. Missing readers are installed by
+  `setup.ps1`; encrypted PDFs are reported without reading embedded properties.
+- "Find contact emails on https://github.com/OWNER/REPO" —
+  `github_contact_emails` checks the owner's public profile, repository README
+  and up to 30 recent default-branch commits. Profile links check that profile
+  only; deeper repository links inspect their parent repository. Every match
+  includes source evidence. Historical commit addresses are labeled separately
+  from profile/README contact candidates, and GitHub no-reply addresses are
+  excluded. `include_commits=false` skips commit addresses. No sign-in is needed,
+  but GitHub's public API can rate-limit requests. It sends no messages.
+
+IP and public GitHub lookups are `safe`; local wireless, webcam and file
+inspection use `ask` (follow the existing Auto-approve setting). Metadata and
+commit attribution can be edited or stale, so they do not verify identity,
+ownership or deliverability. GitHub discovery is bounded, with partial failures
+reported; an empty result does not establish that no email exists.
+
+**Seeing what she has.** *Tools* under the gear lists every tool, the file it
+comes from (hover) and whether it asks first. The add-ons are also printed in
+her console window at start, along with any plugin that failed to load (a
+broken plugin is skipped; it never stops her from starting).
+
+In Discord, `!subdomains example.com`, `!hosts example.com`, `!whois example.com` and
+`!expand https://example.com/link` run these lookups directly, without the
+language model. Aliases: `!subdomain`, `!hostmap`, `!rdap` and `!unshorten`. They appear in
+`!help` and work for the owner in DMs and channels the bridge can read.
+
+The network, file and contact tools also have direct Discord commands (no
+language model call). Restart the Discord bridge after updating; `!help`
+lists them:
+
+| Command | Result |
+| --- | --- |
+| `!ip 8.8.8.8` (alias `!geoip`) | Approximate IP location, ISP and ASN; IPv6 works too. `!ip` without an address checks Nova's public IP, in DMs only |
+| `!wifi` / `!wifi nearby` (alias `!wireless`) | Nova's Windows Wi-Fi interface / nearby network details; DM only |
+| `!webcam` | Windows camera and driver inventory without recording; DM only |
+| `!metadata https://example.com/photo.jpg`, or `!metadata` with an image attached (alias `!exif`) | Inspect a linked or attached original's metadata; DM only. A direct file link avoids Discord's metadata stripping (up to 25 MB, public addresses only; webpages are refused). Also accepts `!metadata C:\Photos\original.jpg` for local image/video/audio/document files, including paths with spaces |
+| `!github https://github.com/OWNER/REPO` (alias `!ghemails`) | Public email candidates with evidence links, excluding GitHub no-reply addresses. Add `--no-commits` for profile/README contacts only |
+
+These explicit commands run directly for the existing owner account, without
+the conversational approval step. Commands that read PC details are rejected
+in server/group channels before running. Public GitHub and explicit IP lookups
+can run there. Results are split to fit Discord and cannot trigger mentions.
+Metadata output is capped, and GitHub replies show up to 20 candidates with
+up to three evidence links each; partial failures are reported.
+Discord strips EXIF from uploads, so for real metadata put the direct file
+link after the command (`!metadata URL`). For attached images, send the image
+and `!metadata` together in one DM message.
+The bridge inspects the downloaded original without resizing, then deletes its
+temporary copy. It accepts up to four PNG/JPEG/WebP/GIF images, with the existing
+8 MB per-image and 11 MB combined limits. Discord may already have stripped
+EXIF/GPS; upload as a file to preserve it when possible. Filesystem timestamps
+in these results describe the downloaded copy, not when the photo was taken.
+
+**Sherlock in Nova and cmd.** Setup installs `sherlock-project==0.16.2` in its
+own environment at `%LOCALAPPDATA%\waifu\sherlock-venv`, separate from Nova's
+voice packages. For an existing installation, run
+`powershell -NoProfile -ExecutionPolicy Bypass -File .\setup-sherlock.ps1`
+and restart Nova to load the plugin. Ask "use Sherlock to find the username
+example on GitHub and Reddit" or omit the sites for a full search. Nova uses
+the bundled site list and a 10-second timeout per request.
+
+Lookups asked of Nova go into a queue. The tool returns at once, and a
+background worker runs the queue one lookup at a time, each to completion:
+talking to her, asking for something else, stopping her reply or asking for
+more usernames does not interrupt a lookup, it only adds to the queue. Each
+result is given to you as soon as that lookup is done. Asked on the PC, a card
+shows it on her page and she tells you as soon as she is free; asked over
+Discord (in writing or in a call), it is posted in your DM with the report
+attached. "What is in the Sherlock queue?" lists what is running, waiting and
+finished. The queue is kept in `data/sherlock/queue.json`: lookups that were
+waiting, or finished but not yet told, survive a restart, and one that was cut
+off by Nova closing runs again. A queued lookup is only stopped if it hangs for
+ten minutes; the same username and sites are not queued twice. Other plugins
+can wait on a lookup through the same queue with `await_sherlock(args, ctx)`.
+The installer adds `%LOCALAPPDATA%\waifu\bin` to your user PATH. Open a new
+cmd window and run `sherlock example`, `sherlock example --site GitHub`, or
+`sherlock --help`. The CLI supports its normal flags; use `--txt` to save a
+report in the current directory. Nova never passes the browser-opening flag.
+
+In Discord, use `!sherlock USERNAME` or `!sherlock USERNAME GitHub,Reddit`.
+The owner can use it in DMs or channels the bridge can read. It runs directly
+without the language model, posts matching links and attaches the full text
+report. A search can take up to three minutes and one runs at a time: a
+`!sherlock` sent while another is running is queued, not refused, and each
+result is posted where it was asked for as soon as it is done. Restart the
+Discord bridge after updating to enable the command; `!help` lists it.
+
+**Asking first.** Each tool has one of three levels:
+
+- `safe`: runs without asking. For tools that change nothing and reveal nothing private.
+- `ask`: asks for your OK unless *Auto-approve actions* is ticked (the built-in
+  PowerShell, file-writing, T3 Code and screenshot tools work this way).
+- `always`: asks every time, even with auto-approve on. This is what a new
+  tool gets unless it says otherwise.
+
+On top of its level, a tool can flag one particular call as risky, and that
+call then waits for your OK whatever the level and whatever auto-approve says,
+with the reason in red on its card. Computer control works this way. An action
+is risky when she declares that it deletes, buys, sends a message or changes a
+system setting (she must declare an effect for every action), or when the
+window it would land in is a messaging, mail, shopping, banking, settings,
+terminal, installer or password window: there every click asks, and so does
+Enter or any key that is not plain navigation. The Delete key asks everywhere.
+This reads window titles, so it is a tripwire rather than a guarantee: a "Buy"
+button on a page whose title gives no hint is caught only by her own
+declaration. Stop or Esc on her page halts her mid-task. The lists are
+`SENSITIVE` in `plugins/_win.py`. Keys your own hotkey helpers have claimed
+(Delete, Home, End, Pause, Scroll Lock) are refused, since pressing them would fire the helpers; `computer_reserved_keys` in `config.json`
+changes the list.
+
+To change a level or switch tools off, add to `config.json` and restart:
+
+```json
+"tool_approval": { "check_email": "ask", "run_powershell": "always" },
+"disabled_tools": ["read_clipboard", "media"]
+```
+
+`disabled_tools` takes tool names (built-in ones too) or a plugin's file name.
+
+**Adding a tool.** Create `plugins/whatever.py`, restart her, and it is there:
+
+```python
+import random
+from app import toolkit
+
+@toolkit.tool(
+    "roll_dice",                                  # the name she calls it by
+    "Roll some dice and say what came up.",       # tells her what it is for
+    {"sides": ("integer", "Optional. Sides per die, 6 by default")},
+    approval="safe",                              # safe | ask | always (the default)
+    keywords=["dice", "roll"],                    # optional: words that mean she will need it
+    guide="Roll dice with roll_dice when asked.",  # optional: a line added to her instructions
+)
+def roll_dice(args, ctx):
+    return str(random.randint(1, int(args.get("sides") or 6)))
+```
+
+The function receives her arguments and returns the text she reads back. It
+can be `async`; plain functions run in a worker thread. Parameter types are
+`string`, `integer`, `number` and `boolean`, and `required=[...]` lists the
+ones she must give. `ctx` carries `cfg` (config.json), `data_dir`,
+`memory`, `await ctx.powershell(command, timeout)` and `await ctx.say(note)`,
+which makes her speak up unprompted; `@toolkit.background` runs an async
+function for as long as she does (see `reminders.py`). The full notes are at
+the top of `app/toolkit.py`. A tool can also pass `risk=function(args, ctx)`,
+which returns a reason when one particular call needs your OK, and can return
+`toolkit.Pictures(text, [(image, caption)])` to show her something. A file
+whose name starts with `_` is not loaded as a tool; plugins can import it as a
+shared helper (`_win.py`).
+Give anything that changes the PC, costs money or reads something private
+`ask` or `always`, and when a tool returns text that other people wrote
+(mail, web pages), say so in the result as `mailspring.py` does. If a plugin
+needs a package, install it into her environment
+(`%LOCALAPPDATA%\waifu\venv\Scripts\pip install …`) and add it to
+`requirements.txt`. The easiest way to get a new one is to ask her: "put this
+in T3 Code: add a Nova plugin that…".
+
+## Her brain (`provider` in `config.json`)
+
+| Provider | What it means |
+| --- | --- |
+| `"claude"` (default) | Fast and reliable. Your messages, her memories about you and tool results are sent to Anthropic. Who pays is set by `backend`, below. |
+| `"ollama"` | Fully offline using `ollama_model`. Nothing leaves the PC, but an 8 GB GPU only fits small models, which are slower and sloppier with tasks. |
+
+Speech-to-text (Whisper) is local either way; her voice uses Fish Audio, with a local voice as the fallback (see Voice).
+
+### Two models, each from any provider (*Models* under the gear)
+
+She uses two models. The **chat** model talks. The **tools** model takes over
+when something has to be done: a turn starts on it when your message reads
+like a request to do or look up something or comes with a picture, and moves
+to it for the rest of the turn if the chat model reaches for a tool. Out of
+the box these are `claude_model` and `claude_tool_model` from `config.json`,
+exactly as before.
+
+*Models* under the gear changes either one without a restart. Each role has:
+
+| Field | What it is |
+| --- | --- |
+| Provider | **Claude** (reached the way `backend` says, below; no address or key to fill in), **OpenAI**, **OpenRouter**, **LM Studio**, **Ollama**, or **Other (OpenAI-compatible)** for anything else that serves `/chat/completions` (llama.cpp, vLLM, a hosted endpoint) |
+| Model | The model's name as that provider spells it: `claude-sonnet-5-5`, `gpt-5-mini`, `openai/gpt-5-mini` on OpenRouter, the name LM Studio shows, `llama3.1:8b` in Ollama |
+| URL | Where the server is. Filled in for the listed providers; for *Other* it is the address ending in `/v1` |
+| Key | The API key, if the server wants one. Local servers do not |
+| Sees pictures | Tick if the model accepts images. Pictures and screenshots are studied by the tools model and are refused when it cannot see |
+
+**Keys.** A key typed there is written to a file on this PC and is never
+shown again: the box is empty afterwards, the page only learns whether a key
+is set, and it is never put in `config.json`, in her memory or in anything a
+model reads (her file tool refuses those files). The files are
+`%LOCALAPPDATA%\waifu\chat-model.key` and `tools-model.key`, one line each,
+outside the project folder and so outside OneDrive; you can also put the key
+there with Notepad instead of typing it into the page. A role without a key
+of its own uses the other role's when both point at the same address, then
+`OPENAI_API_KEY` / `OPENROUTER_API_KEY`, and for OpenAI an `openai.key` file
+in that folder if there is one. Changing a role's URL discards the key saved for
+the old address.
+
+**Test** saves and asks that role's model for one word with her tool list
+attached, which is the quickest way to find a wrong name, a rejected key or a
+model that cannot use tools.
+
+**Player2.** *Player2 app (local)* is the [Player2](https://player2.game)
+desktop app, which must be running and signed in. It needs no key and is paid
+for in Joules there. The model is whichever chat model is selected in the
+Player2 app, so the Model box is only a label, and its replies are not counted
+in her usage line. It is meant for the chat role: it is never sent her tools
+(the list would be paid for on every line), so a request only reaches the tools
+model when the message itself reads like a job.
+
+**Reset** goes back to `config.json`. The choices
+are kept in `data/models.json`; deleting that file does the same as Reset.
+Optional extras can be added there by hand: `"extra": {"temperature": 0.8}`
+is sent with every request to that model, and `"key_file"` names a different
+key file.
+
+Every provider gets the same tools and the same approval rules: a model only
+ever asks for a tool, and her own chat loop decides whether it runs. A tools
+model has to support tool calling (function calling) to be of any use there;
+small local models often do it badly. When the two roles are on different
+providers and Claude is one of them through the CLI, the CLI session is
+renewed after each turn the other model answered, which costs a moment but
+nothing else. Token counts are logged for every provider. Cost is known for
+Claude, taken from OpenRouter's own figure, zero for a local server, and
+otherwise unpriced unless the model is added to `claude_pricing`.
+
+### Who pays for Claude (`backend` in `config.json`)
+
+| Backend | What it means |
+| --- | --- |
+| `"cli"` | She talks to Claude through the Claude Code CLI (`claude.exe`), signed in with your claude.ai account, so chat counts against your Claude subscription instead of being billed per token. Replies start a few tenths of a second later than on the API. |
+| `"api"` | The Anthropic API, billed per token to `ANTHROPIC_API_KEY`, or to the key in the `.env` file that `anthropic_key_file` points at (the key is read from there, never copied). |
+
+To switch, change `"backend"` and restart her. With `"cli"` she still falls
+back to the API by herself, for as long as it takes, when the CLI is missing,
+its login has expired (sign in again by running `claude` and typing `/login`),
+the subscription's limit is reached or the CLI breaks. The usage line under
+the gear says which one is in use and why (hover it). Those fallback turns are
+billed to the API key.
+
+How the CLI backend works (`app/cli.py`): one `claude -p` process is kept
+open and fed a message per turn, so replies do not wait for it to start. It
+is given none of Claude Code's own tools, settings, skills or `CLAUDE.md`
+files; it sees only Nova's tools, through a small MCP endpoint that Nova
+serves at `/mcp`. That endpoint runs nothing itself: a tool call waits there
+for the result of Nova's own chat loop, which asks for approval exactly as on
+the API. The process switches between `claude_model` and `claude_tool_model`
+as the turn needs. If you cut her off, the CLI turn is interrupted too; after
+a restart, a crash or a folded summary she resumes the CLI session or starts a
+new one and hands it the recent conversation. Its files (prompt, MCP config
+with a per-run token, session note) are in `data/cli`. Optional keys:
+`claude_cli` (path to `claude.exe` if it is not on the PATH or in
+`~/.local/bin`) and `cli_debug` (`true` prints timings to the console).
+
+Using a personal Claude subscription to power your own app is a gray area in
+Anthropic's terms, which are written around using Claude Code and claude.ai
+directly; this is for personal use on this PC, and `"backend": "api"` is the
+unambiguous option.
+
+## Customize (`config.json`, restart after editing)
+
+| Key | What it does |
+| --- | --- |
+| `name`, `persona` | Who she is |
+| `claude_model` | The default chat model, e.g. `claude-haiku-5-5` (cheap). *Models* under the gear overrides it |
+| `claude_tool_model` | Optional. The default tools model, e.g. `claude-sonnet-5-5`. Leave out to use `claude_model` for everything. *Models* under the gear overrides it |
+| `claude_effort` | How hard she thinks: `low` (snappy) to `high` |
+| `ollama_model` | Any Ollama model with tool support (`ollama pull <model>` first) |
+| `avatar_model` | Live2D model to show, a path under `web/` to any Cubism 3/4 `.model3.json` |
+| `sleep_after_minutes` | Quiet minutes before she dozes off; `0` keeps her awake |
+| `whisper_model` | `base.en` is faster, `small.en` is more accurate |
+| `whisper_idle_minutes` | Minutes without speech before Whisper is unloaded to free its memory (about 260 MB for `small.en`). It reloads in about a second when the mic is switched on or you start talking. `0` keeps it loaded from startup |
+
+To wipe her memory, close her and delete `data/memory.db`.
+
+## Voice
+
+Claude writes her words; a voice only performs them. She speaks with
+**Fish Audio** when it has a key, in any language (it reads Japanese, Chinese,
+Korean, Russian and so on correctly in her own voice). Whenever Fish Audio
+cannot speak a line, a **local voice** on this PC says it instead, so a
+failure costs her usual voice for a while, not her speech. Speech text is
+sent to Fish Audio; the local voice sends nothing anywhere.
+
+**Fish Audio (main voice).** Paste an API key from
+<https://fish.audio/app/api-keys> between the quotes of `"fish_api_key"` in
+`config.json`, or set the `FISH_API_KEY` environment variable (which wins if
+both are set), then restart her. Settings in `config.json`:
+
+| Key | What it does |
+|---|---|
+| `fish_voice_id` | Which voice she uses: the id at the end of a voice's address on fish.audio (`fish.audio/m/<id>`). Empty means Fish Audio's default voice. |
+| `fish_model` | `s2.1-pro-free` costs nothing but is fair-use limited; `s2.1-pro` is the paid, faster-guaranteed one and needs API credit. |
+| `fish_latency` | Optional: `balanced` (default), `low` or `normal`. |
+| `fish_timeout_seconds` | Optional: how long to wait for Fish Audio before reporting a failure (default 6). |
+
+Her audio is streamed, so she starts speaking while the rest of the line is
+still being generated. Her mood is passed as a short cue (`FISH_CUE` at the
+top of `app/voice.py`).
+
+**Local voice (the fallback).** Kokoro, run on the CPU: free, no VRAM, no
+network. It is used for a line when Fish Audio has no key, rejects it, has
+no credit, errors or takes too long, and for every line in a language listed
+in `local_voice_languages`. After a failure Fish Audio is skipped for a
+cooldown (a minute; ten after a rejected key or an empty balance) and then
+tried again. The page notes once why she switched voices.
+
+The language of a line is worked out from its script, part by part, so a
+line that switches language is read by the right voice for each part.
+Kokoro has trained voices for English, Japanese, Chinese, Spanish, French,
+Italian, Portuguese and Hindi. Korean, Russian, Arabic, Thai, Greek and
+Hebrew are spoken by the English voice from that language's sounds: accented,
+but not silence. Text in Latin letters is always read as English, so Spanish
+or French only sounds right through Fish Audio. The local voice has no mood
+cues and is not her Fish Audio voice.
+
+| Key | What it does |
+|---|---|
+| `local_voice` | `true` (default). `false` switches the local voice off: a Fish Audio failure is then an error note and captions only. |
+| `local_voice_languages` | Languages always spoken by the local voice instead of Fish Audio, for example `["ja"]`. Empty by default, because Fish Audio handles them. Codes: `en ja zh ko ru hi ar th el he`. |
+| `local_voice_voices` | Optional: which Kokoro voice reads a language, for example `{"en": "af_bella", "ja": "jf_nezumi"}`. Defaults: `af_heart`, `jf_alpha`, `zf_xiaoyi`. |
+| `local_voice_speed` | Optional: 1.0 is normal. |
+| `local_voice_idle_minutes` | Minutes without use before the model is unloaded (default 10; `0` keeps it loaded). It loads in about a second. |
+
+`setup.ps1` installs it: the packages `kokoro-onnx` and `misaki[ja,zh]` (which
+reads Japanese and Chinese), and the model files `kokoro-v1.0.onnx` and
+`voices-v1.0.bin` (about 340 MB) in `%LOCALAPPDATA%\waifu\models`.
+
+**Logs.** Every voice failure and every switch to the local voice is written
+to the server log as a `[voice]` line with the reason, for example
+`[voice] TTS failure: Fish Audio has no API credit left; Fish Audio will be tried again in 600s`
+and `[voice] fallback: local voice used (Japanese line, 31 characters, made in 1.1s) because: ...`.
+If neither voice can speak, the line is logged as a failure, the page shows
+the reason and she uses captions.
+
+## Avatar
+
+Nova uses the animated Hiyori Momose model, a Live2D sample model: brown
+twin-tails, red ribbons, a cream cardigan and blue bow.
+The companion and Discord call view both use
+[`model/hiyori/Hiyori.model3.json`](../web/model/hiyori/Hiyori.model3.json).
+
+The experimental fox model and editable artwork remain saved in
+`web/model/nova-fox/` and `art/nova-fox/`. To use it again, set `avatar_model` to
+`model/nova-fox/NovaFox.model3.json` in `config.json` and restart the companion.
+[Experimental model credits](../web/model/nova-fox/CREDITS.txt)
+
+Her body follows what is going on: she turns to watch you type, leans in while
+listening, looks away while thinking, puts her head down and gets busy while a
+task runs, tilts her head when she needs your OK, and bobs along with her own
+voice. Each emotion has its own posture, and she adds gestures herself (nod,
+shake, wave, cheer, shy, bounce, lean, wink, dance, yawn). She also laughs,
+giggles, sighs and gasps out loud: her voice makes the sound and her body acts
+it as it is heard, on the page and in Discord calls (`SOUNDS` in `app/voice.py`,
+the moves in `web/avatar.js`). Leave her alone
+for `sleep_after_minutes` and she yawns, nods off and falls asleep; move the
+mouse, type or speak and she wakes up.
+
+If her files do not arrive or the browser takes her graphics context away, the
+page builds her again by itself (after 2, 5, 10, then every 30 seconds) and
+writes the reason to Nova's log as a `[page] avatar ...` line.
+
+You can touch her with the mouse, and the cursor shows where:
+
+- **Head pats** work on her hair. Rub back and forth, drag, or
+  click to pat. She closes her eyes, blushes, and leans into your hand.
+- Click her **nose** to boop her. A poke to either **cheek** closes that eye
+  and nudges her aside. Click a loose lock by her cheek to tug it.
+- Click her **body** to poke her. Four pokes in a row and she sulks and ignores
+  you for a moment.
+
+Her body reacts at once. She also says a line about it, at most every few
+seconds and never over herself or you; untick *Talk back when touched* under
+the gear to keep the reactions silent. Touches are saved in her memory like
+anything else you do.
+
+**Background**: she sits in front of a scene (*Lived-in room*, *Gamer room*,
+*Cozy room (old)* or *Night sky*), chosen with **Background** under the gear;
+untick it for the plain pastel look. The choice is kept by the server in
+`data/ui.json`, so the Market Wall window and a browser tab show the same
+scene. The scenes are pictures in `web/assets/backgrounds`, listed in
+`backgrounds.json` there. To use your own, put an image (SVG, PNG, JPG or
+WebP, ideally 16:9) in that folder and add a line for it to the list, or just
+replace one of the files. The scene is only a layer behind her: her model is
+not changed, and clicks pass through it to her. `?backdrop=night-sky` or
+`?backdrop=off` in the address tries one out.
+
+Preview links: add `?emotion=smug`, `?activity=working` (also `watching`,
+`listening`, `thinking`, `asking`, `speaking`, `drowsy`, `sleeping`),
+`?gesture=wink&freeze=0.5`, `?touch=boop` (also `petting`, `pat`, `cheek`,
+`hair`, `poke`, `pester`) or `?sleep=10` (dozes off after 10 seconds) to the
+address. Poses, gestures and touch reactions are defined at the top of
+`web/avatar.js`.
+
+## Layout
+
+- `app/server.py` — chat loop, approvals, summarizing, web server
+- `app/models.py` — which provider and model plays the chat role and the
+  tools role, and where their keys are kept
+- `app/llm.py` — the Claude (API), Ollama and OpenAI-compatible backends, and
+  the hand-over between two providers; `app/cli.py` — Claude
+  through the Claude Code CLI, and the MCP endpoint that shows it her tools
+- `app/tools.py` — what she can do on the PC; `app/t3.py` — the T3 Code bridge;
+  `app/newsmap.py` — the NewsMap bridge; `app/web.py` — reading web pages and
+  searching the web (public addresses only, size and time limits, results
+  marked as untrusted)
+- `app/toolkit.py` — the registry for add-on tools; `plugins/` — the add-ons
+  themselves, one file each
+- `app/memory.py` — SQLite storage
+- `app/voice.py` — Whisper (speech-to-text), the Fish Audio voice and when the local one takes over
+- `app/local_voice.py` — the local Kokoro voice and working out a line's language
+- `web/app.js` — chat, voice and mic; `web/avatar.js` — her body language
+- `web/assets/backgrounds/` — the scenes behind her
+- `web/model/` — the Live2D model; `web/vendor/` — the Live2D runtime
+- `%LOCALAPPDATA%\waifu` — Python environment, the local voice model and saved keys
+
+## Optional desktop helpers
+
+Some plugins talk to companion desktop apps that live outside this repository
+(Market Wall, Stream Wall, Messenger Dock, a screen translator). Each one is
+read-only and simply reports that the helper is not running when it is absent.
+
+Screen Translate: `plugins/screen_translate.py` checks the desktop-tools
+translator helper on startup and every 30 seconds while Nova runs; the
+helper's mutex prevents duplicate copies. Set `keepRunning` to `false` on the
+`screen-translate` entry in that folder's `desktop-tools.json` to opt out of
+automatic restarts. `desktop_tools_dir` and `desktop_tools_python` in
+`config.json` set the helper folder and Python interpreter.

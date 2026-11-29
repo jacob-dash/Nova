@@ -22,7 +22,7 @@ She aims clicks with positions read off a screenshot: of a monitor
 (look_at_screen) or, sharper, of one window (look_at_window in windows.py).
 
 Keys the user's own hotkey helpers have claimed are refused, since pressing
-them would fire those helpers instead (covers, mute). "computer_reserved_keys"
+them would fire those helpers instead (covers, media). "computer_reserved_keys"
 in config.json lists them."""
 import ctypes
 import time
@@ -35,9 +35,7 @@ from app import toolkit
 EFFECTS = {"delete": "delete something", "purchase": "spend money", "send": "send a message",
            "settings": "change system settings"}
 MAX_TEXT = 2000
-RESERVED = ["delete", "home", "end", "pageup", "pagedown", "pause", "scrolllock",
-            "insert"]   # insert is her own mic key (hotkeys.py)
-ALWAYS_RESERVED = {"pageup", "pagedown"}   # hooked whatever modifiers are held
+RESERVED = ["delete", "home", "end", "pause", "scrolllock"]
 
 MODIFIERS = {"ctrl": 0x11, "control": 0x11, "shift": 0x10, "alt": 0x12, "win": 0x5B, "windows": 0x5B}
 KEYS = {
@@ -301,8 +299,8 @@ def computer_key(args, ctx):
     reserved = {ALIASES.get(k, k) for k in ctx.cfg.get("computer_reserved_keys", RESERVED)}
     for name, mods, _ in combos:
         key = name.split("+")[-1]
-        if key in reserved and (not mods or key in ALWAYS_RESERVED):
-            return (f"Error: '{name}' is taken by the user's own hotkeys on this PC (privacy covers and mute), "
+        if key in reserved and not mods:
+            return (f"Error: '{name}' is taken by the user's own hotkeys on this PC (privacy covers and media), "
                     "so pressing it would trigger those instead. Do it another way, such as a menu or a right-click.")
     window = _win.foreground()
     if _own_window(window, ctx):

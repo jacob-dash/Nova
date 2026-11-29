@@ -45,6 +45,30 @@ class Memory:
             # they would have cost per token. NULL for calls billed as usual.
             if "covered" not in [c[1] for c in self.db.execute("PRAGMA table_info(usage)")]:
                 self.db.execute("ALTER TABLE usage ADD COLUMN covered REAL")
+            if "pinned" not in [c[1] for c in self.db.execute("PRAGMA table_info(facts)")]:
+                self.db.execute("ALTER TABLE facts ADD COLUMN pinned INTEGER NOT NULL DEFAULT 0")
+            self.fts = False
+            try:
+                exists = self.db.execute("SELECT 1 FROM sqlite_master WHERE name='messages_fts'").fetchone()
+                self.db.executescript("""
+                    CREATE VIRTUAL TABLE IF NOT EXISTS messages_fts USING fts5(
+                        content, content='messages', content_rowid='id');
+                    CREATE TRIGGER IF NOT EXISTS messages_fts_insert AFTER INSERT ON messages BEGIN
+                        INSERT INTO messages_fts(rowid,content) VALUES(new.id,new.content);
+                    END;
+                    CREATE TRIGGER IF NOT EXISTS messages_fts_delete AFTER DELETE ON messages BEGIN
+                        INSERT INTO messages_fts(messages_fts,rowid,content) VALUES('delete',old.id,old.content);
+                    END;
+                    CREATE TRIGGER IF NOT EXISTS messages_fts_update AFTER UPDATE ON messages BEGIN
+                        INSERT INTO messages_fts(messages_fts,rowid,content) VALUES('delete',old.id,old.content);
+                        INSERT INTO messages_fts(rowid,content) VALUES(new.id,new.content);
+                    END;
+                """)
+                if not exists:
+                    self.db.execute("INSERT INTO messages_fts(messages_fts) VALUES('rebuild')")
+                self.fts = True
+            except sqlite3.OperationalError:
+                pass  # Python builds without FTS5 retain the existing keyword search.
 
     # ---- meta -------------------------------------------------------------
     def _get_meta(self, key, default=""):
@@ -105,6 +129,14 @@ class Memory:
         words = list(dict.fromkeys(w.lower() for w in re.findall(r"\w{3,}", query)))[:8]
         if not words:
             return []
+        if self.fts:
+            expression = " OR ".join('"' + w + '"*' for w in words)
+            with self.lock:
+                rows = self.db.execute("""SELECT m.ts,m.role,m.content FROM messages_fts f
+                    JOIN messages m ON m.id=f.rowid WHERE messages_fts MATCH ?
+                    AND m.role IN ('user','assistant') ORDER BY bm25(messages_fts),m.id DESC LIMIT ?""",
+                    (expression, max(1, min(100, int(limit))))).fetchall()
+            return [{"ts": ts, "role": role, "content": content} for ts, role, content in rows]
         where = " OR ".join("lower(content) LIKE ?" for _ in words)
         with self.lock:
             rows = self.db.execute(
@@ -126,8 +158,16 @@ class Memory:
     # ---- facts ------------------------------------------------------------
     def facts(self):
         with self.lock:
-            rows = self.db.execute("SELECT id, ts, text FROM facts ORDER BY id").fetchall()
-        return [{"id": i, "ts": ts, "text": text} for i, ts, text in rows]
+            rows = self.db.execute("SELECT id, ts, text, pinned FROM facts ORDER BY pinned DESC, id").fetchall()
+        return [{"id": i, "ts": ts, "text": text, "pinned": bool(pinned)} for i, ts, text, pinned in rows]
+
+    def update_fact(self, fact_id, text, pinned=False):
+        text = str(text).strip()
+        if not text or len(text) > 4000:
+            raise ValueError('Memory must contain 1–4000 characters')
+        with self.lock, self.db:
+            return self.db.execute('UPDATE facts SET text=?, pinned=? WHERE id=?',
+                                   (text, int(bool(pinned)), fact_id)).rowcount > 0
 
     def add_fact(self, text: str) -> int:
         with self.lock, self.db:

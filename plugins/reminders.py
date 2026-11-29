@@ -9,6 +9,7 @@ held quietly and delivered together when they are back."""
 import asyncio
 import ctypes
 import json
+import threading
 import time
 from datetime import datetime, timedelta
 
@@ -19,6 +20,10 @@ LATE_SECONDS = 120          # past this she mentions that the reminder is late
 AWAY_MINUTES = 30           # default for "reminder_away_minutes"
 REPEATS = {"hourly": timedelta(hours=1), "daily": timedelta(days=1), "weekly": timedelta(weeks=1)}
 CLOCK_FORMATS = ("%H:%M", "%I:%M %p", "%I:%M%p", "%I %p", "%I%p")
+# The tools run in worker threads and the clock on the event loop. Each reads
+# the list, changes it and writes it back, which only one may do at a time: or
+# a reminder set at the wrong moment is lost, or one already told comes back.
+_changing = threading.Lock()
 
 
 def _load(ctx) -> list:
@@ -126,12 +131,13 @@ def set_reminder(args, ctx):
             return f"Error: {due:%Y-%m-%d %H:%M} has already passed. It is now {datetime.now():%Y-%m-%d %H:%M}."
     else:
         return "Error: give either in_minutes or at."
-    items = _load(ctx)
-    item = {
-        "id": max((i["id"] for i in items), default=0) + 1,
-        "text": text, "due": due.timestamp(), "repeat": repeat, "created": time.time(),
-    }
-    _save(ctx, items + [item])
+    with _changing:
+        items = _load(ctx)
+        item = {
+            "id": max((i["id"] for i in items), default=0) + 1,
+            "text": text, "due": due.timestamp(), "repeat": repeat, "created": time.time(),
+        }
+        _save(ctx, items + [item])
     return f"Reminder set. {_line(item)}"
 
 
@@ -153,11 +159,12 @@ def list_reminders(args, ctx):
     approval="safe",
 )
 def cancel_reminder(args, ctx):
-    items = _load(ctx)
-    kept = [i for i in items if i["id"] != int(args["reminder_id"])]
-    if len(kept) == len(items):
-        return "No reminder with that id."
-    _save(ctx, kept)
+    with _changing:
+        items = _load(ctx)
+        kept = [i for i in items if i["id"] != int(args["reminder_id"])]
+        if len(kept) == len(items):
+            return "No reminder with that id."
+        _save(ctx, kept)
     return "Cancelled."
 
 
@@ -193,12 +200,13 @@ async def watch(ctx):
         held = False
         # Read the list again: it may have changed while she started talking.
         done, items = {i["id"] for i in due}, []
-        for item in _load(ctx):
-            if item["id"] in done:
-                step = REPEATS.get(item.get("repeat") or "")
-                if not step:
-                    continue
-                while item["due"] <= now:
-                    item["due"] = (datetime.fromtimestamp(item["due"]) + step).timestamp()
-            items.append(item)
-        _save(ctx, items)
+        with _changing:
+            for item in _load(ctx):
+                if item["id"] in done:
+                    step = REPEATS.get(item.get("repeat") or "")
+                    if not step:
+                        continue
+                    while item["due"] <= now:
+                        item["due"] = (datetime.fromtimestamp(item["due"]) + step).timestamp()
+                items.append(item)
+            _save(ctx, items)
