@@ -38,7 +38,7 @@ def main():
 
         def transcribe(wav):
             segments, _ = model.transcribe(
-                io.BytesIO(wav), language="en", beam_size=3, vad_filter=True,
+                io.BytesIO(wav), language="en", beam_size=5, vad_filter=True,
                 condition_on_previous_text=False,
             )
             return " ".join(s.text.strip() for s in segments).strip()

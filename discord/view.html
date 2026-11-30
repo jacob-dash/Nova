@@ -92,7 +92,7 @@
   };
   // The conversation was cut off: nothing more will be heard about these.
   window.toolsGone = () => { for (const el of cards.values()) leave(el, 0); cards.clear(); };
-  Avatar.load(query.get('model') || 'model/hiyori/Hiyori.model3.json')
+  Avatar.load(query.get('model'))
     .then(() => { window.avatarReady = true; })
     .catch((e) => { window.avatarError = String(e); });
 </script>

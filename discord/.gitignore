@@ -9,3 +9,5 @@ cuda/
 *.log
 *.pid
 package-lock.json
+target/
+*.exe

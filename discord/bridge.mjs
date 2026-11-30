@@ -1,5 +1,17 @@
-// Nova's Discord bridge: optional. A separate program that lets one person (the
-// owner) reach Nova through Discord, in either or both of two ways:
+// Nova's Discord bridge, the call side. The bridge that is always running is
+// the Rust program beside this file (src/, built by build.bat into
+// nova-bridge.exe): it holds the connections to Discord, answers what is
+// written, runs the ! commands and keeps the reminders. A call needs a browser
+// engine, a media library and Discord's call encryption, which exist for Node
+// and not for Rust, so nova-bridge starts this file when a call begins
+// (node bridge.mjs --helper ...) and it exits when the call is over. See
+// "the call helper" below for what passes between the two.
+//
+// Run on its own (node bridge.mjs) this file is still the whole bridge, as it
+// was before the Rust one: the way back if that one ever has to be set aside.
+//
+// A separate program that lets one person (the owner) reach Nova through
+// Discord, in either or both of two ways:
 //
 //   Writing (DISCORD_BOT_TOKEN): it signs in as a proper bot account. The owner
 //   writes to the bot in a DM; Nova gets the message like anything typed on her
@@ -57,7 +69,7 @@
 // Nothing else written in a server is acted on, and nobody else's messages are:
 // !market, !calendar, !news and !anime are answered at once from the same
 // sources her tools read (lookup.py), without the language model; !remind
-// makes a picture with OpenAI's image API and posts it as an attachment (so
+// draws a vector illustration with the Claude subscription and posts it as an attachment (so
 // does asking her for one in the DM or a call: see "pictures"); !remind
 // keeps a reminder here and posts it in the DM when it is due, so it reaches
 // the owner's phone; with the call account signed in she also rings the owner,
@@ -72,6 +84,7 @@ import os from 'node:os';
 import path from 'node:path';
 import readline from 'node:readline';
 import { fileURLToPath, pathToFileURL } from 'node:url';
+import { voiceDecision } from './voice-policy.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const ROOT = path.dirname(HERE);
@@ -196,7 +209,7 @@ class Nova {
    *  true or false (without it the answer is no); autoApprove false makes
    *  every tool that is not marked safe ask, as the page's switch does.
    *  images: pictures that come with the message, each as base64. */
-  async ask(text, onSpeech = () => {}, { onText, onApproval, autoApprove = true, images = null } = {}) {
+  async ask(text, onSpeech = () => {}, { onText, onApproval, autoApprove = true, images = null, delivery = null } = {}) {
     await this.connect();
     // A reply still under way is cut off by the new message. Nova then sends a
     // 'done' for the old one: everything up to and including it is not ours.
@@ -206,11 +219,13 @@ class Nova {
     const emit = (flush) => {
       const clean = raw.replace(this.tagRe, (_, tag) => {
         if (this.status.emotions.includes(tag.toLowerCase())) emotion = tag.toLowerCase();
-        return '';
+        // [laugh] and the like stay in what is spoken: her voice makes the sound.
+        return this.status.sounds?.includes(tag.toLowerCase()) ? `[${tag.toLowerCase()}] ` : '';
       }).replace(/\[[a-z]*$/i, '');           // a tag that has only half arrived
       const rest = clean.slice(spoken);
       let cut = 0;
-      for (const m of rest.matchAll(/[.!?…]+["')\]]*(?=\s)|\n+/g)) cut = m.index + m[0].length;
+      // Japanese and Chinese sentences end in 。！？ with no space after them.
+      for (const m of rest.matchAll(/[.!?…]+["')\]]*(?=\s)|[。！？]+[」』）]*|\n+/g)) cut = m.index + m[0].length;
       if (flush) cut = rest.length;
       if (!cut || !(flush || !pieces || cut >= 110)) return;
       spoken += cut;
@@ -257,7 +272,7 @@ class Nova {
       this.ws.send(JSON.stringify({ type: 'settings', auto_approve: autoApprove }));
       // Pictures go the way the page sends them: base64 in the same message.
       // Nova checks and shrinks them and shows them to her (app/vision.py).
-      this.ws.send(JSON.stringify({ type: 'user', text, ...(images?.length ? { images: images.map((data) => ({ data })) } : {}) }));
+      this.ws.send(JSON.stringify({ type: 'user', text, delivery, ...(images?.length ? { images: images.map((data) => ({ data })) } : {}) }));
     });
   }
 
@@ -380,6 +395,9 @@ function okQuestion(call, reason) {
 }
 
 // ---------------------------------------------------------------- commands ----
+// The commands, the reminder times and the OK question are also in
+// src/text.rs, which is what answers them when nova-bridge runs: change one,
+// change the other (tests/discord_rust_parity.test.mjs holds them together).
 // Messages that start with ! and one of these words are answered here and
 // never reach Nova. Anything else, an unknown !word included, is conversation.
 const COMMANDS = {
@@ -388,21 +406,112 @@ const COMMANDS = {
   calendar: 'calendar', cal: 'calendar', today: 'calendar',
   news: 'news',
   anime: 'anime', episodes: 'anime',
+  subdomains: 'subdomains', subdomain: 'subdomains', hosts: 'hosts', hostmap: 'hosts',
+  whois: 'whois', rdap: 'whois',
+  expand: 'expand', unshorten: 'expand',
+  sherlock: 'sherlock',
+  people: 'people', peoplesearch: 'people',
+  idcrawl: 'idcrawl', registryfinder: 'registryfinder', findmypast: 'findmypast',
+  peoplesources: 'peoplesources',
+  phone: 'phone', telephone: 'phone', phoneinfo: 'phoneinfo',
+  records: 'records', record: 'records',
+  courts: 'courts', recordsources: 'courts',
+  recordread: 'recordread', readrecord: 'recordread',
+  ip: 'ip', geoip: 'ip',
+  wifi: 'wifi', wireless: 'wifi',
+  webcam: 'webcam',
+  metadata: 'metadata', exif: 'metadata',
+  github: 'github', ghemails: 'github',
+  emails: 'emails', emailinfo: 'emailinfo',
+  identity: 'identity', harvest: 'harvest', theharvester: 'harvest',
+  osint: 'osint', osintindustries: 'osint',
+  vt: 'vt', virustotal: 'vt', urlscan: 'urlscan', exposure: 'exposure', breaches: 'breaches',
+  investigations: 'investigations', research: 'research', researchjob: 'researchjob', briefing: 'briefing',
+  wayback: 'wayback', pagecapture: 'pagecapture', pagewatch: 'pagewatch', company: 'company',
+  reverse: 'reverse', tineye: 'reverse',
+  privateurl: 'privateurl', expandproxy: 'expandproxy', dnssec: 'dnssec', dorks: 'dorks',
+  discordsearch: 'discordsearch', discordarchive: 'discordarchive', risks: 'risks', kev: 'kev',
+  signals: 'signals', canaries: 'canaries', workbench: 'workbench', ops: 'ops',
   remind: 'remind', remindme: 'remind', reminder: 'remind',
   reminders: 'reminders',
   unremind: 'unremind',
   image: 'image', img: 'image', draw: 'image', imagine: 'image',
+  brief: 'brief', morning: 'brief',
 };
 // What !help posts: one line per command, in groups. A line whose command is
-// not in COMMANDS is left out, so only commands that exist are listed. Plain
-// text, and well under Discord's 2000 characters.
+// not in COMMANDS is left out, so only commands that exist are listed.
+// The reply is split at message boundaries like other command output.
+const SOURCE_LOOKUPS = ['wayback', 'pagecapture', 'pagewatch', 'company', 'reverse'];
 const HELP_GROUPS = [
+  ['Operations workbench (DM only)', [
+    ['privateurl', '`!privateurl URL` - local URL inspection; no target contact'],
+    ['expandproxy', '`!expandproxy URL` - same as !expand'],
+    ['dnssec', '`!dnssec DOMAIN` - validating resolver observations'],
+    ['dorks', '`!dorks DOMAIN [PHRASE]` - scoped public Google queries'],
+    ['discordsearch', '`!discordsearch ID_OR_NAME` - public web references'],
+    ['discordarchive', '`!discordarchive ID_OR_TEXT` - search imported local messages'],
+    ['risks', '`!risks` - local assets, controls and findings'],
+    ['kev', '`!kev PRODUCT_OR_CVE` - CISA known exploited vulnerability matches'],
+    ['signals', '`!signals [weather]` - saved observations or NOAA bulletins'],
+    ['canaries', '`!canaries` - registered tokens and received alerts'],
+    ['workbench', '`!workbench ACTION TEXT` - base64_encode, base64_decode, url_encode, url_decode, sha256, headers'],
+    ['ops', '`!ops TOOL {"action":"..."}` - explicit operations action; `!ops` lists tools. Imports and create/sync work here'],
+  ]],
+  ['Research workspace', [
+    ['vt', '`!vt DOMAIN|IP|URL|HASH` - existing VirusTotal report'],
+    ['urlscan', '`!urlscan DOMAIN|IP|URL` - existing website scans'],
+    ['exposure', '`!exposure PUBLIC_IP` - Shodan InternetDB observations'],
+    ['breaches', '`!breaches EMAIL` - Have I Been Pwned check (DM only; sends the address to HIBP)'],
+    ['investigations', '`!investigations` - saved investigations (DM only)'],
+    ['research', '`!research QUERY` - search saved findings (DM only)'],
+    ['researchjob', '`!researchjob [ID]` - saved research job status (DM only)'],
+    ['briefing', '`!briefing` - news, markets, reminders and research updates (DM only)'],
+  ]],
+  ['Web, company and image research (DM only)', [
+    ['wayback', '`!wayback URL`, `!wayback read URL DATE`, `!wayback compare URL DATE DATE`'],
+    ['pagecapture', '`!pagecapture URL [--selector CSS] [--case ID]` - readable page text'],
+    ['pagewatch', '`!pagewatch` - webpage watches; `!pagewatch --help` for create and change history'],
+    ['company', '`!company NAME` - company registry; `!company --help` for exact lookups'],
+    ['reverse', '`!reverse` - manual search links; `!reverse --submit [IMAGE_URL]` or attach one image to search TinEye (paid credits)'],
+  ]],
+  ['People and telephone search', [
+    ['people', '`!people NAME [--source idcrawl|registryfinder|findmypast]` - indexed public matches; `!people --help`'],
+    ['idcrawl', '`!idcrawl NAME` - IDCrawl indexed profiles'],
+    ['registryfinder', '`!registryfinder NAME` - gift registries (OSINT Framework entry)'],
+    ['findmypast', '`!findmypast NAME` - indexed genealogy records; full records may require subscription'],
+    ['peoplesources', '`!peoplesources` - people and phone-service directory with access notes'],
+    ['phone', '`!phone NUMBER [--region US]` - validation and public web mentions; use +countrycode or region'],
+    ['phoneinfo', '`!phoneinfo NUMBER [--region US]` - local country/type metadata; no owner or live location'],
+  ]],
+  ['Public records', [
+    ['records', '`!records QUERY [--state PA] [--source recap]` - search; `!records --help` for filters'],
+    ['courts', '`!courts [STATE]` - official sources; also `!recordsources --category property --state PA`'],
+    ['recordread', '`!recordread URL [--start NUMBER]` - read a result; text pages only'],
+  ]],
   ['Lookups', [
+    ['brief', '`!brief` - your morning brief: coding agents since last time, today, weather, mail, news, markets (DM only)'],
     ['market', '`!market [TICKER] [RANGE]` - the Market Wall, or one ticker. Ranges: 5D 1M 3M 6M 1Y 2Y 5Y 10Y MAX'],
     ['calendar', '`!calendar [tomorrow|week|DAYS]` - your calendar, today unless you say'],
     ['news', '`!news [WORDS]` - the biggest stories on NewsMap, or the ones that mention WORDS'],
     ['anime', '`!anime [TITLE]` - next episodes of what you\'re watching, or of one title'],
     ['weather', '`!weather [CITY]` - the weather now and the next few days'],
+    ['subdomains', '`!subdomains DOMAIN` - known subdomains from public records (historical, incomplete)'],
+    ['hosts', '`!hosts DOMAIN` - which known subdomains resolve, grouped by IP, with exposure and dangling CNAMEs'],
+    ['whois', '`!whois DOMAIN` - public domain registration details (RDAP)'],
+    ['expand', '`!expand URL` - follows the redirects through Tor, never from your IP (DM only)'],
+    ['sherlock', '`!sherlock USER [GitHub,Reddit]` - public username matches and a text report'],
+    ['ip', '`!ip [ADDRESS]` - approximate location, ISP/ASN; omit ADDRESS for your IP (DM only)'],
+    ['github', '`!github URL [--no-commits]` - public email candidates with source links'],
+    ['emails', '`!emails DOMAIN` - public email candidates from search snippets with sources'],
+    ['emailinfo', '`!emailinfo EMAIL_OR_DOMAIN` - MX, SPF and DMARC; does not verify a mailbox'],
+    ['identity', '`!identity GITHUB_USER` - public linked accounts and GPG key identities'],
+    ['harvest', '`!harvest DOMAIN [crtsh,certspotter]` - optional local theHarvester; passive sources only'],
+    ['osint', '`!osint TYPE QUERY` - OSINT Industries API (paid credits, key required, DM only); TYPE: email, phone, username, name, wallet'],
+  ]],
+  ['PC information (DM only)', [
+    ['wifi', '`!wifi [nearby]` - Wi-Fi status or nearby networks on Nova\'s PC'],
+    ['webcam', '`!webcam` - camera devices/drivers; no recording'],
+    ['metadata', '`!metadata URL` - inspect a linked original; also accepts an attached image or local PATH (`!exif`)'],
   ]],
   ['Pictures', [
     ['image', '`!image [square|portrait|landscape] [low|medium|high] WHAT` - I make a picture of WHAT and post it here (also `!draw`). Or just ask me for one in our DM'],
@@ -416,18 +525,18 @@ const HELP_GROUPS = [
 const HELP_CALLS = ['Calls (in my call account\'s DM)', [
   '`!call` - I ring you',
   '`!hangup` - I leave the call',
-  '`!enroll` - in a call, I learn your voice and ignore everyone else\'s (`!enroll cancel` stops it)',
-  '`!forgetvoice` - I delete your voiceprint',
+  'I learn your voice automatically on your first call. Speak alone for about 20 seconds; later calls reuse your saved voiceprint.',
+  '`!forgetvoice` - I delete your voiceprint and learn it again automatically on your next call',
 ]];
 /** The !help reply. calls says whether the call account is signed in. */
 function helpText(calls) {
   const groups = HELP_GROUPS.map(([title, rows]) => [title, rows.filter(([name]) => COMMANDS[name] === name).map(([, line]) => line)]);
   if (calls) groups.push(HELP_CALLS);
   return [
-    '**Commands** (answered at once, without me thinking about it)',
+    '**Commands** (direct lookups, without the language model)',
     ...groups.filter(([, lines]) => lines.length).map(([title, lines]) => `\n**${title}**\n${lines.join('\n')}`),
     '\n`!help` - this list',
-    'Lookups, pictures and reminders work in any channel I can read, for you only. A due reminder comes to our DM, with a call when my call account is on. To talk to me in a channel, mention me (or reply to me) and write what you want; anything else there I leave alone.',
+    'Commands are for you only. PC information and your own IP require our DM; public lookups, pictures and reminders also work in channels I can read. Due reminders come to our DM. To talk to me in a channel, mention me or reply to me.',
   ].join('\n');
 }
 
@@ -438,17 +547,23 @@ function commandIn(text) {
   return name ? { name, rest: (m[2] || '').trim() } : null;
 }
 
+function privateLookup(name, rest) {
+  if (SOURCE_LOOKUPS.includes(name)) return true;
+  if (['expand', 'privateurl', 'expandproxy', 'dnssec', 'dorks', 'discordsearch', 'discordarchive', 'risks', 'kev', 'signals', 'canaries', 'workbench', 'ops'].includes(name)) return true;
+  return ['wifi', 'webcam', 'metadata', 'osint', 'breaches', 'investigations', 'research', 'researchjob', 'briefing', 'brief'].includes(name) || (name === 'ip' && !rest.trim());
+}
+
 /** Run lookup.py with Nova's Python and give back what it printed. No shell:
  *  the words go to it as separate arguments, exactly as written. */
 function lookup(what, words = []) {
   const python = SET.DISCORD_PYTHON || path.join(HOME, 'venv', 'Scripts', 'python.exe');
   return new Promise((resolve) => {
     execFile(python, [path.join(HERE, 'lookup.py'), what, ...words], {
-      cwd: ROOT, windowsHide: true, timeout: 60e3, maxBuffer: 1 << 20, encoding: 'utf8',
+      cwd: ROOT, windowsHide: true, timeout: what === 'sherlock' ? 200e3 : what === 'harvest' ? 175e3 : what === 'hosts' ? 110e3 : what === 'osint' ? 90e3 : ['records', 'wayback', 'reverse'].includes(what) ? 75e3 : 60e3, maxBuffer: 1 << 20, encoding: 'utf8',
       env: { ...process.env, PYTHONIOENCODING: 'utf-8' },
     }, (err, out) => {
       if (out?.trim()) return resolve(out.trim());
-      log(`lookup ${what} failed:`, err?.message?.split('\n')[0] || 'it printed nothing');
+      log(`lookup ${what} failed:`, (SOURCE_LOOKUPS.includes(what) ? err?.code : err?.message?.split('\n')[0]) || 'it printed nothing');
       resolve('I couldn\'t look that up just now (the reason is in the bridge\'s log).');
     });
   });
@@ -457,7 +572,40 @@ function lookup(what, words = []) {
 /** The arguments lookup.py is given for one of the lookup commands, or a line
  *  of text to post instead when what was written cannot be right. */
 function lookupWords(name, rest) {
+  if (SOURCE_LOOKUPS.includes(name)) return rest.length <= 4000 ? [rest] : 'Use a shorter research command.';
+  if (['privateurl', 'expandproxy', 'dnssec', 'dorks', 'discordsearch', 'discordarchive', 'risks', 'kev', 'signals', 'canaries', 'workbench', 'ops'].includes(name)) return rest.length <= 24000 ? [rest] : 'Use a smaller operations request.';
+  if (['vt', 'urlscan', 'exposure', 'breaches'].includes(name)) return rest && rest.length <= 2048 && !/\s/.test(rest) ? [rest.replace(/^<([^<>]+)>$/, '$1')] : `Use \`!${name} TARGET\`.`;
+  if (name === 'research') return rest && rest.length <= 500 ? [rest] : 'Use `!research QUERY`.';
+  if (name === 'researchjob') return !rest || /^[a-f0-9]{16}$/.test(rest) ? (rest ? [rest] : []) : 'Use `!researchjob [ID]`.';
+  if (['investigations', 'briefing', 'brief'].includes(name)) return rest ? `Use \`!${name}\` without arguments.` : [];
+  // Preserve quoted county/state names and the entire query; Python validates
+  // these options. execFile receives one literal argument, never shell code.
+  if (['records', 'courts', 'recordread', 'people', 'idcrawl', 'registryfinder', 'findmypast', 'peoplesources', 'phone', 'phoneinfo'].includes(name)) return [rest];
   const words = rest.split(/\s+/).filter(Boolean);
+  if (['emails', 'emailinfo', 'identity'].includes(name)) return words.length === 1 ? words : `Use \`!${name} ${name === 'identity' ? 'GITHUB_USER' : 'example.com'}\`.`;
+  if (name === 'harvest') return words.length >= 1 && words.length <= 2 ? words : 'Use `!harvest example.com [crtsh,certspotter]`.';
+  if (name === 'osint') return words.length >= 2 && rest.length <= 230 ? [words[0], words.slice(1).join(' ')] : 'Use `!osint email|phone|username|name|wallet QUERY` (paid credits, DM only).';
+  if (name === 'metadata') {
+    const file = rest.replace(/^(["'])([\s\S]*)\1$/, '$2').trim().replace(/^<([^<>]+)>$/, '$1');
+    return file ? [file] : 'Use `!metadata https://example.com/original.jpg`, attach an image to the same message, or give a local file path.';
+  }
+  if (name === 'ip') return words.length <= 1 ? words : 'Use it like `!ip` or `!ip 8.8.8.8`.';
+  if (name === 'wifi') return !words.length || (words.length === 1 && /^nearby$/i.test(words[0])) ? words.map(w => w.toLowerCase()) : 'Use `!wifi` or `!wifi nearby`.';
+  if (name === 'webcam') return words.length ? 'Use `!webcam` (no arguments).' : [];
+  if (name === 'github') {
+    if (!words.length || words.length > 2 || (words.length === 2 && words[1] !== '--no-commits')) return 'Use `!github https://github.com/OWNER/REPO [--no-commits]`.';
+    return [words[0].replace(/^<([^<>]+)>$/, '$1'), ...words.slice(1)];
+  }
+  if (name === 'sherlock') {
+    if (!words.length || words.length > 41) return 'Use it like `!sherlock USERNAME` or `!sherlock USERNAME GitHub,Reddit`.';
+    return [words[0], words.slice(1).join(' ')];
+  }
+  if (['subdomains', 'hosts', 'whois', 'expand'].includes(name)) {
+    const example = name === 'expand' ? 'https://example.com/link' : 'example.com';
+    if (words.length !== 1) return `Use it like \`!${name} ${example}\`.`;
+    // Discord's angle brackets suppress embeds; they are not part of the URL.
+    return [words[0].replace(/^<([^<>]+)>$/, '$1')];
+  }
   if (name === 'market') {
     if (words.length > 2 || words.some((w) => !/^[$^]?[A-Za-z0-9.=-]{1,12}$/.test(w))) return 'Use it like `!market`, `!market NVDA` or `!market NVDA 1M`.';
     return words;
@@ -474,11 +622,66 @@ function lookupWords(name, rest) {
   return words.slice(0, 12);      // news and anime: words to look for
 }
 
+let sherlockRunning = false;
+// !sherlock lookups not yet started, oldest first. A lookup takes a minute or
+// more, so a second one asked for meanwhile waits its turn here; each runs to
+// completion and its result is posted where it was asked for as soon as it is
+// done, whatever else is written or looked up in the meantime.
+const sherlockWaiting = [];
+let sherlockDrained = Promise.resolve();      // settles when the queue has run dry
+
+/** Post what a lookup found. It can hold any profile text, so nobody is pinged. */
+async function postLookup(channel, text) {
+  for (const piece of pieces(text)) await channel.send({ content: piece, allowedMentions: { parse: [] } });
+}
+
+/** Queue one !sherlock lookup (words: what lookup.py is given). Returns the
+ *  line to post now when it has to wait, or null when it starts at once. */
+function queueSherlock(words, channel) {
+  const ahead = sherlockWaiting.length + (sherlockRunning ? 1 : 0);
+  sherlockWaiting.push({ words, channel });
+  if (!sherlockRunning) sherlockDrained = runSherlockQueue();
+  return ahead ? `Queued the Sherlock lookup for \`${words[0]}\`, with ${ahead} ahead of it. I will post the result here when it is done.` : null;
+}
+
+async function runSherlockQueue() {
+  sherlockRunning = true;
+  try {
+    for (let job; (job = sherlockWaiting.shift());) {
+      const typed = showTyping(job.channel);
+      try {
+        const answer = await sendSherlockReport(job.channel, await lookup('sherlock', job.words));
+        await postLookup(job.channel, answer);
+        log(`  sherlock lookup for ${job.words[0]} posted, ${sherlockWaiting.length} still waiting`);
+      } catch (e) {
+        log('could not post a Sherlock result:', e.message);      // the next one still runs
+      } finally { typed(); }
+    }
+  } finally { sherlockRunning = false; }
+}
+let recordSearchRunning = false;
+let discoveryRunning = false;
+
+/** Only attach reports generated inside Nova's Sherlock report directory. */
+async function sendSherlockReport(channel, answer) {
+  const match = /^Report: (.+)$/m.exec(answer);
+  if (!match) return answer;
+  try {
+    const directory = fs.realpathSync(path.join(ROOT, 'data', 'sherlock'));
+    const file = fs.realpathSync(match[1].trim());
+    if (path.dirname(file).toLowerCase() !== directory.toLowerCase() ||
+        !/^search-[a-f0-9]{32}\.txt$/.test(path.basename(file))) throw new Error('invalid report path');
+    await channel.send({ files: [{ attachment: file, name: 'sherlock-report.txt' }] });
+    return answer.replace(match[0], 'Full report attached.');
+  } catch (e) {
+    log('could not attach Sherlock report:', e.message);
+    return answer.replace(match[0], 'The report is saved on the PC; I could not attach it here.');
+  }
+}
+
 // ---- pictures. Made through plugins/image_gen.py, the code behind Nova's own
-// generate_image tool (Codex on its ChatGPT sign-in first, OpenAI's image API
-// with a key when that fails), and posted as an attachment.
-// The API key is read by that Python code alone (from a file beside
-// discord.env): it never enters this program, its messages or its log.
+// generate_image tool (Claude subscription SVG, rendered locally to PNG),
+// and posted as an attachment. There is no image API key or paid fallback.
 const IMAGE_DIR = path.join(HOME, 'images');      // where image_gen.py saves them
 const IMAGE_USAGE = 'Tell me what to draw, like `!image a fox reading under a lamp, watercolor` or `!image landscape high a rainy neon street at night`.';
 
@@ -506,7 +709,7 @@ function makeImage({ shape, quality, prompt }) {
       cwd: ROOT, windowsHide: true, timeout: 420e3, maxBuffer: 1 << 20, encoding: 'utf8',
       env: { ...process.env, PYTHONIOENCODING: 'utf-8' },
     }, (err, out, notes) => {
-      // Why the first way of making it (Codex) was passed over, when it was.
+      // Diagnostic output; never contains a provider API key.
       for (const note of String(notes || '').split('\n')) if (note.startsWith('[image]')) log(` ${note.trim().slice(0, 300)}`);
       let made = null;
       try { made = JSON.parse(String(out).trim().split('\n').pop()); } catch {}
@@ -517,12 +720,21 @@ function makeImage({ shape, quality, prompt }) {
   });
 }
 
+const SCREENSHOT_DIR = path.join(HOME, 'screenshots');      // where app/screenshots.py saves them
+// Her tools whose result names pictures to post ("Image saved:" or
+// "Screenshot saved:" lines): plugins/image_gen.py and plugins/screenshots.py.
+const PICTURE_TOOLS = new Set(['generate_image', 'send_screenshots']);
+// Tools the owner is asked about even with DISCORD_APPROVE_ALL=1: what they
+// send cannot be taken back, and a screen can show anything.
+const ALWAYS_ASKS = new Set(['send_screenshots']);
+
 /** Post a picture as an attachment. Only a file image_gen.py saved in its own
- *  folder is ever sent, whatever path is asked for. */
+ *  folder, or a screenshot in hers, is ever sent, whatever path is asked for. */
 async function sendPicture(channel, file, words = '') {
   const real = path.resolve(String(file));
-  if (!real.toLowerCase().startsWith(IMAGE_DIR.toLowerCase() + path.sep) || !/\.(png|jpe?g|webp)$/i.test(real) || !fs.existsSync(real)) {
-    throw new Error('that is not a picture in the images folder');
+  const inside = [IMAGE_DIR, SCREENSHOT_DIR].some((dir) => real.toLowerCase().startsWith(dir.toLowerCase() + path.sep));
+  if (!inside || !/\.(png|jpe?g|webp)$/i.test(real) || !fs.existsSync(real)) {
+    throw new Error('that is not a picture in the images or screenshots folder');
   }
   await channel.send({ ...(words ? { content: words.slice(0, MESSAGE_ROOM) } : {}), files: [{ attachment: real, name: path.basename(real) }] });
 }
@@ -634,6 +846,40 @@ async function fetchAllShared(shared) {
   return { files, problems };
 }
 
+/** Inspect original attachment bytes, before Nova's vision resizing. */
+async function attachmentMetadata(attachments) {
+  const { files, problems } = await fetchAllShared(attachments);
+  const results = ['Metadata from the image(s) attached to this message. Discord may strip metadata; filesystem timestamps describe the downloaded copy.'];
+  try {
+    for (const [index, file] of files.entries()) {
+      try {
+        const result = await lookup('metadata', [file]);
+        const shown = result.split(JSON.stringify(file).slice(1, -1)).join('[Discord attachment]').split(file).join('[Discord attachment]');
+        results.push(`**Attached image ${index + 1}**\n${shown}`);
+      } catch {
+        results.push(`Attached image ${index + 1}: metadata inspection failed.`);
+      }
+    }
+    if (problems.length) results.push(`Images not inspected:\n${problems.join('\n')}`);
+    return results.join('\n\n');
+  } finally {
+    for (const file of files) try { fs.unlinkSync(file); } catch {}
+  }
+}
+
+async function attachmentReverse(attachments, rest) {
+  if (attachments.length !== 1) return 'Attach one image per `!reverse --submit` request.';
+  let file;
+  try {
+    file = await fetchShared(attachments[0], SHARED_BYTES);
+    return await lookup('reverse', [rest, file]);
+  } catch {
+    return 'I could not download the attached image for reverse search. Please attach it again.';
+  } finally {
+    if (file) try { fs.unlinkSync(file); } catch {}
+  }
+}
+
 // ---- reminders. Kept by the bridge, so they come due whether or not Nova's
 // page is open, and delivered as a DM, which is what makes the phone buzz.
 // (Her own set_reminder is the other kind: she says those aloud at the PC.)
@@ -743,7 +989,7 @@ class Recognizer {
 // dropped before it is turned into text: it is not recognised, not written
 // down and not kept. The voiceprint is made once, from the owner's own voice
 // in a call (!enroll), and is a list of numbers, not a recording. Without one
-// nothing is checked. With one, a check that cannot run drops everything
+// speech is held until enrollment by default. With one, a check that cannot run drops everything
 // (spoken turns run her tools without asking), and typing still works.
 const VOICE_DIR = SET.DISCORD_VOICE_DIR || path.join(WORK, 'voice');    // the package, its model and the voiceprint
 const VOICE_FILE = path.join(VOICE_DIR, 'owner-voice.json');
@@ -776,7 +1022,7 @@ class OwnerVoice {
         this.ready = true;
         return log(msg.enrolled
           ? `voice check on: only speech that matches your voiceprint (${VOICE_MATCH} or better) is answered`
-          : 'voice check: no voiceprint yet, so everything your microphone picks up is heard (send !enroll in a call to make one)');
+          : `voice check: no voiceprint yet; ${on('DISCORD_AUTO_ENROLL', true) ? 'voice learning starts automatically in your next call' : 'send !enroll in a call to learn your voice'}`);
       }
       const next = this.waiting.shift();
       if (!next) { this.failed = msg.error || 'no answer'; return log(`voice check could not start (${this.failed})`); }
@@ -816,24 +1062,50 @@ class OwnerVoice {
    *  or { dropped: why, score } when it is not or cannot be told. */
   async hear(wav, recognise) {
     if (this.enrolment) return this.take(wav);
-    if (!on('DISCORD_VOICE_CHECK', true) || !this.enrolled) return { text: await recognise(wav) };
-    let score;
-    try { ({ score } = await this.ask('V', wav)); } catch (e) { return { dropped: e.message }; }
-    if (!(score >= VOICE_MATCH)) return { dropped: 'not your voice', score };
-    return { text: await recognise(wav), score };
+    if (!on('DISCORD_VOICE_CHECK', true)) return { text: await recognise(wav) };
+    if (!this.enrolled) {
+      if (on('DISCORD_REQUIRE_VOICEPRINT', true)) return { dropped: 'voice learning is not complete yet' };
+      const observation = this.ready ? await this.ask('A', wav).catch(() => ({})) : {};
+      return { text: await recognise(wav), delivery: observation.delivery };
+    }
+    let result;
+    try { result = await this.ask('V', wav); } catch (e) { return { dropped: e.message }; }
+    const dropped = voiceDecision(result, VOICE_MATCH);
+    if (dropped) return { dropped, score: result.score };
+    return { text: await recognise(wav), score: result.score, delivery: result.delivery };
+  }
+
+  /** Once per call, learn automatically if the owner has no saved profile.
+   *  Never adapt an existing profile from unverified crowd speech. */
+  async autoLearn(channel, active = () => true) {
+    if (!on('DISCORD_AUTO_ENROLL', true) || !on('DISCORD_VOICE_CHECK', true)
+        || this.enrolled || this.enrolment || !active()) return false;
+    for (let attempt = 0; attempt < 300 && !this.ready && !this.failed && active(); attempt++) {
+      await new Promise((resolve) => setTimeout(resolve, 100));
+    }
+    if (!active() || this.enrolled || this.enrolment) return false;
+    if (!this.ready) {
+      await channel.send(`I couldn't start automatic voice learning: ${this.failed || 'the voice checker is still starting'}. Reconnect to try again; typing still works.`).catch(() => {});
+      return false;
+    }
+    const note = await this.enrol(channel, active);
+    if (!active()) return false;
+    await channel.send(note).catch(() => {});
+    return true;
   }
 
   /** Start making the voiceprint from what the owner says next in the call. */
-  async enrol(channel) {
+  async enrol(channel, active = () => true) {
     if (!this.ready) return `I can't check voices right now: ${this.failed || 'the voice check is still starting, try again in a moment'}.`;
     await this.ask('X');
+    if (!active()) return 'The call ended before voice learning started.';
     if (this.enrolment) clearTimeout(this.enrolment.timer);
     const mine = this.enrolment = {
       channel,
       timer: setTimeout(() => {
         if (this.enrolment !== mine) return;
         this.cancel();
-        channel.send('I did not hear enough to learn your voice, so nothing was saved. Send `!enroll` to try again.').catch(() => {});
+        channel.send('I did not hear enough to learn your voice, so nothing was saved. Reconnect to start automatically again, or send `!enroll` to retry now.').catch(() => {});
       }, ENROL_WAIT_MS),
     };
     log('voice enrolment started');
@@ -870,7 +1142,7 @@ class OwnerVoice {
     } catch (e) {
       log('voice enrolment failed:', e.message);
       if (this.enrolment === mine) { clearTimeout(mine.timer); this.enrolment = null; }
-      mine.channel.send(`I could not learn your voice (${e.message}). Send \`!enroll\` to try again.`).catch(() => {});
+      mine.channel.send(`I could not learn your voice (${e.message}). Reconnect somewhere quiet to retry automatically, or send \`!enroll\` to retry now.`).catch(() => {});
     }
     return { enrolling: true };
   }
@@ -1023,6 +1295,7 @@ async function startMedia(status) {
       },
       hush() { queue.length = 0; odd = null; },
       emotion(name) { tell(`Avatar.setEmotion(${JSON.stringify(name)})`); },
+      gesture(name) { tell(`Avatar.gesture(${JSON.stringify(name)})`); },
       /** Draw a tool card into her picture, as the page does: ev is Nova's
        *  tool_start or tool_result, or null to clear the cards still open. */
       tool(ev) {
@@ -1053,6 +1326,8 @@ function speaker(nova, media) {
       for await (const chunk of voice) {
         if (signal?.aborted) return;
         media.say(chunk);
+        // Her body acts the first sound in the piece as the piece starts.
+        if (onSound !== null) { const sound = /\[(\w+)\]/.exec(text); if (sound) media.gesture?.(sound[1]); }
         onSound?.();
         onSound = null;
       }
@@ -1335,14 +1610,19 @@ function onlyOne() {
 }
 
 /** test, for --selftest-text: { text, answer }, one written message and the
- *  answer to give when she asks for an OK. Nothing signs in to Discord then. */
-async function main(test = null) {
+ *  answer to give when she asks for an OK. Nothing signs in to Discord then.
+ *  helper, for --helper: what nova-bridge started this copy to do, { action:
+ *  'answer' | 'ring', channelId } or { action: 'announce', items }. */
+async function main(test = null, helper = null) {
   if (!test) {
     if (!on('DISCORD_ENABLED', false)) fail(`The Discord bridge is switched off. Set DISCORD_ENABLED=1 in ${ENV_FILE} to use it.`);
     if (!TOKEN && !BOT_TOKEN) fail(`No DISCORD_BOT_TOKEN (to write to her) or DISCORD_TOKEN (to call her) in ${ENV_FILE}.`);
     if (!/^\d{15,22}$/.test(OWNER)) fail(`DISCORD_OWNER_ID in ${ENV_FILE} must be your own account's user ID (digits).`);
-    onlyOne();
-    try { if (fs.statSync(LOG_FILE).size > 512e3) fs.renameSync(LOG_FILE, `${LOG_FILE}.old`); } catch {}
+    // As the call helper it runs beside nova-bridge, which holds the lock and looks after the log.
+    if (!helper) {
+      onlyOne();
+      try { if (fs.statSync(LOG_FILE).size > 512e3) fs.renameSync(LOG_FILE, `${LOG_FILE}.old`); } catch {}
+    }
     logToFile = true;
   }
 
@@ -1360,6 +1640,7 @@ async function main(test = null) {
   let call = null;      // { channelId, channel, abort, ears, media, say }
   let turn = null;      // aborts her current reply when the owner says something new
   let asking = null;    // her request for an OK, waiting in the DM for the owner's yes or no
+  let quitting = null;  // the call helper's timer to exit, once its call is over
   // In a call, her tool cards go into the picture. The log notes when, and how
   // far what is being sent to Discord runs behind what was filmed.
   // A picture she makes with her generate_image tool is posted where she was
@@ -1368,13 +1649,24 @@ async function main(test = null) {
   const drawing = new Set();      // her generate_image calls under way, by id
   nova.onTool = (ev) => {
     if (!ev) drawing.clear();
-    else if (ev.type === 'tool_start' && ev.name === 'generate_image') drawing.add(ev.id);
+    else if (ev.type === 'tool_start' && PICTURE_TOOLS.has(ev.name)) drawing.add(ev.id);
     else if (ev.type === 'tool_result' && drawing.delete(ev.id) && ev.ok) {
-      const file = /^Image saved: (.+)$/m.exec(String(ev.result || ''))?.[1].trim();
-      if (file && pictureTo) {
-        sendPicture(pictureTo, file)
-          .then(() => log(`  picture posted: ${path.basename(file)}`), (e) => log('could not post her picture:', e.message));
-      }
+      // One after another, in the order named (screenshots: leftmost monitor first).
+      const files = [...String(ev.result || '').matchAll(/^(?:Image|Screenshot) saved: (.+)$/gm)].map((m) => m[1].trim());
+      const place = pictureTo;
+      if (files.length && place) (async () => {
+        let failed = 0;
+        for (const file of files) {
+          try { await sendPicture(place, file); log(`  picture posted: ${path.basename(file)}`); }
+          catch (e) { failed += 1; log('could not post her picture:', e.message); }
+        }
+        // She has said they are on the way, so a picture that did not arrive is owned up to.
+        if (failed) {
+          const note = files.length === 1 ? 'I could not attach that picture here. It is saved on the PC.'
+            : `I could not attach ${failed} of the ${files.length} pictures here. They are saved on the PC.`;
+          await place.send(note).catch((e) => log('could not post in the DM:', e.message));
+        }
+      })();
     }
     if (!call?.media) return;
     call.media.tool(ev);
@@ -1397,6 +1689,7 @@ async function main(test = null) {
   // DISCORD_APPROVE_ALL=1: nothing she does for the owner over Discord waits
   // for a yes, in writing or in a call, not even a tool that always asks on
   // the PC or a call its tool flags as risky. What was let through is logged.
+  // The one exception is ALWAYS_ASKS (screenshots), which still asks.
   const APPROVE_ALL = on('DISCORD_APPROVE_ALL', false);
   const approveUnasked = async (tool, reason) => {
     log(`  approved without asking (DISCORD_APPROVE_ALL): ${tool?.name || 'a tool'}${reason ? `, flagged because it could ${reason}` : ''}`);
@@ -1483,10 +1776,42 @@ async function main(test = null) {
       if (told.length) await announce(told).catch((e) => log('reminder call failed:', e.message));
     } finally { ringing = false; }
   }
-  if (!test) setInterval(ring, 5000);
+  if (!test && !helper) setInterval(ring, 5000);      // nova-bridge keeps the reminders when it runs
+
+  // ---- Sherlock lookups she was asked for over Discord. Her sherlock_search
+  // tool only queues a lookup and Nova runs it in the background, long after
+  // the reply that asked for it is over (plugins/sherlock.py). Each finished
+  // one is left as a file in data/sherlock/outbox/ and posted here, in the
+  // owner's DM, with its report. One that cannot be posted yet stays there.
+  const SHERLOCK_OUTBOX = path.join(ROOT, 'data', 'sherlock', 'outbox');
+  let handing = false;
+  async function handOverSherlock() {
+    if (handing) return;
+    handing = true;
+    try {
+      let names;
+      try { names = fs.readdirSync(SHERLOCK_OUTBOX).filter((n) => /^job-\d+\.json$/.test(n)); } catch { return; }
+      names.sort((a, b) => parseInt(a.slice(4), 10) - parseInt(b.slice(4), 10));      // in the order they were asked for
+      for (const name of names) {
+        const file = path.join(SHERLOCK_OUTBOX, name);
+        let text;
+        try { text = String(JSON.parse(fs.readFileSync(file, 'utf8')).text || '').trim(); } catch { text = ''; }
+        if (text) {
+          const channel = await ownerChannel('bot');
+          if (!channel) return;                 // not signed in yet: at the next look
+          try {
+            await postLookup(channel, await sendSherlockReport(channel, text));
+          } catch (e) { return log('could not post a queued Sherlock result yet:', e.message); }
+          log(`queued sherlock result posted: ${name}`);
+        }
+        try { fs.unlinkSync(file); } catch (e) { return log('could not clear a posted Sherlock result:', e.message); }
+      }
+    } finally { handing = false; }
+  }
+  if (!test && !helper) setInterval(handOverSherlock, 5000);
   // Pictures the owner shared that outlived their answer (see sweepShared).
   sweepShared();
-  if (!test) setInterval(sweepShared, 600e3);
+  if (!test && !helper) setInterval(sweepShared, 600e3);
 
   // ---- the reminder call. With the call account signed in, a reminder that
   // comes due also rings the owner's DM (the owner's and nobody else's), as
@@ -1559,11 +1884,22 @@ async function main(test = null) {
    *  check). The answer is posted where it was written: the DM, or, with
    *  shared set, a server channel or group chat. A reminder still comes due
    *  in the DM, which is private and is what reaches the phone. */
-  async function command({ name, rest }, channel, via, shared = false) {
-    log(`command${shared ? ` (in ${channel.name ? `#${channel.name}` : 'a group chat'})` : ''}: !${name}${rest ? ` ${rest.length > 200 ? `${rest.slice(0, 200)}…` : rest}` : ''}`);
+  async function command({ name, rest }, channel, via, shared = false, attachments = []) {
+    log(`command${shared ? ` (in ${channel.name ? `#${channel.name}` : 'a group chat'})` : ''}: !${name}${['osint', 'breaches', 'research', 'ops', 'privateurl', 'expandproxy', 'discordsearch', 'discordarchive', 'workbench', 'canaries', 'wayback', 'pagecapture', 'pagewatch', 'company', 'reverse'].includes(name) ? ' [selector omitted]' : rest ? ` ${rest.length > 200 ? `${rest.slice(0, 200)}…` : rest}` : ''}`);
     let answer;
-    if (name === 'help') {
+    if (shared && privateLookup(name, rest)) {
+      answer = name === 'osint' ? 'Use `!osint` in our DM; results can contain personal information and requests use paid credits.' : `Use \`!${name}\` in our DM; it reads information from Nova's PC.`;
+    } else if (name === 'help') {
       answer = helpText(calls);
+    } else if (name === 'reverse' && attachments.length && /^--submit(?:\s|$)/.test(rest) && rest.length <= 4000) {
+      const typed = showTyping(channel);
+      try { answer = await attachmentReverse(attachments, rest); }
+      finally { typed(); }
+    } else if (name === 'metadata' && attachments.length && !rest.trim()) {
+      const typed = showTyping(channel);
+      try { answer = await attachmentMetadata(attachments); }
+      catch { answer = 'I could not download the attached image for metadata inspection. Please try attaching it again.'; }
+      finally { typed(); }
     } else if (name === 'remind') answer = rest ? remind(rest, via) : REMIND_USAGE;
     else if (name === 'reminders') answer = listReminders();
     else if (name === 'unremind') answer = unremind(rest);
@@ -1590,12 +1926,29 @@ async function main(test = null) {
     } else {
       const words = lookupWords(name, rest);
       if (typeof words === 'string') answer = words;
+      else if (name === 'sherlock') {
+        // Queued, never refused or cut short: the queue posts each result itself.
+        answer = queueSherlock(words, channel);
+        if (!answer) return sherlockDrained;
+      } else if (name === 'records' && recordSearchRunning) answer = 'A public-record search is already running. Please wait for it to finish.';
+      else if (['harvest', 'osint'].includes(name) && discoveryRunning) answer = 'A provider discovery search is already running. Please wait for it to finish.';
       else {
         const typed = showTyping(channel);
-        try { answer = await lookup(name, words); } finally { typed(); }
+        if (name === 'records') recordSearchRunning = true;
+        if (['harvest', 'osint'].includes(name)) discoveryRunning = true;
+        try {
+          answer = await lookup(name, words);
+        } finally {
+          if (name === 'records') recordSearchRunning = false;
+          if (['harvest', 'osint'].includes(name)) discoveryRunning = false;
+          typed();
+        }
       }
     }
-    try { await post(channel, answer); } catch (e) { log(`could not post in the ${shared ? 'channel (is she allowed to write there?)' : 'DM'}:`, e.message); }
+    try {
+      // Lookup content can contain arbitrary profile, SSID or document text.
+      for (const piece of pieces(answer)) await channel.send({ content: piece, allowedMentions: { parse: [] } });
+    } catch (e) { log(`could not post in the ${shared ? 'channel (is she allowed to write there?)' : 'DM'}:`, e.message); }
   }
 
   /** The owner wrote somewhere that is not the DM: a server channel or a group
@@ -1609,7 +1962,7 @@ async function main(test = null) {
     const mentioned = called || !!tag?.test(text);
     const words = tag ? text.replace(tag, ' ').trim() : text;
     const asked = commandIn(words);
-    if (asked) return command(asked, channel, via, true);
+    if (asked) return command(asked, channel, via, true, shared);
     if (asking && asking.where === channel) {
       const answer = YES.test(words) ? true : NO.test(words) ? false : null;
       if (answer !== null) return asking.settle(answer);
@@ -1629,7 +1982,7 @@ async function main(test = null) {
    *  she is waiting on; everything else is something said to her. */
   function wrote(channel, text, via = 'user', shared = []) {
     const asked = commandIn(text);
-    if (asked) return command(asked, channel, via);     // leaves a question she is waiting on open
+    if (asked) return command(asked, channel, via, false, shared);     // leaves a question she is waiting on open
     if (asking) {
       const answer = YES.test(text) ? true : NO.test(text) ? false : null;
       asking.settle(answer === true);
@@ -1670,7 +2023,7 @@ async function main(test = null) {
    *  written is the DM message's channel; stopped is when the owner stopped
    *  talking, for the log's timing of a spoken turn; images are the pictures
    *  that came with a written message, as base64. */
-  async function said(text, { written = null, stopped = 0, images = null } = {}) {
+  async function said(text, { written = null, stopped = 0, images = null, delivery = null } = {}) {
     turn?.abort();
     const mine = turn = new AbortController();
     call?.media?.hush();
@@ -1699,8 +2052,16 @@ async function main(test = null) {
         autoApprove: APPROVE_ALL || !on('DISCORD_ASK_FIRST', true),
         images,
         onText: say,
-        onApproval: APPROVE_ALL ? approveUnasked : (tool, reason) => askOwner(tool, reason, say, mine.signal, written),
-      } : APPROVE_ALL ? { onApproval: approveUnasked } : {});
+        onApproval: (tool, reason) => (APPROVE_ALL && !ALWAYS_ASKS.has(tool?.name)
+          ? approveUnasked(tool, reason) : askOwner(tool, reason, say, mine.signal, written)),
+      } : APPROVE_ALL ? {
+        // Spoken, in a call. A tool in ALWAYS_ASKS still waits for a written
+        // yes or no, asked for in the DM of the call.
+        onApproval: (tool, reason) => (ALWAYS_ASKS.has(tool?.name) && call?.channel
+          ? askOwner(tool, reason, (words) => post(call.channel, words).catch((e) => log('could not post in the DM:', e.message)), mine.signal, call.channel)
+          : approveUnasked(tool, reason)),
+        delivery,
+      } : { delivery });
       await posted;
       typed?.();
       if (leaving) {
@@ -1771,7 +2132,7 @@ async function main(test = null) {
       const bare = text.toLowerCase().replace(/[^a-z ]/g, '').trim();
       if (!bare || (length < 2 && PHANTOMS.has(bare))) return;
       log(`heard: ${text}  (${length.toFixed(1)}s of speech${heard.score == null ? '' : `, voice match ${heard.score.toFixed(2)}`}, recognised ${seconds(stopped)} after you stopped)`);
-      said(text, { stopped });
+      said(text, { stopped, delivery: heard.delivery });
     } catch (e) {
       log(e.message);
     }
@@ -1783,7 +2144,7 @@ async function main(test = null) {
     let answer;
     if (word === 'forgetvoice') {
       answer = await voice.forget()
-        ? 'Your voiceprint is deleted. I\'m back to hearing everything your microphone picks up; `!enroll` in a call makes a new one.'
+        ? 'Your voiceprint is deleted. On your next call, I will learn it automatically again (unless automatic learning is switched off).'
         : 'There is no voiceprint to delete.';
     } else if (arg === 'cancel') {
       answer = voice.cancel() ? 'Stopped. Nothing was saved.' : 'I wasn\'t learning your voice just now.';
@@ -1807,6 +2168,7 @@ async function main(test = null) {
    *  listen false is for a call she only speaks in (a reminder). */
   async function join(channel, ring, { listen: hears = true } = {}) {
     if (call) return;
+    clearTimeout(quitting);     // the call helper stays for this call after all
     const mine = call = { channelId: channel.id, channel, abort: new AbortController() };
     try {
       const joined = streamer.joinVoice(null, channel.id);
@@ -1825,6 +2187,9 @@ async function main(test = null) {
       if (call !== mine) return media.stop();     // hung up while she was getting ready
       call.media = media;
       call.say = speaker(nova, media);
+      if (hears && on('DISCORD_LISTEN', true)) {
+        void voice.autoLearn(channel, () => call === mine).catch((e) => log('automatic voice learning failed:', e.message));
+      }
       const rtc = streamer.voiceConnection.webRtcConn;
       // The library spreads each picture's packets out over time with a
       // "pacer", set to just above the video's bitrate. On Windows that pacer
@@ -1871,12 +2236,67 @@ async function main(test = null) {
     try { streamer.leaveVoice(); } catch {}
     nova.disconnect();    // so reminders go back to the page on the PC
     log('left the call');
+    if (helper) quit();
     return true;
+  }
+
+  // ---- the call helper. nova-bridge (the Rust program that is always
+  // running) starts this file for one call and it exits when that call is
+  // over, so Node is only in memory while she is in a call. What it was
+  // started to do is in helper.action: 'answer' the owner's ring, 'ring' them
+  // (!call), or 'announce' reminders (ring, say them, leave). While it runs,
+  // nova-bridge still reads everything written to her and runs the ! commands
+  // itself; the rest it passes on here, one line of JSON on stdin each, so she
+  // answers aloud as well as in writing:
+  //   { type: 'wrote', channelId, text, shared, elsewhere }   something said to her
+  //   { type: 'hangup', channelId }                           !hangup
+  //   { type: 'voice', channelId, word, arg }                 !enroll, !forgetvoice
+  //   { type: 'announce', items }                             reminders that came due
+  //   { type: 'ended', channelId }                            that DM's call is over
+  /** Exit, a little later so what was just posted still goes out. A new call
+   *  before then (the owner rings straight back) keeps it: see join(). */
+  function quit(ms = 2500) {
+    clearTimeout(quitting);
+    quitting = setTimeout(() => { try { client?.destroy(); } catch {} process.exit(0); }, ms);
+  }
+  let helping = false;
+  async function help() {
+    if (helping) return;
+    helping = true;
+    try {
+      if (helper.action === 'announce') await announce(helper.items || []);
+      else {
+        const channel = await ownerDm(helper.channelId);
+        if (channel) await join(channel, helper.action === 'ring');
+      }
+    } catch (e) { log('call helper:', e.message); }
+    if (!call) quit(500);       // nothing to stay for: the call never started, or is over already
+  }
+  if (helper) {
+    readline.createInterface({ input: process.stdin }).on('line', async (line) => {
+      try {
+        const msg = JSON.parse(line);
+        if (msg.type === 'announce') return void announce(msg.items || []).catch((e) => log('reminder call failed:', e.message));
+        if (msg.type === 'ended') {
+          if (call?.channelId === msg.channelId) leave(); else if (!call) quit(0);
+          return;
+        }
+        const channel = client.channels.cache.get(msg.channelId) || await client.channels.fetch(msg.channelId).catch(() => null);
+        if (!channel) return;
+        if (msg.type === 'hangup') return void (call ? hangUp() : channel.send("I'm not in a call.").catch(() => {}));
+        if (msg.type === 'voice') return void voiceCommand(channel, String(msg.word), String(msg.arg || ''));
+        if (msg.type === 'wrote') {
+          const shared = Array.isArray(msg.shared) ? msg.shared : [];
+          if (msg.elsewhere) wroteElsewhere(channel, String(msg.text), 'user', { me: msg.elsewhere.me, called: !!msg.elsewhere.called, shared });
+          else wrote(channel, String(msg.text), 'user', shared);
+        }
+      } catch (e) { log('call helper:', e.message); }
+    }).on('close', () => { leave(); quit(0); });      // nova-bridge is gone: so is the call
   }
 
   // ---- writing: the bot account. Conversation in the owner's DM with it, and
   // the owner's ! commands in any server channel it can read.
-  if (BOT_TOKEN) {
+  if (BOT_TOKEN && !helper) {      // as the call helper, nova-bridge is the bot
     const { Client: Bot, Events, GatewayIntentBits, Partials, ActivityType } = need('discord.js');
     // A DM's text needs no privileged intent. Reading the owner's commands in
     // a server does: "Message Content Intent", switched on for the bot in the
@@ -1934,7 +2354,7 @@ async function main(test = null) {
     if (client.user.id === OWNER && !on('DISCORD_ALLOW_OWNER_ACCOUNT', false)) {
       fail('This token belongs to the owner account itself. Use a separate account for Nova, or set DISCORD_ALLOW_OWNER_ACCOUNT=1 if you really mean it.');
     }
-    log(`signed in to Discord as ${client.user.username}; waiting for the owner to call or write`);
+    log(helper ? `call helper signed in as ${client.user.username} (${helper.action})` : `signed in to Discord as ${client.user.username}; waiting for the owner to call or write`);
     // The line under her name (DISCORD_STATUS). Never worth stopping the bridge over.
     const text = (SET.DISCORD_STATUS || '').trim().slice(0, 128);
     if (text) {
@@ -1943,6 +2363,7 @@ async function main(test = null) {
         log(`status set: ${text}`);
       } catch (e) { log('could not set the status:', e?.message || e); }
     }
+    if (helper) help();
   });
 
   // The owner rings her in their DM: pick up.
@@ -1958,6 +2379,7 @@ async function main(test = null) {
   // The owner writes in the DM: that is what she hears. Anywhere else she can
   // read, only the owner's ! commands are answered. Nobody else ever is.
   client.on('messageCreate', (msg) => {
+    if (helper) return;     // nova-bridge reads what is written and passes on what is for the call
     if (msg.author.id !== OWNER) return;
     const text = msg.content.trim();
     // Pictures count in the owner's DM, where a message that is nothing but
@@ -1995,6 +2417,12 @@ if (args[0] === '--selftest') {
   voicetest(args.slice(1)).then(() => process.exit(0), (e) => fail(`voicetest failed: ${e.message}`));
 } else if (args[0] === '--vadtest') {
   vadtest(args[1]).then(() => process.exit(0), (e) => fail(`vadtest failed: ${e.message}`));
+} else if (args[0] === '--helper') {
+  // Started by nova-bridge for one call: what to do is JSON, in base64.
+  let order = null;
+  try { order = JSON.parse(Buffer.from(args[1] || '', 'base64').toString('utf8')); } catch {}
+  if (!order?.action) fail('--helper is for nova-bridge to use.');
+  main(null, order).catch((e) => fail(`the call helper could not start: ${e.message}`));
 } else {
   main().catch((e) => fail(`could not start: ${e.message}`));
 }

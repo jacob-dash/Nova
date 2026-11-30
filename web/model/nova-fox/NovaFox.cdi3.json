@@ -1,0 +1,231 @@
+{
+  "Version": 3,
+  "Parameters": [
+    {
+      "Id": "ParamAngleX",
+      "GroupId": "",
+      "Name": "Angle X"
+    },
+    {
+      "Id": "ParamAngleY",
+      "GroupId": "",
+      "Name": "Angle Y"
+    },
+    {
+      "Id": "ParamAngleZ",
+      "GroupId": "",
+      "Name": "Angle Z"
+    },
+    {
+      "Id": "ParamBodyAngleX",
+      "GroupId": "",
+      "Name": "Body Angle X"
+    },
+    {
+      "Id": "ParamBodyAngleY",
+      "GroupId": "",
+      "Name": "Body Angle Y"
+    },
+    {
+      "Id": "ParamBodyAngleZ",
+      "GroupId": "",
+      "Name": "Body Angle Z"
+    },
+    {
+      "Id": "ParamEyeLOpen",
+      "GroupId": "",
+      "Name": "Eye LOpen"
+    },
+    {
+      "Id": "ParamEyeLSmile",
+      "GroupId": "",
+      "Name": "Eye LSmile"
+    },
+    {
+      "Id": "ParamBrowLY",
+      "GroupId": "",
+      "Name": "Brow LY"
+    },
+    {
+      "Id": "ParamBrowLAngle",
+      "GroupId": "",
+      "Name": "Brow LAngle"
+    },
+    {
+      "Id": "ParamBrowLForm",
+      "GroupId": "",
+      "Name": "Brow LForm"
+    },
+    {
+      "Id": "ParamArmLA",
+      "GroupId": "",
+      "Name": "Arm LA"
+    },
+    {
+      "Id": "ParamEarL",
+      "GroupId": "",
+      "Name": "Ear L"
+    },
+    {
+      "Id": "ParamEyeROpen",
+      "GroupId": "",
+      "Name": "Eye ROpen"
+    },
+    {
+      "Id": "ParamEyeRSmile",
+      "GroupId": "",
+      "Name": "Eye RSmile"
+    },
+    {
+      "Id": "ParamBrowRY",
+      "GroupId": "",
+      "Name": "Brow RY"
+    },
+    {
+      "Id": "ParamBrowRAngle",
+      "GroupId": "",
+      "Name": "Brow RAngle"
+    },
+    {
+      "Id": "ParamBrowRForm",
+      "GroupId": "",
+      "Name": "Brow RForm"
+    },
+    {
+      "Id": "ParamArmRA",
+      "GroupId": "",
+      "Name": "Arm RA"
+    },
+    {
+      "Id": "ParamEarR",
+      "GroupId": "",
+      "Name": "Ear R"
+    },
+    {
+      "Id": "ParamEyeBallX",
+      "GroupId": "",
+      "Name": "Eye Ball X"
+    },
+    {
+      "Id": "ParamEyeBallY",
+      "GroupId": "",
+      "Name": "Eye Ball Y"
+    },
+    {
+      "Id": "ParamMouthForm",
+      "GroupId": "",
+      "Name": "Mouth Form"
+    },
+    {
+      "Id": "ParamHairFront",
+      "GroupId": "",
+      "Name": "Hair Front"
+    },
+    {
+      "Id": "ParamHairSide",
+      "GroupId": "",
+      "Name": "Hair Side"
+    },
+    {
+      "Id": "ParamClothSway",
+      "GroupId": "",
+      "Name": "Cloth Sway"
+    },
+    {
+      "Id": "ParamTailSway",
+      "GroupId": "",
+      "Name": "Tail Sway"
+    },
+    {
+      "Id": "ParamTailCurl",
+      "GroupId": "",
+      "Name": "Tail Curl"
+    },
+    {
+      "Id": "ParamMouthOpenY",
+      "GroupId": "",
+      "Name": "Mouth Open Y"
+    },
+    {
+      "Id": "ParamCheek",
+      "GroupId": "",
+      "Name": "Cheek"
+    },
+    {
+      "Id": "ParamBreath",
+      "GroupId": "",
+      "Name": "Breath"
+    }
+  ],
+  "ParameterGroups": [],
+  "Parts": [
+    {
+      "Id": "PartBody",
+      "Name": "Body"
+    },
+    {
+      "Id": "PartFoxTail",
+      "Name": "Fox Tail"
+    },
+    {
+      "Id": "PartArmA",
+      "Name": "Arm A"
+    },
+    {
+      "Id": "PartArmB",
+      "Name": "Arm B"
+    },
+    {
+      "Id": "PartNeck",
+      "Name": "Neck"
+    },
+    {
+      "Id": "PartFace",
+      "Name": "Face"
+    },
+    {
+      "Id": "PartHairShadow",
+      "Name": "Hair Shadow"
+    },
+    {
+      "Id": "PartEyes",
+      "Name": "Eyes"
+    },
+    {
+      "Id": "PartMouth",
+      "Name": "Mouth"
+    },
+    {
+      "Id": "PartNose",
+      "Name": "Nose"
+    },
+    {
+      "Id": "PartHairBack",
+      "Name": "Hair Back"
+    },
+    {
+      "Id": "PartHairSide",
+      "Name": "Hair Side"
+    },
+    {
+      "Id": "PartFoxEars",
+      "Name": "Fox Ears"
+    },
+    {
+      "Id": "PartHairFront",
+      "Name": "Hair Front"
+    },
+    {
+      "Id": "PartBrows",
+      "Name": "Brows"
+    },
+    {
+      "Id": "PartLegs",
+      "Name": "Legs"
+    },
+    {
+      "Id": "PartBlush",
+      "Name": "Blush"
+    }
+  ]
+}

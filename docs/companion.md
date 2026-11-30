@@ -1,0 +1,119 @@
+# Companion workspace
+
+Open **Companion** in the upper left of Nova's page. Nothing in this panel
+starts a model request until you explicitly ask Nova for a spoken recap or run
+a routine. The panel refreshes persisted state every eight seconds.
+
+## Continuity and notebook
+
+**Where were we?** shows saved ongoing topics, interrupted actions, the rolling
+conversation summary and recent messages. **Talk me through where we left off**
+asks Nova for a short recap. After a page has been away for thirty minutes, the
+Companion button offers to catch up. Nova can save an unfinished plan with
+`ongoing_topic` and mark it done when resolved; you can also mark topics done
+in the panel. Historic actions are never automatically replayed.
+
+**Notebook** searches durable facts, adds memories, corrects their text, pins
+them and forgets them. Pins appear first both here and in Nova's model context.
+Fact ids and old conversation history are preserved. Editing or deleting a
+fact does not rewrite the full historical conversation log or its older summary.
+
+## Quiet company
+
+Switch on **Quiet company** to keep the avatar present while holding unsolicited
+speech, touch chatter and idle chatter. Typed or spoken requests still get an
+answer. Reminders and watch completions remain pending and are delivered once
+quiet ends and Nova can speak; background task results remain on the shelf.
+
+**Respect Windows busy / fullscreen** is enabled by default. It respects the
+Windows notification state for busy sessions, games and presentations, and
+checks Windows microphone-use records for common call applications and browsers.
+This is best effort: a browser using the microphone can also trigger quiet, and
+not every application exposes its activity. Use the manual switch when needed.
+`quiet_call_apps` in config can override the executable-name list. Nova's own
+always-on Python microphone listener is excluded.
+
+## Task shelf and watches
+
+The shelf combines foreground actions (including approval waits), saved background
+plans and companion watches. Expand results and exact arguments to inspect them.
+Restarted foreground actions are marked interrupted rather than rerun. Use the
+normal action cards to allow or deny a waiting action, or Stop to cancel it.
+Background plans have Cancel/Resume controls routed through the conversation.
+
+Add a watch from the shelf or ask, for example:
+
+- “Watch this build's PID 12345 until it exits, for up to an hour.”
+- “Tell me if C:\\work\\build.log changes in the next thirty minutes.”
+- “Watch https://example.org/releases for changes for the next day.”
+
+Watches stop at the first detected change, expiry, cancellation, or five consecutive
+check failures. Durations are 1 minute to 7 days; checks run every 15 to 3600 seconds.
+They survive restart, preserve their original baseline, and do not execute anything
+returned by a page. Page watches use the existing public-address and redirect checks;
+they compare readable text and do not support authenticated or JavaScript-only pages.
+File watches compare size/modification time; process watches compare PID and creation
+time to detect both exit and PID reuse. These are specific change checks, not arbitrary
+screen understanding. Results and errors are retained on the shelf.
+
+## Routines
+
+Ask Nova to do a sequence, then “Save those steps as evening setup.” Or use
+**Routines → Teach a routine** to review and save the last successful sequence.
+You can edit its exact JSON steps before saving, inspect saved steps, run or
+delete a routine. No actions execute when saving.
+
+Every replayed step is checked against currently available tools and arguments,
+then follows the same auto-approve setting, per-tool overrides and risk checks
+as a normal conversation. Denial, cancellation or failure stops the sequence.
+Nested routines and background plans are not allowed inside routines. Routines
+are exact sequences, with no hidden variable substitution or model-generated
+commands at replay time. Review paths and destructive steps before use.
+
+## Shared screen pointer
+
+Ask “Look at my screen and highlight the button you mean.” Nova takes a fresh
+screenshot, then `point_at_screen` draws a temporary click-through outline on the
+selected monitor. It never clicks or moves the mouse. Monitor numbers match the
+screenshots, ordered left to right, and rectangle coordinates use fractions of
+that monitor's width and height. Out-of-bounds regions and screenshots older than
+two minutes are rejected. Outlines last 1–15 seconds and clear automatically.
+
+## Claude illustrations without an image bill
+
+`generate_image`, Discord `!image`, and Discord `!draw` now call the existing
+Claude Code subscription CLI to write a self-contained SVG illustration. The
+local `resvg-py` renderer converts that drawing to a PNG which is saved in
+`%LOCALAPPDATA%\waifu\images` and attached using the existing delivery path.
+
+This supports vector drawings, logos, diagrams, posters and stylized scenes.
+Claude does not natively render photorealistic raster images; this feature does
+not claim equivalent output. It consumes the existing Claude subscription's
+usage allowance. There is no OpenAI/Codex image tool, fal connection, separate
+image API key, or paid fallback. If the subscription CLI is missing, signed out
+or limited, the request fails with an explanation. It never calls the generic
+completion function that could fall back to a billed API.
+
+Configuration:
+
+```json
+{
+  "image_provider": "claude-svg",
+  "image_hourly_limit": 30
+}
+```
+
+`image_claude_model` optionally overrides the model; otherwise the configured
+Claude tool model is used. Shape selects square, portrait or landscape PNG.
+Legacy quality flags are accepted for Discord compatibility and do not select
+an additional paid tier. Install dependencies with Nova's setup script; the new
+renderer is included in `requirements.txt`. SVG scripts, styles, entities,
+external images/resources and unsupported elements are rejected before rendering.
+
+The OpenAI voice backup has been removed. Fish Audio remains the voice
+service, and a local voice on the CPU speaks whenever it cannot (see Voice in
+the README). Existing OpenAI key files are left untouched and are not used
+for images or for speech.
+
+Companion topics, activity, routines, watches and quiet settings live in
+`data/companion.db`. Facts and conversation history remain in `data/memory.db`.
