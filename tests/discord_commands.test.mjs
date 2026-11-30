@@ -1,0 +1,261 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import vm from 'node:vm';
+import os from 'node:os';
+import path from 'node:path';
+
+// Evaluate the real command helpers without signing into Discord or starting Nova.
+const source = fs.readFileSync(new URL('../discord/bridge.mjs', import.meta.url), 'utf8');
+const context = vm.createContext({});
+vm.runInContext(source.slice(source.indexOf('const COMMANDS ='), source.indexOf('let sherlockRunning =')) +
+  '\nglobalThis.helpers = { commandIn, lookupWords, privateLookup, helpText };', context);
+const { commandIn, lookupWords, privateLookup, helpText } = context.helpers;
+const words = (name, rest) => JSON.parse(JSON.stringify(lookupWords(name, rest)));
+
+test('people and phone commands preserve names, formatting and flags', () => {
+  for (const [alias, name] of [['people', 'people'], ['peoplesearch', 'people'], ['idcrawl', 'idcrawl'],
+    ['registryfinder', 'registryfinder'], ['findmypast', 'findmypast'], ['peoplesources', 'peoplesources'],
+    ['phone', 'phone'], ['telephone', 'phone'], ['phoneinfo', 'phoneinfo']]) {
+    assert.equal(commandIn(`!${alias} example`).name, name);
+    assert.ok(helpText(false).includes(`!${name}`));
+  }
+  for (const [name, raw] of [['people', 'O\'Connor --source idcrawl --limit 2'],
+    ['phone', '(202) 555-0123 --region US'], ['findmypast', 'Example "New York" 1900']]) {
+    assert.deepEqual(words(name, raw), [raw]);
+  }
+});
+
+test('discovery commands expose help and preserve selectors as data', () => {
+  for (const name of ['emails', 'emailinfo', 'identity', 'harvest', 'osint']) {
+    assert.equal(commandIn(`!${name} example`).name, name);
+    assert.ok(helpText(false).includes(`!${name}`));
+    assert.equal(typeof lookupWords(name, ''), 'string');
+  }
+  assert.equal(commandIn('!theharvester example.com').name, 'harvest');
+  assert.equal(commandIn('!osintindustries name Example Person').name, 'osint');
+  assert.deepEqual(words('osint', 'name Example Person'), ['name', 'Example Person']);
+  assert.deepEqual(words('harvest', 'example.com crtsh,certspotter'), ['example.com', 'crtsh,certspotter']);
+  assert.equal(typeof lookupWords('harvest', 'example.com crtsh --screenshot'), 'string');
+  assert.equal(privateLookup('osint', 'email test@example.com'), true);
+});
+
+test('hosts maps one domain and is not a private lookup', () => {
+  assert.equal(commandIn('!hosts example.com').name, 'hosts');
+  assert.equal(commandIn('!hostmap example.com').name, 'hosts');
+  assert.ok(helpText(false).includes('!hosts'));
+  assert.deepEqual(words('hosts', '<https://example.com>'), ['https://example.com']);
+  assert.equal(typeof lookupWords('hosts', 'example.com extra'), 'string');
+  assert.equal(privateLookup('hosts', 'example.com'), false);
+});
+
+test('paid provider is blocked in channels before lookup and selectors are omitted from logs', async () => {
+  const sent = [], logs = [];
+  let calls = 0;
+  const runtime = vm.createContext({
+    log: value => logs.push(value), privateLookup, pieces: text => [text], lookupWords,
+    lookup: async () => { calls++; return 'candidate'; }, showTyping: () => () => {},
+    sherlockRunning: false, recordSearchRunning: false, discoveryRunning: false,
+  });
+  const start = source.indexOf('  async function command({ name, rest }');
+  const end = source.indexOf('  /** The owner wrote somewhere', start);
+  vm.runInContext(source.slice(start, end) + '\nglobalThis.runCommand = command;', runtime);
+  const channel = { send: async value => sent.push(value) };
+  await runtime.runCommand({ name: 'osint', rest: 'email private@example.com' }, channel, 'bot', true);
+  assert.equal(calls, 0);
+  assert.ok(sent[0].content.includes('our DM'));
+  await runtime.runCommand({ name: 'osint', rest: 'email private@example.com' }, channel, 'bot', false);
+  assert.equal(calls, 1);
+  assert.ok(logs.every(line => !line.includes('private@example.com')));
+  runtime.discoveryRunning = true;
+  await runtime.runCommand({ name: 'harvest', rest: 'example.com' }, channel, 'bot', false);
+  assert.equal(calls, 1);
+  assert.ok(sent.at(-1).content.includes('already running'));
+});
+
+test('public-record shortcuts preserve complete queries and options', () => {
+  for (const [alias, name] of [['records', 'records'], ['record', 'records'], ['courts', 'courts'],
+    ['recordsources', 'courts'], ['recordread', 'recordread'], ['readrecord', 'recordread']]) {
+    assert.equal(commandIn(`!${alias} example`).name, name);
+  }
+  const raw = 'Brown v Board of Education 1954 --state "New York" --county "New York" --limit 2';
+  assert.deepEqual(words('records', raw), [raw]);
+  assert.deepEqual(words('courts', 'New York'), ['New York']);
+  assert.deepEqual(words('recordread', '<https://example.gov/case> --start 6000'), ['<https://example.gov/case> --start 6000']);
+  for (const name of ['records', 'courts', 'recordread']) {
+    assert.ok(helpText(false).includes(`!${name}`));
+    assert.equal(privateLookup(name, raw), false);
+  }
+});
+
+test('expanded help fits Discord messages without dropping content', () => {
+  vm.runInContext(source.slice(source.indexOf('const MESSAGE_ROOM ='), source.indexOf('/** Post text in a channel')) +
+    '\nglobalThis.splitMessages = pieces;', context);
+  for (const calls of [false, true]) {
+    const messages = context.splitMessages(helpText(calls));
+    assert.ok(messages.every(message => message.length <= 1900));
+    assert.ok(messages.join('\n').includes('!recordread'));
+    if (calls) assert.ok(messages.join('\n').includes('!hangup'));
+  }
+});
+
+test('new commands and aliases route to lookups', () => {
+  for (const [input, expected] of [['geoip', 'ip'], ['wireless', 'wifi'], ['webcam', 'webcam'], ['exif', 'metadata'], ['ghemails', 'github']]) {
+    assert.equal(commandIn(`!${input}`).name, expected);
+  }
+  assert.equal(commandIn('!unknown'), null);
+});
+
+test('paths with spaces survive as a single argument', () => {
+  assert.deepEqual(words('metadata', '"C:\\My Photos\\original.jpg"'), ['C:\\My Photos\\original.jpg']);
+  assert.deepEqual(words('metadata', 'C:\\My Photos\\original.jpg'), ['C:\\My Photos\\original.jpg']);
+  assert.equal(typeof lookupWords('metadata', ''), 'string');
+});
+
+test('options are validated rather than silently dropped', () => {
+  assert.deepEqual(words('github', '<https://github.com/u/r> --no-commits'), ['https://github.com/u/r', '--no-commits']);
+  assert.deepEqual(words('wifi', 'NEARBY'), ['nearby']);
+  assert.deepEqual(words('ip', '::1'), ['::1']);
+  for (const [name, rest] of [['github', 'https://github.com/u/r --bogus'], ['wifi', 'password'], ['webcam', 'record'], ['ip', 'one two']]) {
+    assert.equal(typeof lookupWords(name, rest), 'string');
+  }
+});
+
+test('PC details are restricted to DM and help documents each command', () => {
+  for (const name of ['wifi', 'webcam', 'metadata']) assert.equal(privateLookup(name, 'anything'), true);
+  assert.equal(privateLookup('ip', ''), true);
+  assert.equal(privateLookup('ip', '8.8.8.8'), false);
+  assert.equal(privateLookup('github', 'https://github.com/u/r'), false);
+  for (const name of ['ip', 'wifi', 'webcam', 'metadata', 'github']) assert.ok(helpText(false).includes(`!${name}`));
+  assert.ok(helpText(false).includes('DM only'));
+});
+
+test('shared-channel restriction runs before lookup and replies suppress mentions', async () => {
+  const sent = [];
+  let lookedUp = false;
+  const runtime = vm.createContext({
+    log() {}, privateLookup, pieces: text => [text],
+    lookup: async () => { lookedUp = true; return '@everyone'; },
+    lookupWords, showTyping: () => () => {},
+    sherlockRunning: false,
+  });
+  const start = source.indexOf('  async function command({ name, rest }');
+  const end = source.indexOf('  /** The owner wrote somewhere', start);
+  vm.runInContext(source.slice(start, end) + '\nglobalThis.runCommand = command;', runtime);
+  const channel = { send: async value => sent.push(value) };
+  await runtime.runCommand({ name: 'metadata', rest: 'C:\\secret.docx' }, channel, 'bot', true);
+  assert.equal(lookedUp, false);
+  assert.ok(sent[0].content.includes('our DM'));
+  await runtime.runCommand({ name: 'ip', rest: '8.8.8.8' }, channel, 'bot', true);
+  assert.equal(lookedUp, true);
+  assert.equal(sent[1].content, '@everyone');
+  assert.equal(sent[1].allowedMentions.parse.length, 0);
+});
+
+test('current-message attachments reach metadata command in both routing paths', async () => {
+  const received = [];
+  const runtime = vm.createContext({ commandIn, command: (...args) => received.push(args) });
+  const start = source.indexOf('  function wroteElsewhere(');
+  const end = source.indexOf('  /** The owner sent pictures', start);
+  vm.runInContext(source.slice(start, end) + '\nglobalThis.routes = { wrote, wroteElsewhere };', runtime);
+  const images = [{ url: 'https://cdn.discordapp.com/attachments/photo.jpg' }];
+  runtime.routes.wrote({}, '!metadata', 'bot', images);
+  runtime.routes.wroteElsewhere({}, '!exif', 'user', { shared: images });
+  assert.equal(received[0][0].name, 'metadata');
+  assert.equal(received[0][4], images);
+  assert.equal(received[1][4], images);
+});
+
+test('attachment metadata uses original bytes, reports errors, and removes temporary files', async () => {
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'nova-metadata-'));
+  // Original download bytes include metadata-like payload, which must never be re-encoded.
+  const original = Buffer.concat([Buffer.from('89504e470d0a1a0a00000000', 'hex'), Buffer.from('original metadata')]);
+  let downloads = 0, inspected = 0;
+  const runtime = vm.createContext({
+    WORK: directory, fs, path, Buffer, URL, AbortSignal,
+    fetch: async () => { downloads++; return new Response(original); },
+    lookup: async (name, [file]) => {
+      inspected++;
+      assert.equal(name, 'metadata');
+      assert.deepEqual(fs.readFileSync(file), original);
+      if (inspected === 2) throw new Error('reader failure');
+      return JSON.stringify({ path: file, author: 'Sample author' });
+    },
+  });
+  const start = source.indexOf('const SHARED_DIR =');
+  const end = source.indexOf('// ---- reminders.', start);
+  vm.runInContext(source.slice(start, end) + '\nglobalThis.inspect = attachmentMetadata;', runtime);
+  try {
+    const result = await runtime.inspect([
+      { url: 'https://cdn.discordapp.com/a.png', size: original.length },
+      { url: 'https://cdn.discordapp.com/b.png', size: original.length },
+      { url: 'https://example.com/c.png', size: 1 },
+    ]);
+    assert.equal(downloads, 2);
+    assert.equal(inspected, 2);
+    assert.ok(result.includes('Sample author'));
+    assert.ok(result.includes('metadata inspection failed'));
+    assert.ok(result.includes('not on Discord'));
+    assert.ok(result.includes('Discord may strip metadata'));
+    assert.ok(!result.includes(directory));
+    assert.deepEqual(fs.readdirSync(path.join(directory, 'shared')), []);
+  } finally {
+    fs.rmdirSync(path.join(directory, 'shared'));
+    fs.rmdirSync(directory);
+  }
+});
+
+test('metadata attachment command bypasses path usage and stays DM-only', async () => {
+  const sent = [], received = [];
+  const runtime = vm.createContext({
+    log() {}, privateLookup, pieces: text => [text], lookupWords,
+    showTyping: () => () => {},
+    attachmentMetadata: async attachments => { received.push(attachments); return 'EXIF Author: sample'; },
+  });
+  const start = source.indexOf('  async function command({ name, rest }');
+  const end = source.indexOf('  /** The owner wrote somewhere', start);
+  vm.runInContext(source.slice(start, end) + '\nglobalThis.run = command;', runtime);
+  const images = [{ url: 'https://cdn.discordapp.com/photo.jpg' }];
+  const channel = { send: async value => sent.push(value) };
+  await runtime.run({ name: 'metadata', rest: '' }, channel, 'bot', false, images);
+  assert.equal(received[0], images);
+  assert.ok(sent[0].content.includes('EXIF Author'));
+  await runtime.run({ name: 'metadata', rest: '' }, channel, 'bot', true, images);
+  assert.equal(received.length, 1);
+  assert.ok(sent[1].content.includes('our DM'));
+});
+
+test('source research commands preserve options and stay owner DM only', () => {
+  for (const name of ['wayback', 'pagecapture', 'pagewatch', 'company', 'reverse']) {
+    assert.equal(commandIn(`!${name}`).name, name);
+    assert.ok(helpText(false).includes(`!${name}`));
+    assert.equal(privateLookup(name, ''), true);
+  }
+  const selector = 'create 0000000000000000 <https://example.com/pricing> --selector "#main > .pricing"';
+  assert.deepEqual(words('pagewatch', selector), [selector]);
+  assert.deepEqual(words('wayback', 'compare <https://example.com> 2020-01-01 2022-01-01'),
+    ['compare <https://example.com> 2020-01-01 2022-01-01']);
+});
+
+test('reverse image attachment is submitted only with an explicit DM command', async () => {
+  const sent = [], uploaded = [], lookups = [];
+  const runtime = vm.createContext({
+    log() {}, privateLookup, pieces: text => [text], lookupWords, showTyping: () => () => {},
+    attachmentReverse: async (images, rest) => { uploaded.push([images, rest]); return 'match'; },
+    lookup: async (name, words) => { lookups.push([name, words]); return 'manual links'; },
+  });
+  const start = source.indexOf('  async function command({ name, rest }');
+  const end = source.indexOf('  /** The owner wrote somewhere', start);
+  vm.runInContext(source.slice(start, end) + '\nglobalThis.run = command;', runtime);
+  const image = [{ url: 'https://cdn.discordapp.com/photo.jpg' }];
+  const channel = { send: async value => sent.push(value) };
+  await runtime.run({ name: 'reverse', rest: '' }, channel, 'bot', false, image);
+  await runtime.run({ name: 'reverse', rest: '--submit' }, channel, 'bot', true, image);
+  assert.equal(lookups.length, 1);
+  assert.equal(uploaded.length, 0);
+  assert.match(sent[1].content, /our DM/);
+  await runtime.run({ name: 'reverse', rest: '--submit' }, channel, 'bot', false, image);
+  assert.equal(uploaded.length, 1);
+  assert.equal(uploaded[0][0], image);
+  assert.equal(sent[2].allowedMentions.parse.length, 0);
+});

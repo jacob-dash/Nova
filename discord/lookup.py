@@ -10,15 +10,32 @@ answer is the plain numbers, at once, and costs nothing.
     lookup.py news [words...]           NewsMap's events (app/newsmap.py)
     lookup.py anime [words...]          next episodes from the AniList account
                                         connected in NewsMap (app/newsmap.py)
+    lookup.py subdomains DOMAIN         public certificate names
+    lookup.py hosts DOMAIN              resolve known subdomains, group by IP
+    lookup.py whois DOMAIN              domain registration through RDAP
+    lookup.py expand URL                HTTP redirect chain
+    lookup.py sherlock USER [SITE,...]   public username profiles
+    lookup.py ip [ADDRESS]               IP geolocation / network
+    lookup.py wifi [nearby]              local Windows Wi-Fi details
+    lookup.py webcam                     camera inventory, no recording
+    lookup.py metadata PATH              local file properties
+    lookup.py github URL [--no-commits]  public email candidates + sources
+    lookup.py records "QUERY [OPTIONS]" public records, formatted for Discord
+    lookup.py courts "[STATE] [OPTIONS]" official record source directory
+    lookup.py recordread "URL [--start N]" read one result page
 
 Everything here is read-only. Whatever goes wrong is printed as one plain line
 for the DM, never a traceback."""
 import asyncio
 import importlib.util
 import json
+import re
+import shlex
+import subprocess
 import sys
 import time
 from pathlib import Path
+from urllib.parse import urlsplit
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
@@ -116,7 +133,797 @@ async def anime(args):
     return "\n".join(out)
 
 
-LOOKUPS = {"market": market, "calendar": calendar, "news": news, "anime": anime}
+async def domain_lookup(kind, args):
+    if len(args) != 1:
+        target = "https://example.com/link" if kind == "expand" else "example.com"
+        return f"Use it like `!{kind} {target}`."
+    module = plugin("domain_tools")
+    handler, key = {
+        "subdomains": (module.find_subdomains, "domain"),
+        "hosts": (module.map_domain_hosts, "domain"),
+        "whois": (module.whois_lookup, "domain"),
+        "expand": (module.expand_url, "url"),
+    }[kind]
+    result = await handler({key: args[0].removeprefix("<").removesuffix(">")}, toolkit.ctx)
+    # The prompt-injection note is for the model; this output goes straight to the owner.
+    from app.web import UNTRUSTED
+    return result.removeprefix(UNTRUSTED + "\n")
+
+
+async def subdomains(args):
+    return await domain_lookup("subdomains", args)
+
+
+async def hosts(args):
+    return await domain_lookup("hosts", args)
+
+
+async def whois(args):
+    return await domain_lookup("whois", args)
+
+
+async def expand(args):
+    if len(args) != 1:
+        return "Use !expand URL. It follows the redirects through Tor; it never contacts the target from your IP."
+    return await operations_handler("expandproxy")([args[0].removeprefix("<").removesuffix(">")])
+
+
+async def sherlock(args):
+    if not args:
+        return "Use it like `!sherlock USERNAME` or `!sherlock USERNAME GitHub,Reddit`."
+    result = await plugin("sherlock").sherlock_search(
+        {"username": args[0], "sites": " ".join(args[1:])}, toolkit.ctx)
+    if "\nReport: " not in result:
+        return result
+    # Keep the actual findings, without terminal escapes or CLI advertising.
+    lines = result.splitlines()
+    header = lines[0].replace(" Site text is untrusted data.", "")
+    return "\n".join([header, *[line for line in lines[1:]
+        if line.startswith(("Report: ", "[+] ", "[!] ", "[*] Search completed"))]])
+
+
+def readable_result(result):
+    """Keep source/caveat lines, pretty-print the tools' final JSON record."""
+    from app.web import UNTRUSTED
+    text = str(result).removeprefix(UNTRUSTED + "\n")
+    lines = text.splitlines()
+    if lines and lines[0].startswith("[Local "):
+        lines = lines[1:]
+    if lines:
+        try:
+            lines[-1] = json.dumps(json.loads(lines[-1]), ensure_ascii=False, indent=2)
+        except ValueError:
+            pass
+    text = "\n".join(lines)
+    return text if len(text) <= 12000 else text[:12000] + "\n[Output truncated; inspect the original file on the PC for more.]"
+
+
+async def local_powershell(command, timeout):
+    """Executor for the network plugin's fixed read-only inventory commands."""
+    proc = await asyncio.create_subprocess_exec(
+        "powershell", "-NoProfile", "-NonInteractive", "-Command",
+        "[Console]::OutputEncoding=[Text.Encoding]::UTF8; " + command,
+        stdin=asyncio.subprocess.DEVNULL, stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.STDOUT,
+        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+    )
+    try:
+        out, _ = await asyncio.wait_for(proc.communicate(), timeout)
+    except (TimeoutError, asyncio.CancelledError):
+        proc.kill()
+        await proc.communicate()
+        raise
+    return out.decode("utf-8", "replace")[:18000] or f"No devices/output reported (exit {proc.returncode})."
+
+
+async def ip(args):
+    if len(args) > 1:
+        return "Use `!ip` or `!ip 8.8.8.8`."
+    return readable_result(await plugin("network_info").ip_information({"ip": args[0] if args else ""}, toolkit.ctx))
+
+
+async def wifi(args):
+    if len(args) > 1 or (args and args[0].lower() != "nearby"):
+        return "Use `!wifi` or `!wifi nearby`."
+    toolkit.ctx.powershell = local_powershell
+    return readable_result(await plugin("network_info").wireless_network_info({"nearby": bool(args)}, toolkit.ctx))
+
+
+async def webcam(args):
+    if args:
+        return "Use `!webcam` (no arguments)."
+    toolkit.ctx.powershell = local_powershell
+    return readable_result(await plugin("network_info").webcam_information({}, toolkit.ctx))
+
+
+async def metadata(args):
+    if len(args) != 1:
+        return "Use `!metadata URL`, attach an image with `!metadata`, or give a local file path."
+    target = args[0].removeprefix("<").removesuffix(">")
+    inspector = plugin("file_metadata").inspect_file_metadata
+    if target.lower().startswith(("http://", "https://")):
+        from plugins._metadata_url import inspect_url
+        result = await inspect_url(target, inspector, toolkit.ctx)
+    else:
+        result = await asyncio.to_thread(inspector, {"path": target}, toolkit.ctx)
+    return readable_result(result)
+
+
+async def github(args):
+    if not args or len(args) > 2 or (len(args) == 2 and args[1] != "--no-commits"):
+        return "Use `!github https://github.com/OWNER/REPO [--no-commits]`."
+    result = await plugin("github_contacts").github_contact_emails(
+        {"url": args[0].removeprefix("<").removesuffix(">"), "include_commits": len(args) == 1}, toolkit.ctx)
+    try:
+        data = json.loads(result.splitlines()[-1])
+    except (ValueError, IndexError):
+        return readable_result(result)
+    emails = data.get("emails", [])
+    lines = [f"**GitHub email candidates: {len(emails)}** (showing up to 20)",
+             "Ownership/deliverability unverified. Commit addresses may be stale or forged."]
+    for row in emails[:20]:
+        lines.append(f"- {row['email']}")
+        for evidence in row.get("evidence", [])[:3]:
+            lines.append(f"  {evidence['kind']}: <{evidence['source']}>")
+    if not emails:
+        lines.append("No matches in the checked sources; this is not proof that no email exists.")
+    lines.append(f"Excluded {data.get('excluded_noreply_addresses', 0)} GitHub no-reply addresses.")
+    lines.extend(data.get("notes", []))
+    return "\n".join(lines)
+
+
+RECORD_HELP = """**Public records** — direct lookups, no language model
+`!records Brown v Board of Education 1954`
+`!records CASE NUMBER --source recap`
+`!records Microsoft --source sec`
+`!records parcel search --category property --state PA --county "Allegheny"`
+`!courts` — nationwide sources and available state codes
+`!courts New York` — official court routes for one state
+`!recordsources --category business --state PA`
+`!recordread URL` — read a result page
+`!recordread URL --start 6000` — continue a long page
+Filters: `--category court|business|property|campaign|government`, `--state CODE`, `--county "NAME"`, `--source ID`, `--limit 1..6` (per source).
+Use double quotes for multiword flag values. Omit state for nationwide. County requires state.
+Searches cover indexed pages/archives; some portals require manual search or login. PDFs need manual viewing. Empty results never prove that no records exist."""
+
+
+def record_options(kind, args):
+    """Parse the raw Discord text without a shell, preserving names like O'Connor."""
+    raw = " ".join(args).strip()
+    if raw in ("--help", "-h", "help") or (not raw and kind != "courts"):
+        return None
+    if len(raw) > 2000:
+        raise ValueError("Keep the command under 2,000 characters.")
+    lexer = shlex.shlex(raw, posix=True)
+    lexer.whitespace_split = True
+    lexer.commenters = ""
+    lexer.quotes = '"'  # Apostrophes in names (O'Connor) are ordinary text.
+    lexer.escape = ""   # Arguments are data, not shell escape sequences.
+    tokens = list(lexer)
+    allowed = {"start"} if kind == "recordread" else {"category", "state", "county", "source"}
+    if kind == "records":
+        allowed.add("limit")
+    options, words, literal = {}, [], False
+    index = 0
+    while index < len(tokens):
+        token = tokens[index]
+        if token == "--" and not literal:
+            literal = True
+        elif token.startswith("--") and not literal:
+            key, equal, value = token[2:].partition("=")
+            if key not in allowed:
+                raise ValueError(f"Unknown option --{key}. Use `!records --help` for syntax.")
+            if key in options:
+                raise ValueError(f"Give --{key} only once.")
+            if not equal:
+                index += 1
+                if index >= len(tokens) or tokens[index].startswith("--"):
+                    raise ValueError(f"Give a value after --{key}.")
+                value = tokens[index]
+            if not value.strip():
+                raise ValueError(f"Give a value after --{key}.")
+            options[key] = value
+        else:
+            words.append(token)
+        index += 1
+    if kind == "recordread":
+        if len(words) != 1:
+            raise ValueError("Use `!recordread URL [--start NUMBER]`.")
+        url = words[0].removeprefix("<").removesuffix(">")
+        parts = urlsplit(url)
+        if parts.scheme not in ("http", "https") or not parts.hostname or parts.username or parts.password:
+            raise ValueError("Use a public http/https URL without embedded login details.")
+        start = options.get("start", "0")
+        if not re.fullmatch(r"\d{1,9}", start):
+            raise ValueError("--start must be a nonnegative character offset.")
+        return {"url": url, "start": int(start)}
+    from plugins._record_sources import SOURCES, normalize_state, select_sources
+    if kind == "courts" and words:
+        if "state" in options:
+            raise ValueError("Give the state once, either after !courts or with --state.")
+        options["state"] = " ".join(words)
+    if "limit" in options:
+        if not re.fullmatch(r"[1-6]", options["limit"]):
+            raise ValueError("--limit must be 1 to 6 results per source.")
+        options["limit"] = int(options["limit"])
+    if options.get("source"):
+        options["source"] = options["source"].lower()
+        found = next((s for s in SOURCES if s["id"] == options["source"]), None)
+        if found and "category" not in options:
+            options["category"] = found["category"]
+    options["category"] = options.get("category", "court").lower()
+    options["state"] = normalize_state(options.get("state"))
+    if options.get("county") and not options["state"]:
+        raise ValueError("Give --state with --county to select the correct jurisdiction.")
+    select_sources(options["category"], options["state"], options.get("county", ""), options.get("source", ""))
+    if kind == "records":
+        query = " ".join(words).strip()
+        if not query or len(query) > 300:
+            raise ValueError("Give a search query of 1 to 300 characters. Use `!records --help` for examples.")
+        options["query"] = query
+    return options
+
+
+def record_text(value, limit=400):
+    """Render source text as text, without giving it control of Discord formatting."""
+    text = re.sub(r"\s+", " ", str(value or "")).strip()[:limit]
+    return re.sub(r"([\\`*_~|\[\]<>])", r"\\\1", text)
+
+
+def record_link(url):
+    # Angle brackets suppress previews; escape characters that could end them.
+    return "<" + str(url).replace("<", "%3C").replace(">", "%3E").replace("\n", "").replace("\r", "") + ">"
+
+
+def format_record_search(data):
+    if data.get("error"):
+        return "Public-record search: " + record_text(data["error"])
+    rows = data.get("results", [])
+    total = data.get("result_count", len(rows))
+    location = data.get("state", "nationwide")
+    if data.get("county"):
+        location = str(data["county"]) + ", " + location
+    labels = {"partial_results": "partial coverage", "incomplete_search": "incomplete search",
+              "unavailable": "search unavailable", "no_results": "no indexed matches", "results": "results"}
+    lines = [f"**Public records: {total} result{'s' if total != 1 else ''}** — {labels.get(data.get('status'), 'search')}",
+             f"Query: {record_text(data.get('query'))} | {record_text(location)} | {record_text(data.get('category'))}"]
+    for n, row in enumerate(rows[:10], 1):
+        lines.extend([f"\n**{n}. {record_text(row.get('title') or 'Untitled record', 200)}**", record_link(row["url"])])
+        facts = [row.get("court"), "Case " + str(row["case_number"]) if row.get("case_number") else "",
+                 "Filed " + str(row["filed"]) if row.get("filed") else ""]
+        if any(facts):
+            lines.append(" | ".join(record_text(f) for f in facts if f))
+        if row.get("snippet"):
+            lines.append(record_text(row["snippet"], 300))
+        lines.append("Sources: " + ", ".join(record_text(s) for s in row.get("source_ids", [])) + "; original record not yet read.")
+    if total > 10:
+        lines.append(f"\nShowing 10 of {total}; narrow the query or choose --source ID.")
+    lines.append("\n**Source coverage**")
+    statuses = {"results": "matches", "no_indexed_results": "no indexed matches", "no_archive_results": "no archive matches",
+                "unavailable": "unavailable; retry or open portal", "manual_search_required": "manual search required"}
+    for source in data.get("sources", []):
+        note = statuses.get(source.get("status"), str(source.get("status", "unknown")))
+        if source.get("api_status") == "unavailable":
+            note += "; API unavailable, used web index"
+        lines.append(f"- {record_text(source.get('source_name'))}: {note}")
+        if source.get("status") != "results" and source.get("portal_url"):
+            lines.append("  " + record_link(source["portal_url"]))
+        if source.get("more_available"):
+            lines.append("  More archive results: " + record_link(source["portal_url"]))
+    lines.extend(["\nSearch snippets are leads, not verified findings. Empty results never prove no records exist; a name match does not establish identity or guilt.",
+                  "Read a result: `!recordread URL`. Filters: `!records --help`.",
+                  "Retrieved: " + record_text(data.get("retrieved_at", "unknown"))])
+    return "\n".join(lines)
+
+
+def format_record_sources(data):
+    if data.get("error"):
+        return "Record sources: " + record_text(data["error"])
+    sources = data.get("sources", [])
+    state_routes = [s for s in sources if s.get("state") and s.get("id", "").startswith("courts-")]
+    collapse = len(state_routes) > 1
+    lines = ["**Public-record sources** — " + record_text(data.get("state", "nationwide"))]
+    for source in sources:
+        if collapse and source in state_routes:
+            continue
+        lines.extend([f"\n**{record_text(source['name'])}** (`{source['id']}`)", record_link(source["url"]),
+                      record_text(source["access"]), record_text(source["note"], 350)])
+    if collapse:
+        codes = ", ".join(s["state"] for s in state_routes)
+        lines.extend([f"\n**Official court routes: all 50 states + DC**\n{codes}",
+                      "Use `!courts PA` or `!courts New York` for a state's links."])
+    lines.extend(["\nThese are source routes, not complete database coverage. Manual portals may require login or fees.",
+                  "Search: `!records QUERY --source ID` or `!records --help`."])
+    return "\n".join(lines)
+
+
+async def record_lookup(kind, args):
+    try:
+        options = record_options(kind, args)
+    except ValueError as e:
+        return record_text(e, 600) + "\nUse `!records --help` for examples."
+    if options is None:
+        return RECORD_HELP
+    module = plugin("public_records")
+    if kind == "courts":
+        data = json.loads(await asyncio.to_thread(module.public_record_sources, options, toolkit.ctx))
+        return format_record_sources(data)
+    if kind == "records":
+        data = json.loads(await module.search_public_records(options, toolkit.ctx))
+        return format_record_search(data)
+    data = json.loads(await module.read_public_record(options, toolkit.ctx))
+    if data.get("status") != "page_read":
+        return "**Record could not be read**\n" + record_text(data.get("error") or data.get("text"), 1200) + "\nOpen the original portal manually: " + record_link(options["url"])
+    from app.web import UNTRUSTED
+    text = str(data.get("text", "")).replace(UNTRUSTED + "\n", "")
+    continuation = re.search(r"To read on, call read_web_page again with start=(\d+)\.", text)
+    if continuation:
+        text = text.replace(continuation[0], "Use the continuation command below.")
+    # Preserve page line breaks but escape its formatting, then add our own navigation.
+    text = "\n".join(record_text(line, 6000) for line in text.splitlines())
+    lines = ["**Public record page**", "Retrieved: " + record_text(data.get("retrieved_at", "unknown")),
+             "Source text; verify identity, dates and disposition before drawing conclusions.", text]
+    if continuation:
+        lines.append(f"\nContinue: `!recordread {options['url']} --start {continuation[1]}`")
+    return "\n".join(lines)
+
+
+async def records(args):
+    return await record_lookup("records", args)
+
+
+async def courts(args):
+    return await record_lookup("courts", args)
+
+
+async def recordread(args):
+    return await record_lookup("recordread", args)
+
+
+async def discovery_lookup(kind, args):
+    module = plugin("osint_discovery")
+    usage = {
+        "emails": "!emails example.com", "emailinfo": "!emailinfo user@example.com",
+        "identity": "!identity GITHUB_USERNAME", "harvest": "!harvest example.com [crtsh,certspotter]",
+        "osint": "!osint email|phone|username|name|wallet QUERY (uses paid credits; DM only)",
+    }
+    if (not args or (kind in ("emails", "emailinfo", "identity") and len(args) != 1)
+            or (kind == "harvest" and len(args) > 2) or (kind == "osint" and len(args) < 2)):
+        return "Use `" + usage[kind] + "`."
+    if kind == "osint":
+        handler, options = module.osint_industries_lookup, {"type": args[0].lower(), "query": " ".join(args[1:])}
+    elif kind == "harvest":
+        handler, options = module.harvest_domain, {"domain": args[0], "sources": args[1] if len(args) == 2 else ""}
+    else:
+        handler, field = {"emails": (module.domain_email_search, "domain"),
+                          "emailinfo": (module.email_domain_info, "target"),
+                          "identity": (module.github_identity_links, "username")}[kind]
+        options = {field: args[0]}
+    output = await handler(options, toolkit.ctx)
+    if kind == "osint":
+        # The provider handler caps the complete serialized response. Pretty
+        # printing could exceed readable_result's limit and drop provenance.
+        from app.web import UNTRUSTED
+        return str(output).removeprefix(UNTRUSTED + "\n")
+    return readable_result(output)
+
+
+async def emails(args):
+    return await discovery_lookup("emails", args)
+
+
+async def emailinfo(args):
+    return await discovery_lookup("emailinfo", args)
+
+
+async def identity(args):
+    return await discovery_lookup("identity", args)
+
+
+async def harvest(args):
+    return await discovery_lookup("harvest", args)
+
+
+async def osint(args):
+    return await discovery_lookup("osint", args)
+
+
+PEOPLE_HELP = """**People and telephone search**
+`!people NAME [--source idcrawl|registryfinder|findmypast|all] [--limit 1..6]`
+`!idcrawl NAME`, `!registryfinder NAME`, `!findmypast NAME`
+`!peoplesources` - source directory and phone-service links
+`!phone +442079460018` - local validation and public web mentions
+`!phone (202) 555-0123 --region US` - national number with explicit country
+`!phoneinfo +442079460018` - local numbering metadata only
+Phone searches accept `--limit 1..6`. Registry Finder means gift registries, as listed in OSINT Framework.
+Indexed snippets are unverified leads, not direct provider database results. Accounts/subscriptions may be needed on the original sites. Phone metadata does not identify an owner or current location."""
+
+
+def people_options(kind, args):
+    raw = " ".join(args).strip()
+    if raw in ("help", "-h", "--help") or (not raw and kind != "peoplesources"):
+        return None
+    if len(raw) > 2000:
+        raise ValueError("Keep the command under 2,000 characters.")
+    lexer = shlex.shlex(raw, posix=True)
+    lexer.whitespace_split, lexer.commenters, lexer.quotes, lexer.escape = True, "", '"', ""
+    tokens = iter(lexer)
+    options, words, literal = {}, [], False
+    allowed = ({"region", "limit"} if kind == "phone" else {"region"} if kind == "phoneinfo"
+               else set() if kind == "peoplesources" else {"source", "limit"} if kind == "people" else {"limit"})
+    for token in tokens:
+        if token == "--" and not literal:
+            literal = True
+        elif token.startswith("--") and not literal:
+            key, equal, value = token[2:].partition("=")
+            if key not in allowed or key in options:
+                raise ValueError(f"Unknown or repeated option --{key}.")
+            if not equal:
+                value = next(tokens, "")
+            if not value.strip() or value.startswith("--"):
+                raise ValueError(f"Give a value after --{key}.")
+            options[key] = value
+        else:
+            words.append(token)
+    if "limit" in options:
+        if not re.fullmatch(r"[1-6]", options["limit"]):
+            raise ValueError("--limit must be from 1 to 6.")
+        options["limit"] = int(options["limit"])
+    if kind == "peoplesources":
+        if words:
+            raise ValueError("Use !peoplesources without arguments.")
+    else:
+        value = " ".join(words).strip()
+        if not value:
+            raise ValueError("Supply a name or phone number.")
+        options["number" if kind in ("phone", "phoneinfo") else "query"] = value
+        if kind in ("idcrawl", "registryfinder", "findmypast"):
+            options["source"] = kind
+    return options
+
+
+def format_people_result(data):
+    if data.get("error"):
+        return "Search: " + record_text(data["error"], 600)
+    lines = ["**People / telephone lookup** - " + record_text(data.get("status"))]
+    if data.get("query"):
+        lines.append("Query: " + record_text(data["query"]))
+    number = data.get("number")
+    if number:
+        for key in ("e164", "international", "possible", "valid", "region", "number_type", "numbering_area", "original_carrier", "numbering_time_zones"):
+            lines.append(record_text(key.replace("_", " ")) + ": " + record_text(number.get(key)))
+        lines.append(record_text(number.get("method")))
+    if "results" in data:
+        lines.append(f"\nPublic web matches: {data.get('result_count', 0)}")
+        for row in data["results"]:
+            lines.extend(["\n**" + record_text(row.get("title") or "Untitled", 200) + "**",
+                          record_link(row["url"]), record_text(row.get("snippet"), 500),
+                          record_text(row.get("source_id") or row.get("evidence"))])
+    for source in [*data.get("sources", []), *data.get("phone_sources", [])]:
+        lines.extend(["\n**" + record_text(source["name"]) + "**" + (" (`" + source["id"] + "`)" if source.get("id") else ""),
+                      record_link(source["url"]), record_text(source.get("note"), 500)])
+        if source.get("status"):
+            lines.append("Index: " + record_text(source["status"]))
+    lines.extend(["\n" + record_text(data.get("coverage_note"), 700), "Retrieved: " + record_text(data.get("retrieved_at"))])
+    return "\n".join(lines)
+
+
+async def people_lookup(kind, args):
+    try:
+        options = people_options(kind, args)
+    except ValueError as e:
+        return record_text(e, 600) + "\n" + PEOPLE_HELP
+    if options is None:
+        return PEOPLE_HELP
+    module = plugin("people_search")
+    if kind == "peoplesources":
+        result = module.people_search_sources(options, toolkit.ctx)
+    elif kind == "phoneinfo":
+        result = module.phone_information(options, toolkit.ctx)
+    elif kind == "phone":
+        result = await module.search_phone(options, toolkit.ctx)
+    else:
+        result = await module.search_people(options, toolkit.ctx)
+    return format_people_result(json.loads(result))
+
+
+def people_handler(kind):
+    async def handler(args):
+        return await people_lookup(kind, args)
+    return handler
+
+
+async def research_command(kind, args):
+    from app import osint
+    from app.research import store
+    disabled = {str(v).lower().removesuffix(".py") for v in toolkit.ctx.cfg.get("disabled_tools", [])}
+    if "research" in disabled:
+        return "Research tools are disabled."
+    provider = {"vt": "virustotal", "urlscan": "urlscan", "exposure": "internetdb", "breaches": "hibp"}.get(kind)
+    if provider:
+        if "osint_lookup" in disabled:
+            return "OSINT lookups are disabled."
+        if len(args) != 1:
+            return "Provide exactly one target."
+        data = await osint.lookup(toolkit.ctx, provider, args[0])
+        return "\n".join([record_text(provider + ": " + data["target"]),
+            "Status: " + record_text(data["status"]), record_text(data.get("detail"), 1500),
+            record_link(data["source_url"]) if data.get("source_url") else "",
+            record_text(json.dumps(data.get("data"), ensure_ascii=False, indent=2), 16000),
+            "Retrieved: " + record_text(data["retrieved_at"])])
+    db = store(toolkit.ctx)
+    if kind == "investigations":
+        data = db.list("investigation")
+    elif kind == "research":
+        data = db.search(" ".join(args))
+    elif kind == "researchjob":
+        data = [db.get(args[0], "job")] if args else db.list("job", limit=20)
+    else:
+        if "daily_briefing" in disabled:
+            return "Briefing tool is disabled."
+        # Only load the existing public sources needed by this read-only command.
+        for module in ("market_wall", "reminders"):
+            if module not in disabled:
+                plugin(module)
+        data = await plugin("research").briefing_data(toolkit.ctx)
+    return record_text(json.dumps(data, ensure_ascii=False, indent=2), 22000)
+
+
+def research_handler(kind):
+    async def handler(args):
+        return await research_command(kind, args)
+    return handler
+
+
+SOURCE_HELP = {
+    "wayback": "Use `!wayback [list] URL [FROM [TO]]`, `!wayback read URL DATE`, or `!wayback compare URL FROM TO`. Dates are YYYY-MM-DD or exact 14-digit timestamps. Optional `--case ID`, and `--selector CSS` for read/compare.",
+    "pagecapture": "Use `!pagecapture URL [--selector CSS] [--case ID]`.",
+    "pagewatch": "Use `!pagewatch create CASE_ID URL [--hours 24] [--selector CSS]`, `!pagewatch list`, or `!pagewatch show|changes|pause|resume|check WATCH_ID`.",
+    "company": "Use `!company NAME [--provider gleif|opencorporates] [--jurisdiction CODE]`, `!company --lei LEI`, or `!company --number NUMBER --jurisdiction CODE`. Optional `--case ID`.",
+    "reverse": "Use `!reverse` for manual links. Use `!reverse --submit IMAGE_URL [--case ID]`, or attach one image to `!reverse --submit`. Submits an image copy to TinEye and can use a paid credit.",
+}
+SOURCE_TOOLS = {"wayback": "web_archive", "pagecapture": "capture_public_page",
+                "company": "lookup_company_registry", "reverse": "reverse_image_search",
+                "pagewatch": "research_watch"}
+
+
+def source_options(kind, raw, attachment=""):
+    fields = {
+        "wayback": {"--selector": "selector", "--case": "investigation"},
+        "pagecapture": {"--selector": "selector", "--case": "investigation"},
+        "pagewatch": {"--selector": "selector", "--hours": "interval_hours"},
+        "company": {"--provider": "provider", "--jurisdiction": "jurisdiction", "--number": "registration_number",
+                    "--lei": "lei", "--case": "investigation"},
+        "reverse": {"--case": "investigation"},
+    }[kind]
+    options, words = {}, []
+    tokens = iter(shlex.split(raw))
+    for word in tokens:
+        if word.startswith("--"):
+            field = fields.get(word)
+            value = next(tokens, None) if field else None
+            if not value or value.startswith("--") or field in options:
+                raise ValueError(SOURCE_HELP[kind])
+            options[field] = value
+        else:
+            words.append(word)
+    if kind == "wayback":
+        action = words.pop(0).lower() if words and words[0].lower() in ("list", "read", "compare") else "list"
+        expected = {"list": (1, 3), "read": (2, 2), "compare": (3, 3)}[action]
+        if not expected[0] <= len(words) <= expected[1] or (action == "list" and "selector" in options):
+            raise ValueError(SOURCE_HELP[kind])
+        return dict(options, action=action, **dict(zip(("url", "from_date", "to_date"), words)))
+    if kind == "pagecapture" and len(words) == 1:
+        return dict(options, url=words[0])
+    if kind == "pagewatch":
+        action = words.pop(0).lower() if words else "list"
+        if action == "list" and not words and not options:
+            return {"action": action}
+        if action == "create" and len(words) == 2:
+            if "interval_hours" in options:
+                options["interval_hours"] = float(options["interval_hours"])
+            return dict(options, action=action, investigation=words[0], target=words[1], provider="webpage", target_type="url")
+        if action in ("show", "changes", "pause", "resume", "check") and len(words) == 1 and not options:
+            return {"action": action, "watch_id": words[0]}
+    if kind == "company" and (words or "lei" in options or "registration_number" in options):
+        return dict(options, **({"query": " ".join(words)} if words else {}))
+    if kind == "reverse" and bool(attachment) != bool(words) and len(words) <= 1:
+        return dict(options, **({"path": attachment} if attachment else {"image_url": words[0]}))
+    raise ValueError(SOURCE_HELP[kind])
+
+
+def _page_diff_lines(change):
+    if not change["changed"]:
+        return ["The readable text is unchanged."]
+    lines = [record_text(line, 500) for line in change["unified_diff"].splitlines()]
+    return lines + (["Diff shortened."] if change["truncated"] else [])
+
+
+def _watch_lines(watch):
+    selector = " · " + record_text(watch["selector"]) if watch.get("selector") else ""
+    return [record_text(watch["status"]) + " · " + record_text(watch["last_status"]) +
+            f" · every {watch['interval_hours']:g}h" + selector,
+            record_link(watch["target"]), f"Watch ID: `{watch['id']}`",
+            record_text(watch.get("last_error"), 300)]
+
+
+def format_source_result(kind, result, action=""):
+    if kind == "pagewatch":
+        if action == "list":
+            return "\n\n".join("\n".join(filter(None, _watch_lines(w))) for w in result if w["provider"] == "webpage") or "No webpage watches."
+        if action == "changes":
+            lines = []
+            for alert in result:
+                lines.extend([record_text(alert["retrieved_at"]), record_link(alert["source_url"]),
+                              *_page_diff_lines(alert["diff"]),
+                              "Evidence " + " → ".join(f"`{alert[key]}`" for key in ("before_evidence_id", "evidence_id") if alert.get(key)),
+                              ""])
+            return "\n".join(lines) or "No webpage changes recorded."
+        return "\n".join(filter(None, _watch_lines(result)))
+    rows = result["data"]
+    lines = [record_text(result["detail"], 500)]
+    if result.get("source_url") and kind != "reverse":
+        lines.append(record_link(result["source_url"]))
+    if kind == "wayback" and (action == "list" or result["status"] == "same_capture"):
+        lines += [record_text(row["timestamp"]) + " UTC " + record_link(row["url"]) for row in rows or []]
+    elif kind == "wayback" and action == "compare" and rows:
+        for side in ("before", "after"):
+            lines.append(record_text(side.capitalize() + " · " + rows[side]["timestamp"]) + " UTC " + record_link(rows[side]["url"]))
+        lines.extend(_page_diff_lines(rows["diff"]))
+    elif kind in ("wayback", "pagecapture") and rows:
+        if rows.get("timestamp"):
+            lines.append(record_text(rows["timestamp"]) + " UTC")
+        lines.append(record_text(rows["title"]))
+        lines.extend(record_text(line, 700) for line in rows["text"].splitlines())
+        if rows["text_truncated"]:
+            lines.append("Excerpt shortened.")
+    elif kind == "company":
+        for row in rows or []:
+            lines.extend(["", "**" + record_text(row.get("name")) + "**",
+                          " · ".join(record_text(row.get(field)) for field in ("jurisdiction", "registration_number", "lei") if row.get(field)),
+                          " · ".join(label + " " + record_text(row[field]) for field, label in
+                                     (("entity_status", "Entity status"), ("lei_registration_status", "LEI status"),
+                                      ("company_status", "Company status"), ("incorporation_date", "Incorporated")) if row.get(field)),
+                          record_link(row["url"])])
+            if row.get("registry_url"):
+                lines.append("Official registry " + record_link(row["registry_url"]))
+    elif kind == "reverse":
+        if result["status"] in ("manual", "needs_setup"):
+            lines.extend(row["name"] + " " + record_link(row["url"]) for row in rows)
+        else:
+            for row in rows or []:
+                score = str(row["score"]) if row["score"] is not None else "unavailable"
+                lines.extend(["", record_text(row["domain"]) + " · match score " + record_text(score),
+                              *(record_link(page["url"]) + " · crawled " + record_text(page["crawl_date"] or "date unknown")
+                                for page in row["pages"])])
+                if row["image_url"]:
+                    lines.append("Matched image " + record_link(row["image_url"]))
+    if result["status"] == "not_found":
+        lines.append("No matches returned by this source.")
+    if result.get("evidence_ids"):
+        lines.append("Saved evidence " + ", ".join(f"`{id_}`" for id_ in result["evidence_ids"]))
+    return "\n".join(lines)
+
+
+async def source_command(kind, args):
+    raw = args[0].strip() if args else ""
+    disabled = {str(v).lower().removesuffix(".py").removeprefix("plugins/")
+                for v in toolkit.ctx.cfg.get("disabled_tools", [])}
+    name = SOURCE_TOOLS[kind]
+    module = "research" if kind == "pagewatch" else "source_research"
+    if module in disabled or name in disabled:
+        return "This research tool is disabled."
+    if raw in ("--help", "help") or len(args) > (2 if kind == "reverse" else 1):
+        return SOURCE_HELP[kind]
+    if kind == "reverse":
+        if not raw:
+            options = {"manual": True}
+        elif not re.match(r"^--submit(?:\s|$)", raw):
+            return SOURCE_HELP[kind]
+        else:
+            options = source_options(kind, raw[len("--submit"):], args[1] if len(args) == 2 else "")
+    else:
+        options = source_options(kind, raw)
+    action = options.get("action", "")
+    if kind == "pagewatch":
+        from app.research import store
+        if options.get("watch_id") and store(toolkit.ctx).get(options["watch_id"], "watch")["provider"] != "webpage":
+            return "That ID does not belong to a webpage watch."
+        if action in ("create", "check", "resume"):
+            if "source_research" in disabled or "capture_public_page" in disabled:
+                return "Webpage capture is disabled."
+            if "capture_public_page" not in toolkit.registry:
+                plugin("source_research")
+    if name not in toolkit.registry:
+        plugin(module)
+    result = json.loads((await toolkit.registry[name].handler(options, toolkit.ctx)).split("\n", 1)[1])
+    return format_source_result(kind, result, action)
+
+
+def source_handler(kind):
+    async def handler(args):
+        try:
+            return await source_command(kind, args)
+        except (ValueError, TypeError) as exc:
+            return record_text(exc, 500)
+    return handler
+
+
+def operations_handler(kind):
+    async def handler(words):
+        import inspect
+        from app import operations
+        raw = " ".join(words).strip()
+        disabled = {str(v).lower().removesuffix(".py").removeprefix("plugins/") for v in toolkit.ctx.cfg.get("disabled_tools", [])}
+        if kind == "ops":
+            if not raw:
+                return "Operations tools: " + ", ".join(operations.HANDLERS) + '. Use !ops TOOL {"action":"..."}. Full forms: /dashboard.'
+            name, _, payload = raw.partition(" ")
+            if name not in operations.HANDLERS:
+                return "Unknown operations tool. Use !ops for the list."
+            options = json.loads(payload or "{}")
+        elif kind in ("privateurl", "dnssec"):
+            name = {"privateurl": "inspect_url_private", "dnssec": "dnssec_observe"}[kind]
+            if "research_safety" in disabled or name in disabled: return "This research tool is disabled."
+            module = plugin("research_safety")
+            return await getattr(module, name)({"url" if kind == "privateurl" else "domain": raw.strip("<>")}, toolkit.ctx)
+        else:
+            name = {"expandproxy": "expand_url_remote", "dorks": "dork_queries", "discordsearch": "discord_public_search",
+                "discordarchive": "discord_archive", "risks": "risk_register", "kev": "risk_advisories",
+                "signals": "signal_observations", "canaries": "canary_manage", "workbench": "security_workbench"}[kind]
+            if kind == "dorks":
+                domain, _, query = raw.partition(" ")
+                options = {"domain": domain, "query": query}
+            elif kind == "workbench":
+                mode, _, content = raw.partition(" ")
+                options = {"action": mode, "text": content}
+            elif kind == "expandproxy": options = {"url": raw.strip("<>")}
+            elif kind == "signals":
+                if raw not in ("", "weather"): return "Use !signals or !signals weather."
+                options = {"action": "space_weather" if raw else "list"}
+            elif kind in ("risks", "canaries"):
+                if raw: return f"Use !{kind} without arguments."
+                options = {"action": "summary" if kind == "risks" else "list"}
+            else: options = {"query": raw, **({"action": "search"} if kind == "discordarchive" else {})}
+        if "operations" in disabled or name in disabled: return "This operations tool is disabled."
+        if not isinstance(options, dict): return "Operations arguments must be a JSON object."
+        fn = operations.HANDLERS[name]
+        try:
+            result = await fn(options, toolkit.ctx) if inspect.iscoroutinefunction(fn) else await asyncio.to_thread(fn, options, toolkit.ctx)
+        except operations.httpx.HTTPError:
+            return "The operations service could not be reached. Check its connection settings; no direct fallback was attempted."
+        return record_text(json.dumps(result, ensure_ascii=False, indent=2), 24000)
+    return handler
+
+
+async def brief(args):
+    """The morning brief, gathered fresh by the running Nova (app/brief.py),
+    counted as a visit so the next one starts from here."""
+    import httpx
+    port = toolkit.ctx.cfg.get("port", 8777)
+    try:
+        async with httpx.AsyncClient(timeout=120) as http:
+            reply = await http.get(f"http://127.0.0.1:{port}/api/brief/text", params={"refresh": 1, "view": 1, "markdown": 1})
+            reply.raise_for_status()
+    except httpx.HTTPError:
+        return "Nova isn't running, so there's no brief to gather. Start her and try again."
+    return reply.json()["text"] + f"\n\nFull page: http://127.0.0.1:{port}/brief"
+
+
+LOOKUPS = {"brief": brief, "market": market, "calendar": calendar, "news": news, "anime": anime,
+           "subdomains": subdomains, "hosts": hosts, "whois": whois, "expand": expand, "sherlock": sherlock,
+           "ip": ip, "wifi": wifi, "webcam": webcam, "metadata": metadata, "github": github,
+           "records": records, "courts": courts, "recordread": recordread,
+           "emails": emails, "emailinfo": emailinfo, "identity": identity, "harvest": harvest, "osint": osint}
+LOOKUPS.update({kind: research_handler(kind) for kind in
+                ("vt", "urlscan", "exposure", "breaches", "investigations", "research", "researchjob", "briefing")})
+LOOKUPS.update({kind: source_handler(kind) for kind in SOURCE_TOOLS})
+
+LOOKUPS.update({kind: operations_handler(kind) for kind in ("privateurl", "expandproxy", "dnssec", "dorks", "discordsearch", "discordarchive", "risks", "kev", "signals", "canaries", "workbench", "ops")})
+
+
+LOOKUPS.update({kind: people_handler(kind) for kind in
+                ("people", "idcrawl", "registryfinder", "findmypast", "peoplesources", "phone", "phoneinfo")})
 
 
 def main():
@@ -126,7 +933,7 @@ def main():
         print(f"Unknown lookup '{what}'.")
         return
     try:
-        toolkit.ctx.cfg = json.loads((ROOT / "config.json").read_text(encoding="utf-8"))
+        toolkit.ctx.cfg = json.loads((ROOT / "config.json").read_text(encoding="utf-8-sig"))
     except (OSError, ValueError):
         toolkit.ctx.cfg = {}
     toolkit.ctx.data_dir = ROOT / "data"
