@@ -155,8 +155,47 @@ async def list_threads(project: str) -> str:
     return "\n".join(f"{t['status']:<10} {t['title']}  (id {t['threadId']})" for t in threads[:15])
 
 
-async def start_thread(project: str, message: str, cfg: dict) -> str:
+async def all_threads(timeout: float = 30) -> tuple[list[dict], list[str]]:
+    """Every top-level thread in every project, each with its project's title
+    added as "project". One `t3 thread list` per project, run side by side
+    (about two seconds for twenty projects). Returns (threads, problems): a
+    project that could not be listed is reported, never fatal."""
+    known = await asyncio.to_thread(projects)
+    answers = await asyncio.gather(
+        *(_t3("thread", "list", "--project", p["path"], "--json", timeout=timeout) for p in known),
+        return_exceptions=True,
+    )
+    threads, problems = [], []
+    for project, answer in zip(known, answers):
+        if isinstance(answer, BaseException):
+            problems.append(f"{project['title']}: {str(answer)[:160]}")
+            continue
+        try:
+            listed = json.loads(answer)
+        except ValueError:
+            problems.append(f"{project['title']}: T3 Code's answer could not be read")
+            continue
+        for thread in listed:
+            if not thread.get("parentThreadId"):   # subagents belong to their parent
+                threads.append({**thread, "project": project["title"]})
+    return threads, problems
+
+
+async def thread_detail(thread_id: str, messages: int = 2) -> dict:
+    """`t3 thread show` as data: {"thread": {...}, "messages": [...]}."""
+    return json.loads(await _t3("thread", "show", thread_id.strip(), "--messages", str(messages), "--json", timeout=30))
+
+
+async def start_job(project: str, message: str, cfg: dict, *, title: str = "",
+                    worktree: str = "", branch: str = "") -> dict:
+    """Start a job and return its structured identity for persistent orchestration."""
     command = ["thread", "start", _project_path(project), "-", "--json"]
+    if title:
+        command += ["--title", title]
+    if worktree:
+        command += ["--worktree", worktree]
+        if branch:
+            command += ["--branch", branch]
     try:
         out = await _t3(*command, stdin=message)
     except RuntimeError as e:
@@ -164,12 +203,16 @@ async def start_thread(project: str, message: str, cfg: dict) -> str:
             raise
         # The project has never picked a model, so name the configured one.
         out = await _t3(*command, "--provider", cfg["t3_provider"], "--model", cfg["t3_model"], stdin=message)
-    try:
-        thread = json.loads(out)
-        thread = thread.get("thread", thread)
-        return f"Started a thread (id {thread['threadId']}). The agent is working on it now."
-    except (ValueError, KeyError, AttributeError):
-        return f"Started. T3 Code said: {out[:300]}"
+    thread = json.loads(out)
+    thread = thread.get("thread", thread)
+    if not thread.get("threadId"):
+        raise RuntimeError("T3 Code did not return a thread id; check its thread list before starting again.")
+    return thread
+
+
+async def start_thread(project: str, message: str, cfg: dict) -> str:
+    thread = await start_job(project, message, cfg)
+    return f"Started a thread (id {thread['threadId']}). The agent is working on it now."
 
 
 async def send_to_thread(thread: str, message: str) -> str:

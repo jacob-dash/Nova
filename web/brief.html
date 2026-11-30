@@ -1,0 +1,32 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="theme-color" content="#0b0c0e"><title>Morning Brief</title><link rel="stylesheet" href="brief.css"><script src="brief.js" defer></script></head>
+<body>
+<svg width="0" height="0" style="position:absolute" aria-hidden="true">
+  <defs>
+    <radialGradient id="wx-sun" cx="40%" cy="38%" r="65%"><stop offset="0" stop-color="#ffe9a3"/><stop offset=".55" stop-color="#ffc53d"/><stop offset="1" stop-color="#f59e0b"/></radialGradient>
+    <linearGradient id="wx-cloud" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#f4f6fa"/><stop offset="1" stop-color="#c9d1dc"/></linearGradient>
+    <linearGradient id="wx-cloud-dark" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#a9b3c1"/><stop offset="1" stop-color="#6f7a89"/></linearGradient>
+    <linearGradient id="wx-moon" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#f3f1ff"/><stop offset="1" stop-color="#b9b4e8"/></linearGradient>
+    <linearGradient id="wx-bar" x1="0" y1="0" x2="1" y2="0"><stop offset="0" stop-color="#58a6ff"/><stop offset=".5" stop-color="#7ee0b0"/><stop offset="1" stop-color="#ffb347"/></linearGradient>
+  </defs>
+</svg>
+<header class="top">
+  <div class="hello"><h1 id="greeting">Morning brief</h1><p id="date"></p></div>
+  <p id="since" class="since"></p>
+  <div class="right"><div id="glance" class="glance"></div><div class="clockbox"><span id="clock"></span><small id="updated">Gathering…</small></div></div>
+</header>
+<main class="grid">
+  <div class="col">
+    <section class="card fill" id="agents"><h2>Coding agents</h2><div class="body"></div></section>
+  </div>
+  <div class="col">
+    <section class="card snug" id="today"><h2>Today</h2><div class="body"></div></section>
+    <section class="card fill" id="inbox"><h2>Inbox</h2><div class="body"></div></section>
+  </div>
+  <div class="col">
+    <section class="card snug" id="weather"><h2>Weather</h2><div class="body"></div></section>
+    <section class="card fill" id="news"><h2>World news</h2><div class="body"></div></section>
+  </div>
+</main>
+<footer class="ticker" id="markets"></footer>
+</body></html>

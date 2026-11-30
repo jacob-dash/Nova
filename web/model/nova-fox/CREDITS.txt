@@ -1,0 +1,38 @@
+Nova Fox
+
+Based on Aka by seagetch, who created the original artwork and Inochi2D rig.
+The original model and this adaptation are available under Creative Commons
+Attribution 4.0 International.
+
+This edition introduces a native Live2D Cubism rig, layered golden-blonde hair with
+a crescent clip and a curled forelock, cheek markings, and a cream tail brush.
+The refined outfit pairs a charcoal sailor blouse with a rust-red collar and bow,
+matching cuffs, a rust pleated skirt with double cream piping, and dark tights.
+It adapts the original head, eye and mouth poses and adds independent ear and
+tail controls, arm articulation, secondary motion, blush, and gesture clips.
+
+Original model and layered artwork
+https://github.com/Inochi2D/example-models/tree/cd95dd00ddff63b1f7d2b84a19914c3c70d05945#aka
+
+Artist
+https://twitter.com/seagetch
+
+Artwork and model license
+https://creativecommons.org/licenses/by/4.0/
+
+The separate Live2D Cubism Core runtime is copyright Live2D Inc.
+https://www.live2d.com/eula/live2d-proprietary-software-license-agreement_en.html
+
+November 26 refinement: rose-gold hair shading, clearer strand edges, softer
+inner-ear colors, and shorter, wider fox ears. Editable source: art/nova-fox.
+
+
+Second refinement: added layered, articulated side-hair clumps and swept fringe,
+plush gradient-shaded ear fur, and more detailed cloth tailoring, ribbon folds,
+collar construction, cuff binding, skirt pleats and stitching.
+
+
+Natural-waist clothing refinement: lowered and narrowed waistband, softer
+matte fabric and asymmetric folds, more relaxed skirt flare and lower hem,
+and corrected shirt tuck and concealed hip geometry.
+

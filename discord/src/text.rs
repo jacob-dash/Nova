@@ -1,0 +1,705 @@
+// Everything about words that needs no connection: cutting her answers to fit
+// a Discord message, the ! commands and what each is given, reading a
+// reminder's time, and the question she asks before a tool runs.
+use chrono::{Local, TimeZone};
+use fancy_regex::Regex as Fancy;
+use regex::Regex;
+use serde_json::Value;
+use std::sync::LazyLock;
+
+pub const MESSAGE_ROOM: usize = 1900; // Discord takes 2000 characters a message
+
+macro_rules! re {
+    ($name:ident, $kind:ident, $pattern:expr) => {
+        static $name: LazyLock<$kind> = LazyLock::new(|| $kind::new($pattern).unwrap());
+    };
+}
+
+/// A string's length the way Discord (and JavaScript) counts it.
+pub fn u16len(s: &str) -> usize {
+    s.encode_utf16().count()
+}
+
+/// Where the first `n` such characters of `s` end, never inside one.
+pub fn prefix_u16(s: &str, n: usize) -> usize {
+    let mut count = 0;
+    for (i, ch) in s.char_indices() {
+        count += ch.len_utf16();
+        if count > n {
+            return i;
+        }
+    }
+    s.len()
+}
+
+re!(SENTENCE_END, Fancy, r#"[.!?…]["')\]]*(?= )"#);
+re!(LEADING_GAP, Regex, r"^(?:\s*\n| +)");
+re!(FENCE, Regex, r"(?m)^```.{0,30}$");
+
+/// Cut text into pieces of at most room characters, at the end of a paragraph
+/// where there is one, else of a line, a sentence or a word. A code block that
+/// is cut in two is closed in one piece and opened again in the next.
+pub fn pieces(text: &str, room: usize) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut rest = text.trim().to_string();
+    let mut fence = String::new();
+    while !rest.is_empty() {
+        let body = if fence.is_empty() { rest.clone() } else { format!("{fence}\n{rest}") };
+        if u16len(&body) <= room {
+            out.push(body);
+            break;
+        }
+        let most = room.saturating_sub(4).max(1); // leaves room to close a code block
+        let head = &body[..prefix_u16(&body, most)];
+        let small = |cut: Option<usize>| cut.map_or(true, |c| u16len(&head[..c]) * 2 < most);
+        let mut cut = head.rfind("\n\n");
+        if small(cut) {
+            cut = cut.max(head.rfind('\n'));
+        }
+        if small(cut) {
+            for m in SENTENCE_END.find_iter(head).flatten() {
+                cut = cut.max(Some(m.end()));
+            }
+        }
+        if small(cut) {
+            cut = cut.max(head.rfind(' '));
+        }
+        let mut cut = if small(cut) { head.len() } else { cut.unwrap_or(head.len()) };
+        if cut == 0 {
+            cut = head.len().max(body.chars().next().map_or(1, char::len_utf8));
+        }
+        let mut piece = body[..cut].trim_end().to_string();
+        rest = LEADING_GAP.replace(&body[cut..], "").into_owned();
+        let fences: Vec<&str> = FENCE.find_iter(&piece).map(|m| m.as_str().trim_end()).collect();
+        fence = if fences.len() % 2 == 1 { fences[fences.len() - 1].to_string() } else { String::new() };
+        if !fence.is_empty() {
+            piece.push_str("\n```");
+        }
+        out.push(piece);
+    }
+    out
+}
+
+/// What a tool call is about to do, as the page shows it under the tool's name
+/// (describeCall in web/app.js). ev is Nova's tool_start event.
+pub fn describe_call(ev: Option<&Value>) -> String {
+    let Some(ev) = ev else { return String::new() };
+    let shown = |v: Option<&Value>| match v {
+        Some(Value::String(s)) => s.clone(),
+        Some(Value::Null) | None => String::new(),
+        Some(other) => other.to_string(),
+    };
+    let args = ev.get("args");
+    match ev.get("name").and_then(Value::as_str) {
+        Some("run_powershell") => shown(args.and_then(|a| a.get("command"))),
+        Some("write_file") => format!(
+            "{}\n\n{}",
+            shown(args.and_then(|a| a.get("path"))),
+            shown(args.and_then(|a| a.get("content")))
+        ),
+        _ => args
+            .and_then(Value::as_object)
+            .map(|m| m.values().map(|v| shown(Some(v))).collect::<Vec<_>>().join("\n"))
+            .unwrap_or_default(),
+    }
+}
+
+// What counts as the owner's answer to "may I?". Anything else is a new message.
+re!(YES, Regex, r"(?i)^(y|yes|yep|yeah|yup|ok|okay|sure|allow|approve|approved|do it|go ahead|go for it)[.!]*$");
+re!(NO, Regex, r"(?i)^(n|no|nope|nah|deny|denied|don'?t|do not|stop|cancel)[.!]*$");
+
+/// Some(true) for a yes, Some(false) for a no, None for anything else.
+pub fn yes_or_no(text: &str) -> Option<bool> {
+    if YES.is_match(text) {
+        Some(true)
+    } else if NO.is_match(text) {
+        Some(false)
+    } else {
+        None
+    }
+}
+
+/// The question put to the owner before a tool runs. call is Nova's tool_start
+/// event for it; reason is why this one call is risky, when the tool said.
+pub fn ok_question(call: Option<&Value>, reason: Option<&str>, minutes: u64) -> String {
+    let what = describe_call(call).replace("```", "'''").trim().to_string();
+    let length = u16len(&what);
+    let shown = if length > 1200 {
+        format!("{}\n… ({} more characters)", &what[..prefix_u16(&what, 1200)], length - 1200)
+    } else {
+        what
+    };
+    let name = call.and_then(|c| c.get("name")).and_then(Value::as_str).filter(|n| !n.is_empty()).unwrap_or("a tool");
+    let risk = reason.filter(|r| !r.is_empty()).map(|r| format!(" — careful, this could {r}")).unwrap_or_default();
+    let mut lines = vec![format!("**I need your OK first.** I want to use `{name}`{risk}:")];
+    if !shown.is_empty() {
+        lines.push(format!("```\n{shown}\n```"));
+    }
+    lines.push(format!("Reply **yes** to let me or **no** to stop me. No answer in {minutes} minutes counts as no."));
+    lines.join("\n")
+}
+
+// ---------------------------------------------------------------- commands ----
+// Messages that start with ! and one of these words are answered here and
+// never reach Nova. Anything else, an unknown !word included, is conversation.
+const COMMANDS: &[(&str, &str)] = &[
+    ("help", "help"), ("commands", "help"),
+    ("market", "market"), ("stock", "market"), ("ticker", "market"),
+    ("calendar", "calendar"), ("cal", "calendar"), ("today", "calendar"),
+    ("news", "news"),
+    ("anime", "anime"), ("episodes", "anime"),
+    ("subdomains", "subdomains"), ("subdomain", "subdomains"), ("hosts", "hosts"), ("hostmap", "hosts"),
+    ("whois", "whois"), ("rdap", "whois"),
+    ("expand", "expand"), ("unshorten", "expand"),
+    ("sherlock", "sherlock"),
+    ("people", "people"), ("peoplesearch", "people"),
+    ("idcrawl", "idcrawl"), ("registryfinder", "registryfinder"), ("findmypast", "findmypast"),
+    ("peoplesources", "peoplesources"),
+    ("phone", "phone"), ("telephone", "phone"), ("phoneinfo", "phoneinfo"),
+    ("records", "records"), ("record", "records"),
+    ("courts", "courts"), ("recordsources", "courts"),
+    ("recordread", "recordread"), ("readrecord", "recordread"),
+    ("ip", "ip"), ("geoip", "ip"),
+    ("wifi", "wifi"), ("wireless", "wifi"),
+    ("webcam", "webcam"),
+    ("metadata", "metadata"), ("exif", "metadata"),
+    ("github", "github"), ("ghemails", "github"),
+    ("emails", "emails"), ("emailinfo", "emailinfo"),
+    ("identity", "identity"), ("harvest", "harvest"), ("theharvester", "harvest"),
+    ("osint", "osint"), ("osintindustries", "osint"),
+    ("vt", "vt"), ("virustotal", "vt"), ("urlscan", "urlscan"), ("exposure", "exposure"), ("breaches", "breaches"),
+    ("investigations", "investigations"), ("research", "research"), ("researchjob", "researchjob"), ("briefing", "briefing"),
+    ("wayback", "wayback"), ("pagecapture", "pagecapture"), ("pagewatch", "pagewatch"), ("company", "company"),
+    ("reverse", "reverse"), ("tineye", "reverse"),
+    ("privateurl", "privateurl"), ("expandproxy", "expandproxy"), ("dnssec", "dnssec"), ("dorks", "dorks"),
+    ("discordsearch", "discordsearch"), ("discordarchive", "discordarchive"), ("risks", "risks"), ("kev", "kev"),
+    ("signals", "signals"), ("canaries", "canaries"), ("workbench", "workbench"), ("ops", "ops"),
+    ("remind", "remind"), ("remindme", "remind"), ("reminder", "remind"),
+    ("reminders", "reminders"),
+    ("unremind", "unremind"),
+    ("image", "image"), ("img", "image"), ("draw", "image"), ("imagine", "image"),
+    ("brief", "brief"), ("morning", "brief"),
+    ("onlinehytale", "onlinehytale"), ("seenhytale", "seenhytale"), ("playtimehytale", "playtimehytale"), ("statshytale", "statshytale"),
+];
+
+fn canonical(word: &str) -> Option<&'static str> {
+    COMMANDS.iter().find(|(alias, _)| *alias == word).map(|(_, name)| *name)
+}
+
+pub const SOURCE_LOOKUPS: &[&str] = &["wayback", "pagecapture", "pagewatch", "company", "reverse"];
+const OPERATIONS: &[&str] = &[
+    "privateurl", "expandproxy", "dnssec", "dorks", "discordsearch", "discordarchive", "risks", "kev", "signals",
+    "canaries", "workbench", "ops",
+];
+
+// What !help posts: one line per command, in groups. A line whose command is
+// not in COMMANDS is left out, so only commands that exist are listed.
+const HELP_GROUPS: &[(&str, &[(&str, &str)])] = &[
+    ("Game", &[
+        ("onlinehytale", "`!onlinehytale` - who is online"),
+        ("seenhytale", "`!seenhytale NAME` - when a player was last seen"),
+        ("playtimehytale", "`!playtimehytale NAME` - a player's play time"),
+        ("statshytale", "`!statshytale NAME` - a player's stats"),
+    ]),
+    ("Operations workbench (DM only)", &[
+        ("privateurl", "`!privateurl URL` - local URL inspection; no target contact"),
+        ("expandproxy", "`!expandproxy URL` - same as !expand"),
+        ("dnssec", "`!dnssec DOMAIN` - validating resolver observations"),
+        ("dorks", "`!dorks DOMAIN [PHRASE]` - scoped public Google queries"),
+        ("discordsearch", "`!discordsearch ID_OR_NAME` - public web references"),
+        ("discordarchive", "`!discordarchive ID_OR_TEXT` - search imported local messages"),
+        ("risks", "`!risks` - local assets, controls and findings"),
+        ("kev", "`!kev PRODUCT_OR_CVE` - CISA known exploited vulnerability matches"),
+        ("signals", "`!signals [weather]` - saved observations or NOAA bulletins"),
+        ("canaries", "`!canaries` - registered tokens and received alerts"),
+        ("workbench", "`!workbench ACTION TEXT` - base64_encode, base64_decode, url_encode, url_decode, sha256, headers"),
+        ("ops", "`!ops TOOL {\"action\":\"...\"}` - explicit operations action; `!ops` lists tools. Imports and create/sync work here"),
+    ]),
+    ("Research workspace", &[
+        ("vt", "`!vt DOMAIN|IP|URL|HASH` - existing VirusTotal report"),
+        ("urlscan", "`!urlscan DOMAIN|IP|URL` - existing website scans"),
+        ("exposure", "`!exposure PUBLIC_IP` - Shodan InternetDB observations"),
+        ("breaches", "`!breaches EMAIL` - Have I Been Pwned check (DM only; sends the address to HIBP)"),
+        ("investigations", "`!investigations` - saved investigations (DM only)"),
+        ("research", "`!research QUERY` - search saved findings (DM only)"),
+        ("researchjob", "`!researchjob [ID]` - saved research job status (DM only)"),
+        ("briefing", "`!briefing` - news, markets, reminders and research updates (DM only)"),
+    ]),
+    ("Web, company and image research (DM only)", &[
+        ("wayback", "`!wayback URL`, `!wayback read URL DATE`, `!wayback compare URL DATE DATE`"),
+        ("pagecapture", "`!pagecapture URL [--selector CSS] [--case ID]` - readable page text"),
+        ("pagewatch", "`!pagewatch` - webpage watches; `!pagewatch --help` for create and change history"),
+        ("company", "`!company NAME` - company registry; `!company --help` for exact lookups"),
+        ("reverse", "`!reverse` - manual search links; `!reverse --submit [IMAGE_URL]` or attach one image to search TinEye (paid credits)"),
+    ]),
+    ("People and telephone search", &[
+        ("people", "`!people NAME [--source idcrawl|registryfinder|findmypast]` - indexed public matches; `!people --help`"),
+        ("idcrawl", "`!idcrawl NAME` - IDCrawl indexed profiles"),
+        ("registryfinder", "`!registryfinder NAME` - gift registries (OSINT Framework entry)"),
+        ("findmypast", "`!findmypast NAME` - indexed genealogy records; full records may require subscription"),
+        ("peoplesources", "`!peoplesources` - people and phone-service directory with access notes"),
+        ("phone", "`!phone NUMBER [--region US]` - validation and public web mentions; use +countrycode or region"),
+        ("phoneinfo", "`!phoneinfo NUMBER [--region US]` - local country/type metadata; no owner or live location"),
+    ]),
+    ("Public records", &[
+        ("records", "`!records QUERY [--state PA] [--source recap]` - search; `!records --help` for filters"),
+        ("courts", "`!courts [STATE]` - official sources; also `!recordsources --category property --state PA`"),
+        ("recordread", "`!recordread URL [--start NUMBER]` - read a result; text pages only"),
+    ]),
+    ("Lookups", &[
+        ("brief", "`!brief` - your morning brief: coding agents since last time, today, weather, mail, news, markets (DM only)"),
+        ("market", "`!market [TICKER] [RANGE]` - the Market Wall, or one ticker. Ranges: 5D 1M 3M 6M 1Y 2Y 5Y 10Y MAX"),
+        ("calendar", "`!calendar [tomorrow|week|DAYS]` - your calendar, today unless you say"),
+        ("news", "`!news [WORDS]` - the biggest stories on NewsMap, or the ones that mention WORDS"),
+        ("anime", "`!anime [TITLE]` - next episodes of what you're watching, or of one title"),
+        ("weather", "`!weather [CITY]` - the weather now and the next few days"),
+        ("subdomains", "`!subdomains DOMAIN` - known subdomains from public records (historical, incomplete)"),
+        ("hosts", "`!hosts DOMAIN` - which known subdomains resolve, grouped by IP, with exposure and dangling CNAMEs"),
+        ("whois", "`!whois DOMAIN` - public domain registration details (RDAP)"),
+        ("expand", "`!expand URL` - follows the redirects through Tor, never from your IP (DM only)"),
+        ("sherlock", "`!sherlock USER [GitHub,Reddit]` - public username matches and a text report"),
+        ("ip", "`!ip [ADDRESS]` - approximate location, ISP/ASN; omit ADDRESS for your IP (DM only)"),
+        ("github", "`!github URL [--no-commits]` - public email candidates with source links"),
+        ("emails", "`!emails DOMAIN` - public email candidates from search snippets with sources"),
+        ("emailinfo", "`!emailinfo EMAIL_OR_DOMAIN` - MX, SPF and DMARC; does not verify a mailbox"),
+        ("identity", "`!identity GITHUB_USER` - public linked accounts and GPG key identities"),
+        ("harvest", "`!harvest DOMAIN [crtsh,certspotter]` - optional local theHarvester; passive sources only"),
+        ("osint", "`!osint TYPE QUERY` - OSINT Industries API (paid credits, key required, DM only); TYPE: email, phone, username, name, wallet"),
+    ]),
+    ("PC information (DM only)", &[
+        ("wifi", "`!wifi [nearby]` - Wi-Fi status or nearby networks on Nova's PC"),
+        ("webcam", "`!webcam` - camera devices/drivers; no recording"),
+        ("metadata", "`!metadata URL` - inspect a linked original; also accepts an attached image or local PATH (`!exif`)"),
+    ]),
+    ("Pictures", &[
+        ("image", "`!image [square|portrait|landscape] [low|medium|high] WHAT` - I make a picture of WHAT and post it here (also `!draw`). Or just ask me for one in our DM"),
+    ]),
+    ("Reminders", &[
+        ("remind", "`!remind WHEN WHAT` - set one. WHEN is like 20m, 1h30m, 6:30pm or tomorrow 9am"),
+        ("reminders", "`!reminders` - what is waiting"),
+        ("unremind", "`!unremind NUMBER` - cancel one"),
+    ]),
+];
+const HELP_CALLS: (&str, &[&str]) = ("Calls (in my call account's DM)", &[
+    "`!call` - I ring you",
+    "`!hangup` - I leave the call",
+    "I learn your voice automatically on your first call. Speak alone for about 20 seconds; later calls reuse your saved voiceprint.",
+    "`!forgetvoice` - I delete your voiceprint and learn it again automatically on your next call",
+]);
+
+/// The !help reply. calls says whether the call account is signed in.
+pub fn help_text(calls: bool) -> String {
+    let mut out = vec!["**Commands** (direct lookups, without the language model)".to_string()];
+    for (title, rows) in HELP_GROUPS {
+        let lines: Vec<&str> = rows.iter().filter(|(name, _)| canonical(name) == Some(*name)).map(|(_, line)| *line).collect();
+        if !lines.is_empty() {
+            out.push(format!("\n**{title}**\n{}", lines.join("\n")));
+        }
+    }
+    if calls {
+        out.push(format!("\n**{}**\n{}", HELP_CALLS.0, HELP_CALLS.1.join("\n")));
+    }
+    out.push("\n`!help` - this list".to_string());
+    out.push("Commands are for you only. PC information and your own IP require our DM; public lookups, pictures and reminders also work in channels I can read. Due reminders come to our DM. To talk to me in a channel, mention me or reply to me.".to_string());
+    out.join("\n")
+}
+
+re!(COMMAND, Regex, r"(?is)^!([a-z]+)(?:\s+(.*))?$");
+
+/// (name, rest) when text is one of the commands above, else None.
+pub fn command_in(text: &str) -> Option<(&'static str, String)> {
+    let m = COMMAND.captures(text)?;
+    let name = canonical(&m[1].to_lowercase())?;
+    Some((name, m.get(2).map_or("", |r| r.as_str()).trim().to_string()))
+}
+
+/// Whether a command reads something that must stay in the DM.
+pub fn private_lookup(name: &str, rest: &str) -> bool {
+    SOURCE_LOOKUPS.contains(&name)
+        || name == "expand"
+        || OPERATIONS.contains(&name)
+        || ["wifi", "webcam", "metadata", "osint", "breaches", "investigations", "research", "researchjob", "briefing", "brief"].contains(&name)
+        || (name == "ip" && rest.trim().is_empty())
+}
+
+/// Commands whose arguments are left out of the log.
+pub fn quiet_in_log(name: &str) -> bool {
+    ["osint", "breaches", "research", "ops", "privateurl", "expandproxy", "discordsearch", "discordarchive", "workbench", "canaries", "wayback", "pagecapture", "pagewatch", "company", "reverse"].contains(&name)
+}
+
+/// How long lookup.py may take for one command, in seconds.
+pub fn lookup_seconds(what: &str) -> u64 {
+    match what {
+        "sherlock" => 200,
+        "harvest" => 175,
+        "hosts" => 110,
+        "osint" => 90,
+        "records" | "wayback" | "reverse" => 75,
+        _ => 60,
+    }
+}
+
+re!(ANGLED, Regex, r"^<([^<>]+)>$");
+re!(HEX16, Regex, r"^[a-f0-9]{16}$");
+re!(TICKER, Regex, r"^[$^]?[A-Za-z0-9.=-]{1,12}$");
+re!(CALENDAR_WORD, Regex, r"^(today|tomorrow|week|\d{1,2})$");
+
+fn unangled(word: &str) -> String {
+    ANGLED.replace(word, "$1").into_owned()
+}
+
+/// The arguments lookup.py is given for one of the lookup commands, or (Err) a
+/// line of text to post instead when what was written cannot be right.
+pub fn lookup_words(name: &str, rest: &str) -> Result<Vec<String>, String> {
+    let one = |s: &str| Ok(vec![s.to_string()]);
+    if SOURCE_LOOKUPS.contains(&name) {
+        return if u16len(rest) <= 4000 { one(rest) } else { Err("Use a shorter research command.".into()) };
+    }
+    if OPERATIONS.contains(&name) {
+        return if u16len(rest) <= 24000 { one(rest) } else { Err("Use a smaller operations request.".into()) };
+    }
+    if ["vt", "urlscan", "exposure", "breaches"].contains(&name) {
+        return if !rest.is_empty() && u16len(rest) <= 2048 && !rest.chars().any(char::is_whitespace) {
+            Ok(vec![unangled(rest)])
+        } else {
+            Err(format!("Use `!{name} TARGET`."))
+        };
+    }
+    if name == "research" {
+        return if !rest.is_empty() && u16len(rest) <= 500 { one(rest) } else { Err("Use `!research QUERY`.".into()) };
+    }
+    if name == "researchjob" {
+        return if rest.is_empty() {
+            Ok(vec![])
+        } else if HEX16.is_match(rest) {
+            one(rest)
+        } else {
+            Err("Use `!researchjob [ID]`.".into())
+        };
+    }
+    if ["investigations", "briefing", "brief"].contains(&name) {
+        return if rest.is_empty() { Ok(vec![]) } else { Err(format!("Use `!{name}` without arguments.")) };
+    }
+    // Quoted county/state names and the whole query are kept as written; Python
+    // checks these options. It gets one literal argument, never shell code.
+    if ["records", "courts", "recordread", "people", "idcrawl", "registryfinder", "findmypast", "peoplesources", "phone", "phoneinfo"].contains(&name) {
+        return one(rest);
+    }
+    let words: Vec<String> = rest.split_whitespace().map(str::to_string).collect();
+    match name {
+        "emails" | "emailinfo" | "identity" => {
+            if words.len() == 1 {
+                Ok(words)
+            } else {
+                Err(format!("Use `!{name} {}`.", if name == "identity" { "GITHUB_USER" } else { "example.com" }))
+            }
+        }
+        "harvest" => {
+            if (1..=2).contains(&words.len()) { Ok(words) } else { Err("Use `!harvest example.com [crtsh,certspotter]`.".into()) }
+        }
+        "osint" => {
+            if words.len() >= 2 && u16len(rest) <= 230 {
+                Ok(vec![words[0].clone(), words[1..].join(" ")])
+            } else {
+                Err("Use `!osint email|phone|username|name|wallet QUERY` (paid credits, DM only).".into())
+            }
+        }
+        "metadata" => {
+            let mut file = rest;
+            let first = file.chars().next();
+            if file.len() >= 2 && matches!(first, Some('"') | Some('\'')) && file.ends_with(first.unwrap()) {
+                file = &file[1..file.len() - 1];
+            }
+            let file = unangled(file.trim());
+            if file.is_empty() {
+                Err("Use `!metadata https://example.com/original.jpg`, attach an image to the same message, or give a local file path.".into())
+            } else {
+                Ok(vec![file])
+            }
+        }
+        "ip" => {
+            if words.len() <= 1 { Ok(words) } else { Err("Use it like `!ip` or `!ip 8.8.8.8`.".into()) }
+        }
+        "wifi" => {
+            if words.is_empty() || (words.len() == 1 && words[0].eq_ignore_ascii_case("nearby")) {
+                Ok(words.iter().map(|w| w.to_lowercase()).collect())
+            } else {
+                Err("Use `!wifi` or `!wifi nearby`.".into())
+            }
+        }
+        "webcam" => {
+            if words.is_empty() { Ok(vec![]) } else { Err("Use `!webcam` (no arguments).".into()) }
+        }
+        "github" => {
+            if words.is_empty() || words.len() > 2 || (words.len() == 2 && words[1] != "--no-commits") {
+                return Err("Use `!github https://github.com/OWNER/REPO [--no-commits]`.".into());
+            }
+            let mut out = vec![unangled(&words[0])];
+            out.extend(words[1..].iter().cloned());
+            Ok(out)
+        }
+        "sherlock" => {
+            if words.is_empty() || words.len() > 41 {
+                return Err("Use it like `!sherlock USERNAME` or `!sherlock USERNAME GitHub,Reddit`.".into());
+            }
+            Ok(vec![words[0].clone(), words[1..].join(" ")])
+        }
+        "subdomains" | "hosts" | "whois" | "expand" => {
+            let example = if name == "expand" { "https://example.com/link" } else { "example.com" };
+            if words.len() != 1 {
+                return Err(format!("Use it like `!{name} {example}`."));
+            }
+            // Discord's angle brackets suppress embeds; they are not part of the URL.
+            Ok(vec![unangled(&words[0])])
+        }
+        "market" => {
+            if words.len() > 2 || words.iter().any(|w| !TICKER.is_match(w)) {
+                return Err("Use it like `!market`, `!market NVDA` or `!market NVDA 1M`.".into());
+            }
+            Ok(words)
+        }
+        "calendar" => {
+            let word = words.first().map_or("today".to_string(), |w| w.to_lowercase());
+            if words.len() > 1 || !CALENDAR_WORD.is_match(&word) {
+                return Err("Use it like `!calendar`, `!calendar tomorrow`, `!calendar week` or `!calendar 14` (days).".into());
+            }
+            Ok(match word.as_str() {
+                // the PC's own date, as the calendar counts
+                "tomorrow" => vec!["1".into(), (Local::now() + chrono::Duration::days(1)).format("%Y-%m-%d").to_string()],
+                "today" => vec!["1".into()],
+                "week" => vec!["7".into()],
+                days => vec![days.parse::<u32>().unwrap_or(1).clamp(1, 60).to_string()],
+            })
+        }
+        _ => Ok(words.into_iter().take(12).collect()), // news and anime: words to look for
+    }
+}
+
+pub const IMAGE_USAGE: &str = "Tell me what to draw, like `!image a fox reading under a lamp, watercolor` or `!image landscape high a rainy neon street at night`.";
+
+/// "landscape high a rainy street" -> (shape, quality, prompt). The leading
+/// words are only taken as settings when a description follows them.
+pub fn image_words(rest: &str) -> (String, String, String) {
+    let mut words: Vec<&str> = rest.split_whitespace().collect();
+    let (mut shape, mut quality) = ("auto".to_string(), "-".to_string());
+    while words.len() > 1 {
+        let word = words[0].to_lowercase();
+        if shape == "auto" && ["square", "portrait", "tall", "landscape", "wide"].contains(&word.as_str()) {
+            shape = match word.as_str() { "tall" => "portrait".into(), "wide" => "landscape".into(), _ => word };
+        } else if quality == "-" && ["low", "medium", "high", "draft", "hd"].contains(&word.as_str()) {
+            quality = match word.as_str() { "draft" => "low".into(), "hd" => "high".into(), _ => word };
+        } else {
+            break;
+        }
+        words.remove(0);
+    }
+    (shape, quality, words.join(" "))
+}
+
+/// What a file really is, by its first bytes: png, jpg, gif, webp or None.
+pub fn picture_kind(data: &[u8]) -> Option<&'static str> {
+    if data.len() < 12 {
+        None
+    } else if data[..4] == [0x89, 0x50, 0x4e, 0x47] {
+        Some("png")
+    } else if data[..3] == [0xff, 0xd8, 0xff] {
+        Some("jpg")
+    } else if data.starts_with(b"GIF8") {
+        Some("gif")
+    } else if data.starts_with(b"RIFF") && &data[8..12] == b"WEBP" {
+        Some("webp")
+    } else {
+        None
+    }
+}
+
+// ---- reminders.
+re!(DURATION, Fancy, r"(?i)^(\d+(?:\.\d+)?)\s*(seconds?|secs?|s|minutes?|mins?|m|hours?|hrs?|h|days?|d)(?![a-z])[\s,]*(?:and\s+)?");
+re!(CLOCK, Fancy, r"(?i)^(?:(today|tomorrow)\s+)?(?:at\s+)?(\d{1,2})(?::(\d{2}))?\s*(am|pm|a\.m\.|p\.m\.)?(?![a-z0-9:])\s*");
+re!(BARE_MINUTES, Fancy, r"^(\d{1,4})\s+(?=\S)");
+re!(LEAD_ME, Regex, r"(?i)^me\s+");
+re!(LEAD_IN, Regex, r"(?i)^in\s+");
+re!(LEAD_AT, Regex, r"(?i)^at\s");
+re!(LEAD_TO, Regex, r"(?i)^(to|that)\s+");
+pub const REMIND_USAGE: &str = "Tell me when and what, like `!remind 20m take the pizza out`, `!remind 1h30m call mom`, `!remind 6:30pm leave for dinner` or `!remind tomorrow 9am dentist`.";
+const DAY_MS: f64 = 86400e3;
+
+/// The PC's local date of `from` (ms), at hour:minute, in ms.
+fn local_at(from: f64, hour: u32, minute: u32, next_day: bool) -> f64 {
+    let Some(base) = Local.timestamp_millis_opt(from as i64).single() else { return from };
+    let mut date = base.date_naive();
+    if next_day {
+        date = date.succ_opt().unwrap_or(date);
+    }
+    let Some(naive) = date.and_hms_opt(hour, minute, 0) else { return from };
+    let found = Local.from_local_datetime(&naive);
+    found.earliest().or_else(|| found.latest()).map_or(from, |t| t.timestamp_millis() as f64)
+}
+
+/// "20m take the pizza out" -> (due in ms, text), or the line to post instead.
+/// A time on the clock is the PC's local time and means the next time it reads
+/// that; without am or pm, an hour up to 12 means whichever comes first.
+pub fn parse_reminder(input: &str, now: f64) -> Result<(f64, String), String> {
+    let mut rest = LEAD_ME.replace(input.trim(), "").into_owned();
+    let span = LEAD_IN.replace(&rest, "").into_owned();
+    let (mut left, mut ms) = (span.as_str(), 0f64);
+    while let Ok(Some(m)) = DURATION.captures(left) {
+        let unit = match m[2].chars().next().map(|c| c.to_ascii_lowercase()) {
+            Some('s') => 1e3,
+            Some('m') => 60e3,
+            Some('h') => 3600e3,
+            _ => DAY_MS,
+        };
+        ms += m[1].parse::<f64>().unwrap_or(0.0) * unit;
+        left = &left[m.get(0).unwrap().end()..];
+    }
+    let due;
+    if left.len() != span.len() {
+        due = now + ms;
+        rest = left.to_string();
+    } else if let Some(m) = CLOCK.captures(&rest).ok().flatten().filter(|m| {
+        m.get(1).is_some() || m.get(3).is_some() || m.get(4).is_some() || LEAD_AT.is_match(&rest)
+    }) {
+        let hour: u32 = m[2].parse().unwrap_or(99);
+        let minute: u32 = m.get(3).map_or(0, |x| x.as_str().parse().unwrap_or(99));
+        let half = m.get(4).and_then(|x| x.as_str().chars().next()).map(|c| c.to_ascii_lowercase());
+        if hour > 23 || minute > 59 || (half.is_some() && !(1..=12).contains(&hour)) {
+            return Err(format!("I can't read \"{}\" as a time. {REMIND_USAGE}", m[0].trim()));
+        }
+        let hours: Vec<u32> = match half {
+            Some(h) => vec![hour % 12 + if h == 'p' { 12 } else { 0 }],
+            None if (1..=12).contains(&hour) => vec![hour % 12, hour % 12 + 12],
+            None => vec![hour],
+        };
+        let tomorrow = m.get(1).is_some_and(|d| d.as_str().eq_ignore_ascii_case("tomorrow"));
+        let from = if tomorrow { local_at(now, 0, 0, true) } else { now };
+        due = hours
+            .iter()
+            .map(|&h| {
+                let at = local_at(from, h, minute, false);
+                if at > from || (tomorrow && at == from) { at } else { at + DAY_MS }
+            })
+            .fold(f64::INFINITY, f64::min);
+        let end = m.get(0).unwrap().end();
+        rest = rest[end..].to_string();
+    } else if let Ok(Some(m)) = BARE_MINUTES.captures(&rest) {
+        due = now + m[1].parse::<f64>().unwrap_or(0.0) * 60e3; // a bare number is minutes
+        let end = m.get(0).unwrap().end();
+        rest = rest[end..].to_string();
+    } else {
+        return Err(REMIND_USAGE.to_string());
+    }
+    let text = LEAD_TO.replace(&rest, "").trim().to_string();
+    if text.is_empty() {
+        return Err(format!("What should I remind you of? {REMIND_USAGE}"));
+    }
+    if due - now < 1e3 {
+        return Err("That is no time at all. Give me at least a second.".into());
+    }
+    if due - now > 366.0 * DAY_MS {
+        return Err("That is more than a year away, which is further than I keep reminders.".into());
+    }
+    Ok((due, text[..prefix_u16(&text, 1500)].to_string()))
+}
+
+/// A moment as Discord shows it in the reader's own time zone, with how far off it is.
+pub fn stamp(ms: f64) -> String {
+    let s = (ms / 1000.0).round() as i64;
+    format!("<t:{s}:f> (<t:{s}:R>)")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn short_text_is_one_piece() {
+        assert_eq!(pieces("  hello  ", MESSAGE_ROOM), vec!["hello"]);
+        assert!(pieces("   ", MESSAGE_ROOM).is_empty());
+    }
+
+    #[test]
+    fn long_text_is_cut_at_a_paragraph_and_fits() {
+        let text = format!("{}\n\n{}", "a ".repeat(600).trim(), "b ".repeat(600).trim());
+        let out = pieces(&text, MESSAGE_ROOM);
+        assert_eq!(out.len(), 2);
+        assert!(out[0].ends_with('a') && out[1].starts_with('b'));
+        assert!(out.iter().all(|p| u16len(p) <= MESSAGE_ROOM));
+    }
+
+    #[test]
+    fn a_cut_code_block_is_closed_and_reopened() {
+        let text = format!("```py\n{}```", "print('x')\n".repeat(300));
+        let out = pieces(&text, MESSAGE_ROOM);
+        assert!(out.len() > 1);
+        assert!(out[0].ends_with("\n```"));
+        assert!(out[1].starts_with("```py\n"));
+        assert!(out.iter().all(|p| u16len(p) <= MESSAGE_ROOM));
+    }
+
+    #[test]
+    fn an_unbroken_run_is_cut_anywhere() {
+        let out = pieces(&"x".repeat(5000), MESSAGE_ROOM);
+        assert_eq!(out.iter().map(|p| p.len()).sum::<usize>(), 5000);
+        assert!(out.iter().all(|p| u16len(p) <= MESSAGE_ROOM));
+    }
+
+    #[test]
+    fn commands_are_recognised() {
+        assert_eq!(command_in("!stock NVDA 1M"), Some(("market", "NVDA 1M".to_string())));
+        assert_eq!(command_in("!HELP"), Some(("help", String::new())));
+        assert_eq!(command_in("!nonsense x"), None);
+        assert_eq!(command_in("hello !help"), None);
+        assert_eq!(command_in("!remind 20m a\nb"), Some(("remind", "20m a\nb".to_string())));
+    }
+
+    #[test]
+    fn lookup_arguments() {
+        assert_eq!(lookup_words("market", "NVDA 1M"), Ok(vec!["NVDA".into(), "1M".into()]));
+        assert!(lookup_words("market", "a b c").is_err());
+        assert_eq!(lookup_words("whois", "<example.com>"), Ok(vec!["example.com".into()]));
+        assert_eq!(lookup_words("calendar", "week"), Ok(vec!["7".into()]));
+        assert_eq!(lookup_words("calendar", "99"), Ok(vec!["60".into()]));
+        assert_eq!(lookup_words("sherlock", "bob GitHub, Reddit"), Ok(vec!["bob".into(), "GitHub, Reddit".into()]));
+        assert_eq!(lookup_words("metadata", "\"C:\\a b.jpg\""), Ok(vec!["C:\\a b.jpg".into()]));
+        assert!(lookup_words("webcam", "now").is_err());
+        assert!(private_lookup("ip", "") && !private_lookup("ip", "8.8.8.8"));
+    }
+
+    #[test]
+    fn reminders_by_duration() {
+        let now = 1_700_000_000_000f64;
+        assert_eq!(parse_reminder("20m take the pizza out", now), Ok((now + 1200e3, "take the pizza out".into())));
+        assert_eq!(parse_reminder("me in 1h30m to call mom", now), Ok((now + 5400e3, "call mom".into())));
+        assert_eq!(parse_reminder("1 hour and 5 minutes, stretch", now), Ok((now + 3900e3, "stretch".into())));
+        assert_eq!(parse_reminder("15 check the oven", now), Ok((now + 900e3, "check the oven".into())));
+        assert!(parse_reminder("20m", now).is_err());
+        assert!(parse_reminder("soon do it", now).is_err());
+        assert!(parse_reminder("400d too far", now).is_err());
+    }
+
+    #[test]
+    fn reminders_by_clock() {
+        let now = Local.with_ymd_and_hms(2026, 6, 10, 10, 0, 0).unwrap().timestamp_millis() as f64;
+        let at = |d: u32, h: u32, m: u32| Local.with_ymd_and_hms(2026, 6, d, h, m, 0).unwrap().timestamp_millis() as f64;
+        assert_eq!(parse_reminder("6:30pm leave for dinner", now), Ok((at(10, 18, 30), "leave for dinner".into())));
+        assert_eq!(parse_reminder("tomorrow 9am dentist", now), Ok((at(11, 9, 0), "dentist".into())));
+        assert_eq!(parse_reminder("at 11 I have an interview", now), Ok((at(10, 11, 0), "I have an interview".into())));
+        assert_eq!(parse_reminder("at 9 walk", now), Ok((at(10, 21, 0), "walk".into())));
+        assert_eq!(parse_reminder("9:15am standup", now), Ok((at(11, 9, 15), "standup".into())));
+        assert!(parse_reminder("25:00 nothing", now).is_err());
+    }
+
+    #[test]
+    fn image_settings_need_a_description() {
+        assert_eq!(image_words("wide hd a street"), ("landscape".into(), "high".into(), "a street".into()));
+        assert_eq!(image_words("square"), ("auto".into(), "-".into(), "square".into()));
+    }
+
+    #[test]
+    fn answers() {
+        assert_eq!(yes_or_no("Go ahead!"), Some(true));
+        assert_eq!(yes_or_no("dont"), Some(false));
+        assert_eq!(yes_or_no("yes please"), None);
+    }
+}

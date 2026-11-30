@@ -11,6 +11,7 @@
 // She can also be touched with the mouse (pat, boop, poke, tug). Her body
 // reacts here at once, and Avatar.onTouch(kind) tells app.js so she can speak.
 const Avatar = (() => {
+  const DEFAULT_MODEL = 'model/hiyori/Hiyori.model3.json';
   // ------------------------------------------------------------- face ----
   const FACE = {
     neutral:   { ParamMouthForm: 0.4 },
@@ -41,19 +42,19 @@ const Avatar = (() => {
   // Angles are degrees added to the idle motion. EyeX/EyeY (-1..1) take over
   // her gaze from the mouse when present. x/y are fractions of the stage and
   // zoom is a fraction of her size, so she can lean in, slide and hop.
-  // The last five reach into her face, each 0..1: CloseL/CloseR shut an eye,
-  // Smile curves her eyes and mouth, Cheek blushes, Mouth holds her mouth open.
+  // CloseL/CloseR, Smile, Cheek and Mouth drive the face from 0 to 1.
+  // Ears and TailCurl add to the fox rig's underlying motion.
   const KEYS = ['AngleX', 'AngleY', 'AngleZ', 'BodyX', 'BodyY', 'BodyZ', 'Arms', 'ArmL', 'ArmR', 'EyeX', 'EyeY',
-    'x', 'y', 'zoom', 'CloseL', 'CloseR', 'Smile', 'Cheek', 'Mouth'];
+    'x', 'y', 'zoom', 'CloseL', 'CloseR', 'Smile', 'Cheek', 'Mouth', 'Ears', 'TailCurl'];
   const MOOD = {            // how each emotion carries the head and body
-    neutral: {}, happy: { AngleY: 4 }, smug: { AngleZ: 8, AngleY: 5, BodyZ: 3 },
-    angry: { AngleY: -6, BodyY: 5, zoom: 0.03 }, sad: { AngleY: -12, AngleZ: -4, BodyY: -4, EyeY: -0.5, EyeX: 0 },
-    surprised: { AngleY: 6, zoom: -0.02 }, thinking: { AngleZ: -7 },
+    neutral: {}, happy: { AngleY: 4, Ears: 0.35, TailCurl: 0.4 }, smug: { AngleZ: 8, AngleY: 5, BodyZ: 3, TailCurl: 0.5 },
+    angry: { AngleY: -6, BodyY: 5, zoom: 0.03, Ears: -0.65 }, sad: { AngleY: -12, AngleZ: -4, BodyY: -4, EyeY: -0.5, EyeX: 0, Ears: -0.75, TailCurl: -0.45 },
+    surprised: { AngleY: 6, zoom: -0.02, Ears: 0.9 }, thinking: { AngleZ: -7 },
   };
   const POSE = {
     idle:      (t) => ({ x: 0.012 * Math.sin(t * 0.17) }),
     watching:  ()  => ({ AngleY: -9, EyeX: 0, EyeY: -0.6, BodyY: 3 }),                               // watching you type
-    listening: (t) => ({ AngleZ: 6 + 2 * Math.sin(t * 1.3), AngleY: 3, BodyY: 6, EyeX: 0, EyeY: 0, zoom: 0.07 }),
+    listening: (t) => ({ AngleZ: 6 + 2 * Math.sin(t * 1.3), AngleY: 3, BodyY: 6, EyeX: 0, EyeY: 0, zoom: 0.07, Ears: 0.48 }),
     thinking:  (t) => ({ AngleX: -12, AngleY: 12, AngleZ: 5 * Math.sin(t * 1.1), BodyZ: 2 * Math.sin(t * 0.8), EyeX: -0.6, EyeY: 0.7 }),
     working:   (t) => ({                                                                             // head down, hands busy
       AngleY: -14, AngleX: 5 * Math.sin(t * 1.3), BodyY: -3, EyeX: 0.5 * Math.sin(t * 1.3), EyeY: -0.8,
@@ -66,13 +67,13 @@ const Avatar = (() => {
     }),
     drowsy:    (t) => {                                                                              // nodding off: sinks, then jerks back up
       const sink = ((t * 0.2) % 1) ** 2;
-      return { AngleY: -3 - 17 * sink, AngleZ: 5 * sink, BodyY: -4 * sink, CloseL: 0.4 + 0.6 * sink, CloseR: 0.4 + 0.6 * sink, EyeX: 0, EyeY: -0.4 };
+      return { AngleY: -3 - 17 * sink, AngleZ: 5 * sink, BodyY: -4 * sink, CloseL: 0.4 + 0.6 * sink, CloseR: 0.4 + 0.6 * sink, EyeX: 0, EyeY: -0.4, Ears: -0.35 - 0.3 * sink };
     },
     sleeping:  (t) => {                                                                              // head down, breathing slowly
       const breath = Math.sin(t * 1.1);
       return {
         AngleX: 7, AngleY: -21 + 1.5 * breath, AngleZ: 10, BodyY: -5 + 1.5 * breath, BodyZ: 2,
-        CloseL: 1, CloseR: 1, Mouth: 0.1 + 0.05 * breath, EyeX: 0, EyeY: -0.6, y: 0.012 - 0.004 * breath,
+        CloseL: 1, CloseR: 1, Mouth: 0.1 + 0.05 * breath, EyeX: 0, EyeY: -0.6, y: 0.012 - 0.004 * breath, Ears: -0.7, TailCurl: 0.6,
       };
     },
   };
@@ -80,9 +81,11 @@ const Avatar = (() => {
   let gaze = 0;             // 0 = eyes follow the mouse, 1 = eyes follow the pose
 
   // --------------------------------------------------------- gestures ----
-  // Motion files bundled with the rig, as [group, index]. Specific to Hiyori;
-  // a rig without them just skips those gestures.
-  const MOTIONS = { wave: ['Idle', 6], cheer: ['Idle', 5], shy: ['Idle', 7], tap: ['TapBody', 0] };
+  // Older rigs bundle the three gestures in their Idle group.
+  const MOTIONS = {
+    wave: [['Wave', 0], ['Idle', 6]], cheer: [['Cheer', 0], ['Idle', 5]],
+    shy: [['Shy', 0], ['Idle', 7]], tap: [['TapBody', 0]],
+  };
   const impulses = [];
   const impulse = (seconds, shape) => impulses.push({ start: performance.now(), ms: seconds * 1000, shape });
   const swing = (p, cycles) => Math.sin(p * Math.PI * 2 * cycles) * (1 - p);
@@ -111,12 +114,38 @@ const Avatar = (() => {
       const blink = Math.abs(Math.sin(p * Math.PI * 2)) * (1 - p);
       return { y: -0.02 * arc(Math.min(1, p * 3)), AngleY: 8 * arc(p), AngleX: 9 * swing(p, 2), CloseL: blink, CloseR: blink };
     }),
+    // Heard as well as seen: her voice makes the sound (SOUNDS in app/voice.py).
+    laugh:  () => impulse(2.1, (p) => {                    // head back, eyes shut, shaking with it
+      const on = hold(p, 0.1, 0.3), ha = Math.abs(Math.sin(p * Math.PI * 9));
+      return {
+        Smile: on, Cheek: 0.8 * on, CloseL: on, CloseR: on, Mouth: (0.35 + 0.5 * ha) * on, AngleY: (9 + 4 * ha) * on,
+        AngleZ: 5 * Math.sin(p * Math.PI * 3) * on, BodyY: (2 + 3 * ha) * on, y: -0.012 * ha * on, Arms: 2 * ha * on, Ears: 0.4 * on, TailCurl: 0.5 * on,
+      };
+    }),
+    giggle: () => impulse(1.5, (p) => {                    // ducks her head and shakes a little
+      const on = hold(p, 0.15, 0.3), hee = Math.abs(Math.sin(p * Math.PI * 8));
+      return {
+        Smile: on, Cheek: on, CloseL: 0.9 * on, CloseR: 0.9 * on, Mouth: (0.12 + 0.22 * hee) * on, AngleY: (-7 + 2 * hee) * on,
+        AngleZ: 8 * on, BodyZ: 2.5 * on, y: -0.005 * hee * on, Ears: 0.25 * on,
+      };
+    }),
+    sigh:   () => impulse(2.3, (p) => {                    // breathes in, then sinks as it goes out
+      const up = arc(Math.min(1, p / 0.35)), out = p < 0.3 ? 0 : arc((p - 0.3) / 0.7);
+      return {
+        AngleY: 5 * up - 11 * out, BodyY: 4 * up - 5 * out, y: -0.008 * up + 0.014 * out, AngleZ: -4 * out,
+        Mouth: 0.1 * up + 0.28 * out, CloseL: 0.6 * out, CloseR: 0.6 * out, Ears: -0.5 * out, TailCurl: -0.3 * out,
+      };
+    }),
+    gasp:   () => impulse(1.1, (p) => {                    // starts back with her mouth open
+      const on = hold(p, 0.08, 0.45);
+      return { Mouth: 0.75 * on, zoom: -0.045 * on, y: -0.018 * arc(Math.min(1, p * 2.5)), AngleY: 8 * on, BodyY: -3 * on, Arms: 2 * on, Ears: 0.8 * on };
+    }),
     wave:   () => playMotion('wave'),
     cheer:  () => { playMotion('cheer'); GESTURES.bounce(); },
     shy:    () => playMotion('shy'),
     // Being touched. side is -1 for the left of the screen, 1 for the right.
-    pat:    () => impulse(0.55, (p) => ({ AngleY: -11 * arc(p), BodyY: -3 * arc(p), y: 0.01 * arc(p) })),
-    boop:   () => impulse(0.7, (p) => ({ AngleY: 9 * arc(p), zoom: -0.035 * arc(p), AngleX: 5 * swing(p, 3) })),
+    pat:    () => impulse(0.55, (p) => ({ AngleY: -11 * arc(p), BodyY: -3 * arc(p), y: 0.01 * arc(p), Ears: -0.5 * arc(p), TailCurl: 0.4 * arc(p) })),
+    boop:   () => impulse(0.7, (p) => ({ AngleY: 9 * arc(p), zoom: -0.035 * arc(p), AngleX: 5 * swing(p, 3), Ears: 0.75 * arc(p) })),
     nudge:  (side = 1) => impulse(0.8, (p) => ({ AngleZ: -11 * side * arc(p), AngleX: -9 * side * arc(p), BodyX: -3 * side * arc(p), x: -0.008 * side * arc(p) })),   // pushed away from a poke
     tug:    (side = 1) => impulse(0.9, (p) => ({ AngleZ: 13 * side * swing(p, 1.5), BodyZ: 4 * side * swing(p, 1.5), x: 0.01 * side * arc(p) })),                     // pulled toward a tug
     poke:   () => { playMotion('tap'); GESTURES.flinch(); },
@@ -142,10 +171,14 @@ const Avatar = (() => {
   let preview = null;       // set by the ?emotion / ?activity / ?gesture preview links
   let doing = 'idle';       // the activity she was in last frame
   let idleGroup = null;     // the rig's idle motions, set aside while she rests
+  let foxRig = false;
+  let pixi = null, drawing = true;   // drawing: false while she is out of sight (see setVisible)
+  let fitter = null, healing = null; // what watches the stage's size; the timer of a rebuild that is due
 
   function playMotion(name) {
-    const [group, index] = MOTIONS[name] || [];
-    if (model && group) model.motion(group, index, PIXI.live2d.MotionPriority.FORCE);
+    const clips = model?.internalModel.motionManager.definitions;
+    const motion = MOTIONS[name].find(([group, index]) => clips?.[group]?.[index]);
+    if (motion) model.motion(...motion, PIXI.live2d.MotionPriority.FORCE);
   }
 
   // Which parts of the drawing are her head, nose and loose hair. Found by the
@@ -161,7 +194,7 @@ const Avatar = (() => {
     const width = head.length ? box(head).w : 0;
     // Hair she can be tugged by: the narrow hanging pieces, not the mass behind her head.
     const hair = pick('PartHairSide', 'PartHairBack').filter((i) => box([i]).w < width * 0.6);
-    return { head, nose: pick('PartNose'), hair, body: pick('PartBody', 'PartNeck', 'PartArmA', 'PartArmB') };
+    return { head, ears: pick('PartFoxEars'), nose: pick('PartNose'), hair, body: pick('PartBody', 'PartNeck', 'PartArmA', 'PartArmB', 'PartFoxTail') };
   }
 
   function onMesh(i, p) {                 // is the point on this drawable, not just in its bounds?
@@ -200,6 +233,7 @@ const Avatar = (() => {
       const head = box(zones.head);
       const dx = (p.x - head.cx) / (head.w / 2), v = (p.y - head.y0) / head.h;
       const zone = (name) => ({ name, side: dx < 0 ? -1 : 1, dx, size: head.w * model.scale.x });
+      if (zones.ears.some((i) => onMesh(i, p)) && v < 0.3) return zone('pat');
       if (Math.abs(dx) <= 1 && v > -0.08 && v < 0.97) {
         if (v < 0.45) return zone('pat');                         // hair and forehead, above her eyes
         const nose = zones.nose.length && box(zones.nose);
@@ -373,6 +407,13 @@ const Avatar = (() => {
       core.setParameterValueById('ParamMouthForm', face.ParamMouthForm + (1 - face.ParamMouthForm) * smile);
     }
     if (cheek > 0.01) core.setParameterValueById('ParamCheek', Math.max(face.ParamCheek, cheek));
+    if (foxRig) {
+      const ears = out.Ears - 0.5 * pet.level;
+      core.addParameterValueById('ParamEarL', ears - 0.26 * unit(face.winkL + out.CloseL));
+      core.addParameterValueById('ParamEarR', ears - 0.26 * unit(face.winkR + out.CloseR));
+      core.addParameterValueById('ParamTailCurl', out.TailCurl + 0.4 * pet.level);
+      core.addParameterValueById('ParamTailSway', 0.55 * pet.level * Math.sin(t * 6));
+    }
     if (gaze > 0.01) {
       for (const [id, v] of [['ParamEyeBallX', out.EyeX], ['ParamEyeBallY', out.EyeY]]) {
         const mouse = core.getParameterValueById(id);
@@ -383,8 +424,30 @@ const Avatar = (() => {
     // Move the whole character: zoom around her face, slide and hop.
     const scale = base.scale * (1 + out.zoom);
     model.scale.set(scale);
-    model.x = (stage.clientWidth - base.width * scale) / 2 + out.x * stage.clientWidth;
+    model.x = (stage.clientWidth - base.width * scale) / 2 + base.x + out.x * stage.clientWidth;
     model.y = base.y + out.y * stage.clientHeight - out.zoom * base.height * base.scale * 0.22;
+  }
+
+  const RETRY_MS = [2000, 5000, 10000, 30000];   // waits between attempts; the last one repeats
+  const CONTEXT_WAIT_MS = 6000, LOAD_WAIT_MS = 45000;
+
+  function run() {
+    for (const ticker of [pixi.ticker, PIXI.Ticker.shared]) { if (drawing) ticker.start(); else ticker.stop(); }
+  }
+
+  // Clear away what is left of her before building her again. The canvas is replaced:
+  // one whose context was lost or given up cannot be drawn on again.
+  function discard() {
+    fitter?.disconnect();
+    try { model?.destroy(); } catch { /* half built */ }
+    try { pixi?.destroy(false, { children: true, texture: true, baseTexture: true }); } catch { /* half built */ }
+    PIXI.utils.clearTextureCache();         // a picture that failed is remembered as failed otherwise
+    model = pixi = fitter = zones = press = null;
+    doing = 'idle';
+    const old = document.getElementById('avatar');
+    const fresh = old.cloneNode(false);
+    fresh.removeAttribute('width'); fresh.removeAttribute('height'); fresh.removeAttribute('style');
+    old.replaceWith(fresh);
   }
 
   const api = {
@@ -404,23 +467,78 @@ const Avatar = (() => {
       if (model && GESTURES[name]) GESTURES[name]();
     },
 
+    // Inside the Market Wall she is usually hidden behind the charts. Nothing is drawn or animated
+    // while she cannot be seen: her page was redrawing her 60 times a second there, around the clock.
+    // Pixi's own ticker draws; the shared one moves the Live2D rig. Both pick up where they were.
+    setVisible(shown) {
+      if (shown === drawing) return;
+      drawing = shown;
+      if (pixi) run();
+    },
+
+    // Keeps her on stage. One file that did not arrive (the server restarting, say) or a graphics
+    // context the browser took away used to leave the room empty until the page was reloaded by
+    // hand. Now she is built again, on a fresh canvas, until she is there. onProblem(text, tries)
+    // hears of each failure and onBack(tries) of her return.
+    async keep(url, onProblem = () => {}, onBack = () => {}) {
+      let tries = 0;
+      const again = (why) => {
+        if (healing) return;
+        onProblem(why, ++tries);
+        healing = setTimeout(attempt, RETRY_MS[Math.min(tries, RETRY_MS.length) - 1]);
+      };
+      const attempt = async () => {
+        healing = null;
+        try {
+          if (tries) discard();
+          let late;
+          const loading = api.load(url);
+          loading.catch(() => {});          // if it fails after the wait below, that has been dealt with
+          await Promise.race([loading, new Promise((_, no) => { late = setTimeout(() => no(new Error('no answer')), LOAD_WAIT_MS); })])
+            .finally(() => clearTimeout(late));
+        } catch (e) { return again(`could not be loaded: ${e?.message || e}`); }
+        if (tries) onBack(tries);
+        tries = 0;
+        const mine = canvas;
+        // The browser usually gives a lost context back by itself, and then she simply carries on.
+        mine.addEventListener('webglcontextlost', () => setTimeout(() => {
+          if (mine === canvas && pixi?.renderer.gl.isContextLost()) again('lost the graphics context');
+        }, CONTEXT_WAIT_MS));
+      };
+      await attempt();
+    },
+
     async load(url) {
       stage = document.getElementById('stage');
       canvas = document.getElementById('avatar');
-      const pixi = new PIXI.Application({
+      pixi = new PIXI.Application({
         view: canvas, resizeTo: stage, backgroundAlpha: 0, antialias: true,
         autoDensity: true, resolution: Math.min(window.devicePixelRatio || 1, 2),
       });
-      model = await PIXI.live2d.Live2DModel.from(url);
+      const source = url || DEFAULT_MODEL;
+      const mine = pixi;
+      const loaded = await PIXI.live2d.Live2DModel.from(source);
+      if (mine !== pixi) { loaded.destroy(); throw new Error('given up on'); }   // keep() has started over
+      model = loaded;
+      const parameters = model.internalModel.coreModel.getModel().parameters.ids;
+      foxRig = ['ParamEarL', 'ParamEarR', 'ParamTailCurl', 'ParamTailSway'].every((id) => parameters.includes(id));
       pixi.stage.addChild(model);
       const { width, height } = model;      // natural size before scaling
       const fit = () => {
         // Frame her from the waist up, shrinking to fit a narrow window.
-        const scale = Math.min(stage.clientHeight * 1.9 / height, stage.clientWidth * 1.3 / width);
-        base = { scale, width, height, y: -stage.clientHeight * 0.03 };
+        const byHeight = stage.clientHeight * 1.9 / height;
+        const byWidth = stage.clientWidth * (foxRig ? 1.17 : 1.3) / width;
+        // Make room for her tail on the right and her ear tips above on portrait stages.
+        const narrow = foxRig && byHeight > 0 ? Math.max(0, 1 - byWidth / byHeight) : 0;
+        base = {
+          scale: Math.min(byHeight, byWidth), width, height,
+          x: -stage.clientWidth * 0.23 * narrow, y: stage.clientHeight * (0.075 * narrow - 0.03),
+        };
       };
       fit();
-      new ResizeObserver(fit).observe(stage);
+      fitter = new ResizeObserver(fit);
+      fitter.observe(stage);
+      run();                                // she may have gone out of sight while she loaded
       model.internalModel.on('beforeModelUpdate', update);
       canvas.addEventListener('pointermove', onPointerMove);
       canvas.addEventListener('pointerdown', onPointerDown);

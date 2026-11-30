@@ -7,9 +7,8 @@ The bridge runs this once per command, with Nova's own Python:
 SHAPE is auto, square, portrait or landscape; QUALITY is low, medium, high or
 "-" for the usual one. It prints one line of JSON: {"path": "..."} for the
 file that was made, or {"error": "..."} with a plain reason. The work, the
-API key and the error wording are all in plugins/image_gen.py, the same code
-Nova's generate_image tool runs; the key never passes through the bridge."""
-import importlib.util
+subscription-only generation and error wording are in plugins/image_gen.py,
+the same code Nova's generate_image tool runs. There is no image API key."""
 import json
 import sys
 from pathlib import Path
@@ -22,17 +21,16 @@ def main(args):
     if len(args) < 3:
         return {"error": "Say what the picture should show."}
     try:
-        spec = importlib.util.spec_from_file_location("nova_plugin_image_gen", ROOT / "plugins" / "image_gen.py")
-        module = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(module)
+        from app import tools, toolkit
+        provider = toolkit.registry['generate_image'].handler.__globals__
         try:
-            cfg = json.loads((ROOT / "config.json").read_text(encoding="utf-8"))
+            cfg = json.loads((ROOT / "config.json").read_text(encoding="utf-8-sig"))
         except (OSError, ValueError):
             cfg = {}
         quality = "" if args[1] == "-" else args[1]
         try:
-            return {"path": str(module.create(" ".join(args[2:]), args[0], quality, cfg))}
-        except module.ImageError as e:
+            return {"path": str(provider['create'](" ".join(args[2:]), args[0], quality, cfg))}
+        except provider['ImageError'] as e:
             return {"error": str(e)}
     except Exception as e:  # never a traceback, and never the exception's own text
         return {"error": f"The picture could not be made ({type(e).__name__})."}

@@ -1,6 +1,8 @@
 @echo off
 rem Starts Nova's Discord bridge (optional; Nova herself must already be running).
-rem Its packages, log and settings file live in %LOCALAPPDATA%\waifu, outside
+rem The bridge is nova-bridge.exe, a Rust program built from src\ by build.bat;
+rem it starts bridge.mjs (Node) only for the length of a call. Its program,
+rem packages, log and settings file live in %LOCALAPPDATA%\waifu, outside
 rem OneDrive and outside the repository.  run.bat --selftest  films a test clip
 rem without signing in to Discord.
 setlocal
@@ -48,5 +50,16 @@ if not exist "%HOME_DIR%\discord.env" (
     notepad "%HOME_DIR%\discord.env"
     exit /b 0
 )
+rem The program itself: built once here, and again by build.bat after an edit.
+if not exist "%DEPS%\nova-bridge.exe" call "%~dp0build.bat"
+if not exist "%DEPS%\nova-bridge.exe" goto node
+set "NOVA_DISCORD_DIR=%~dp0."
+"%DEPS%\nova-bridge.exe" %*
+if errorlevel 1 pause
+exit /b
+
+:node
+rem No Rust on this PC: bridge.mjs on its own is still the whole bridge.
+echo Running the bridge with Node alone (install Rust and run build.bat for the lighter one).
 node "%~dp0bridge.mjs" %*
 if errorlevel 1 pause

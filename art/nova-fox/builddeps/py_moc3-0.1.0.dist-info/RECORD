@@ -1,0 +1,14 @@
+../../bin/moc3.exe,sha256=cAHR6jV13WSfVPs9T9owd5WOAhw9O7py9vIoayFagJ0,108356
+moc3/__init__.py,sha256=vISX4TIrTYyxNuI66q__B1sS4Kd2snAwtFhDEMWG5O8,370
+moc3/__main__.py,sha256=wgr1yXjyyIqRPAubj5acZCK6p5zrsZsAkY04hbDKJNw,3822
+moc3/__pycache__/__init__.cpython-313.pyc,,
+moc3/__pycache__/__main__.cpython-313.pyc,,
+moc3/__pycache__/_core.cpython-313.pyc,,
+moc3/_core.py,sha256=yT_np0VUgPz7FT57SQD1ull8d57R-Ek2R-xqaXSh-Cs,32240
+py_moc3-0.1.0.dist-info/INSTALLER,sha256=zuuue4knoyJ-UwPPXg8fezS7VCrXJQrAP7zeNuwvFQg,4
+py_moc3-0.1.0.dist-info/METADATA,sha256=XmA2DSuUBsIz6Hq59W0OPWyKbLejc0LwPl8IcWWrfXQ,3628
+py_moc3-0.1.0.dist-info/RECORD,,
+py_moc3-0.1.0.dist-info/REQUESTED,sha256=47DEQpj8HBSa-_TImW-5JCeuQeRkm5NMpJWZG3hSuFU,0
+py_moc3-0.1.0.dist-info/WHEEL,sha256=QccIxa26bgl1E6uMy58deGWi-0aeIkkangHcxk2kWfw,87
+py_moc3-0.1.0.dist-info/entry_points.txt,sha256=KZV3tA690hReuADuvLEDIy3Tb4UjAKdu7BVAQvNiikI,44
+py_moc3-0.1.0.dist-info/licenses/LICENSE,sha256=CkV-m9xv-3zM328vvxpderGaY1rji7Fmp0yyLEMSq_A,1065

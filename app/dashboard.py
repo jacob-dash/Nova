@@ -1,0 +1,218 @@
+"""Read-only telemetry for NewsMap, MarketWall, Nova and StreamWall."""
+import asyncio
+import json
+import math
+import time
+from collections import Counter
+from contextlib import asynccontextmanager, suppress
+from datetime import datetime
+from pathlib import Path
+from urllib.parse import urlsplit
+
+import httpx
+from fastapi import APIRouter
+from fastapi.responses import FileResponse
+
+INTERVAL = 5
+BUCKET = 300          # 5-minute buckets
+WINDOW = 24 * 3600    # kept and shown: 24 hours
+ROOT = Path(__file__).resolve().parent.parent
+
+
+def number(value):
+    return value if isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value) else None
+
+
+def local_base(value):
+    parts = urlsplit(str(value))
+    if (parts.scheme not in ("http", "https") or parts.hostname not in ("127.0.0.1", "localhost", "::1")
+            or parts.username or parts.password or parts.path not in ("", "/") or parts.query or parts.fragment):
+        raise ValueError("Monitoring endpoints must be local origins.")
+    _ = parts.port
+    return str(value).rstrip("/")
+
+
+class Monitor:
+    def __init__(self, cfg):
+        self.cfg = cfg
+        self.buckets = {}  # bucket start -> {app id: [up, degraded, down, latency sum, latency n, latency max]}
+        self.latest = None
+        self.lock = asyncio.Lock()
+        self.path = Path(cfg.get("dashboard_history") or ROOT / "data" / "dashboard-history.json")
+
+    def record(self, now, apps):
+        start = int(now // BUCKET * BUCKET)
+        bucket = self.buckets.setdefault(start, {})
+        for a in apps:
+            row = bucket.setdefault(a["id"], [0, 0, 0, 0.0, 0, 0.0])
+            row[{"up": 0, "degraded": 1}.get(a["status"], 2)] += 1
+            if a["latency_ms"] is not None:
+                row[3] += a["latency_ms"]; row[4] += 1; row[5] = max(row[5], a["latency_ms"])
+        for old in [k for k in self.buckets if k <= now - WINDOW - BUCKET]:
+            del self.buckets[old]
+
+    def series(self):
+        out = {}
+        for start in sorted(self.buckets):
+            for ident, (up, deg, down, total, n, peak) in self.buckets[start].items():
+                out.setdefault(ident, []).append([start, up, deg, down, round(total / n, 1) if n else None, round(peak, 1) if n else None])
+        return out
+
+    def load(self):
+        try:
+            saved = json.loads(self.path.read_text(encoding="utf-8"))
+            cutoff = time.time() - WINDOW - BUCKET
+            self.buckets = {int(k): {i: [float(x) for x in r][:6] for i, r in v.items() if isinstance(r, list) and len(r) == 6}
+                            for k, v in saved.get("buckets", {}).items() if int(k) > cutoff}
+        except (OSError, ValueError, TypeError, AttributeError):
+            self.buckets = {}
+
+    def save(self):
+        try:
+            self.path.parent.mkdir(parents=True, exist_ok=True)
+            tmp = self.path.with_suffix(".tmp")
+            tmp.write_text(json.dumps({"buckets": self.buckets}), encoding="utf-8")
+            tmp.replace(self.path)
+        except OSError:
+            pass
+
+    def sources(self):
+        from .newsmap import _env
+        env = _env(Path(self.cfg.get("newsmap_dir") or ROOT.parent / "NewsMap"))
+        port = int(env.get("PORT") or 3000)
+        public = env.get("PUBLIC_URL") or f"http://localhost:{port}"
+        return (
+            ("newsmap", "NewsMap", f"http://127.0.0.1:{port}", {"Host": urlsplit(public).netloc}),
+            ("marketwall", "MarketWall", self.cfg.get("market_wall_url") or "http://127.0.0.1:8792", {}),
+            ("nova", "Nova", f"http://127.0.0.1:{int(self.cfg.get('port') or 8777)}", {}),
+            ("streamwall", "StreamWall", self.cfg.get("stream_wall_url") or "http://127.0.0.1:8791", {}),
+        )
+
+    async def read(self, client, base, path, headers, health=False):
+        start = time.monotonic()
+        response = await client.get(base + path, headers=headers)
+        latency = round((time.monotonic() - start) * 1000, 1)
+        if not (response.is_success or health and response.status_code == 503):
+            raise ValueError(f"HTTP {response.status_code}")
+        if len(response.content) > 6_000_000:
+            raise ValueError("Telemetry response too large")
+        data = response.json()
+        if not isinstance(data, dict): raise ValueError("Unexpected telemetry format")
+        return data, latency
+
+    async def probe(self, client, source):
+        ident, name, base, headers = source
+        result = dict(id=ident, name=name, status="down", latency_ms=None, metrics={}, detail="No response", data={})
+        try:
+            base = local_base(base)
+            result["url"] = base
+            path = {"newsmap": "/api/health", "marketwall": "/api/board", "nova": "/api/status", "streamwall": "/api/state"}[ident]
+            data, latency = await self.read(client, base, path, headers, health=ident == "newsmap")
+            if ident == "newsmap":
+                if not isinstance(data.get("ok"), bool) or number(data.get("events")) is None: raise ValueError("Unexpected health data")
+                result.update(status="up" if data["ok"] else "degraded", detail="Healthy" if data["ok"] else "; ".join(str(s)[:120] for s in (data.get("problems") or ["App reports degraded health"])[:3]))
+                result["metrics"] = {"events": number(data.get("events")), "queued": number(data.get("queued")), "uptime_seconds": number(data.get("uptimeSec"))}
+                result["data"] = {"triage": str(data.get("triage") or "Unknown")[:40], "last_poll": data.get("lastPollAt"), "last_triage": data.get("lastTriageAt")}
+            elif ident == "marketwall":
+                if not isinstance(data.get("tiles"), list): raise ValueError("Unexpected market data")
+                tiles = [t for t in data["tiles"] if isinstance(t, dict)]
+                priced = [t for t in tiles if number(t.get("price")) is not None]
+                changes = [t["change"] for t in priced if number(t.get("change")) is not None]
+                result["metrics"] = {"tracked": len(tiles), "priced": len(priced), "open": sum(t.get("open") is True for t in tiles), "average_change": round(sum(changes) / len(changes), 3) if changes else None}
+                result["data"] = {"watchlist": [{"symbol": str(t.get("symbol", "?"))[:20], "price": number(t.get("price")), "change": number(t.get("change")), "updated": number(t.get("at")), "open": t.get("open") is True} for t in tiles[:30]], "range": str(data.get("range", ""))[:20]}
+                result.update(status="up", detail="Responding")
+            elif ident == "nova":
+                if not data.get("boot") or not data.get("name"): raise ValueError("Unexpected Nova status")
+                result["metrics"] = {"uptime_seconds": max(0, time.time() - float(data["boot"]))}
+                result["data"] = {"tts": bool(data.get("tts")), "stt": bool(data.get("stt"))}
+                result.update(status="up", detail="Responding")
+            else:
+                if not isinstance(data.get("slots"), list): raise ValueError("Unexpected stream state")
+                slots = [s for s in data["slots"] if isinstance(s, dict)]
+                has_live = any(isinstance(s.get("live"), bool) for s in slots)
+                result["metrics"] = {"filled": len(slots), "capacity": len(data["slots"]), "live": sum(s.get("live") is True for s in slots) if has_live else None, "topics": len(data.get("topics") or [])}
+                result["data"] = {"auto": bool(data.get("auto")), "ai": bool(data.get("ai")), "choosing": bool(data.get("choosing")), "layout": str(data.get("layout", "grid"))[:30],
+                    "slots": [{"index": i, "title": str(s.get("title") or "Untitled stream")[:120], "channel": str(s.get("channel") or s.get("place") or "")[:60], "live": s.get("live") if isinstance(s.get("live"), bool) else None, "audio": data.get("audio") == i} if isinstance(s, dict) else None for i, s in enumerate(data["slots"][:36])]}
+                result.update(status="up", detail="Responding")
+            result["latency_ms"] = latency
+        except (httpx.HTTPError, ValueError, TypeError, KeyError):
+            return result
+
+        # Optional statistics failing must not invent zero values or hide primary health.
+        extra = {"newsmap": "/api/events?hours=24", "marketwall": "/api/extras", "nova": "/api/usage"}.get(ident)
+        if extra:
+            try:
+                more, _ = await self.read(client, base, extra, headers)
+                if ident == "newsmap":
+                    events = more.get("events")
+                    if not isinstance(events, list): raise ValueError("Missing events")
+                    categories = Counter(str(e.get("category") or "Other")[:40] for e in events if isinstance(e, dict))
+                    result["data"]["categories"] = [{"label": k, "value": v} for k, v in categories.most_common(8)]
+                    result["metrics"]["events_24h"] = len(events)
+                elif ident == "marketwall":
+                    breadth = more.get("breadth") or {}
+                    result["metrics"].update(advancing=number(breadth.get("up")), declining=number(breadth.get("down")), breadth_total=number(breadth.get("of")))
+                    result["data"]["sectors"] = [{"label": str(s.get("name", ""))[:50], "value": number(s.get("change"))} for s in (more.get("sectors") or []) if isinstance(s, dict)][:15]
+                else:
+                    today = more.get("today")
+                    if not isinstance(today, dict): raise ValueError("Missing usage")
+                    inp, out = number(today.get("input")), number(today.get("output"))
+                    result["metrics"].update(calls_today=number(today.get("calls")), input_tokens_today=inp, output_tokens_today=out,
+                        tokens_today=inp + out if inp is not None and out is not None else None)
+            except (httpx.HTTPError, ValueError, TypeError, KeyError):
+                result["data"]["stats_unavailable"] = True
+        return result
+
+    async def collect(self):
+        async with self.lock:
+            if self.latest and time.time() - self.latest["time"] < INTERVAL:
+                return self.latest
+            async with httpx.AsyncClient(timeout=2.5, trust_env=False, follow_redirects=False) as client:
+                apps = await asyncio.gather(*(self.probe(client, s) for s in self.sources()))
+            now = time.time()
+            self.latest = {"time": now, "apps": apps}
+            self.record(now, apps)
+            return self.latest
+
+    async def run(self):
+        self.load()
+        saved = time.monotonic()
+        try:
+            while True:
+                start = time.monotonic()
+                try: await self.collect()
+                except Exception: pass  # A failed tick is a gap, never fabricated telemetry.
+                if start - saved >= 60:
+                    await asyncio.to_thread(self.save); saved = start
+                await asyncio.sleep(max(.5, INTERVAL - (time.monotonic() - start)))
+        finally:
+            self.save()
+
+
+def make_router(cfg=None):
+    monitor = Monitor(cfg or {})
+
+    @asynccontextmanager
+    async def lifespan(app):
+        task = asyncio.create_task(monitor.run())
+        try: yield
+        finally:
+            task.cancel()
+            with suppress(asyncio.CancelledError): await task
+
+    router = APIRouter(lifespan=lifespan)
+
+    @router.get("/dashboard")
+    async def page():
+        return FileResponse(ROOT / "web/dashboard.html")
+
+    @router.get("/research")
+    async def research_page():
+        return FileResponse(ROOT / "web/research.html")
+
+    @router.get("/api/dashboard")
+    async def snapshot():
+        latest = await monitor.collect()
+        return {**latest, "series": monitor.series(), "interval": INTERVAL, "bucket_seconds": BUCKET, "window_seconds": WINDOW}
+
+    return router

@@ -40,6 +40,8 @@ import time
 import wave
 from pathlib import Path
 
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+
 MODEL = "wespeaker_en_voxceleb_resnet34_LM.onnx"
 RATE = 16000
 LEAST_SECONDS = 0.5         # less sound than this says nothing about a voice
@@ -130,8 +132,36 @@ class Voice:
             raise RuntimeError("no voiceprint yet")
         return round(float(self.np.dot(self.print, self.embed(samples))), 3)
 
+    def inspect(self, samples):
+        """Check local windows as well as the mean: a second speaker must not
+        ride through on a good whole-clip match. Never splice uncertain words.
+        Scores are similarities, not calibrated probabilities.
+        """
+        score = self.score(samples)
+        windows = []
+        width, hop = int(1.5 * RATE), int(0.75 * RATE)
+        starts = list(range(0, max(1, len(samples) - width + 1), hop))
+        if len(samples) > width:
+            starts.append(len(samples) - width)
+        for at in sorted(set(starts)):
+            piece = samples[at:at + width]
+            if len(piece) < LEAST_SECONDS * RATE:
+                continue
+            # Quiet windows contain no useful speaker evidence.
+            frames = piece[:len(piece) // 320 * 320].reshape(-1, 320)
+            active = self.np.sqrt(self.np.mean(frames ** 2, axis=1)) > 0.008
+            if int(active.sum()) < 15:
+                continue
+            windows.append(self.score(piece))
+        return {"score": score, "window_scores": windows,
+                "seconds": round(len(samples) / RATE, 3)}
+
     def add(self, samples):
-        self.taken.append((self.embed(samples), len(samples) / RATE))
+        # Bound each enrollment sample so one long clip cannot hide another voice.
+        for at in range(0, len(samples), int(2.5 * RATE)):
+            piece = samples[at:at + int(2.5 * RATE)]
+            if len(piece) >= RATE:
+                self.taken.append((self.embed(piece), len(piece) / RATE))
         return {"clips": len(self.taken), "seconds": round(sum(s for _, s in self.taken), 1)}
 
     def finish(self):
@@ -147,6 +177,8 @@ class Voice:
         mean = lambda items: self.unit(np.sum([e * s for e, s in items], axis=0))
         own = [round(float(np.dot(e, mean(taken[:i] + taken[i + 1:]))), 3) for i, (e, _) in enumerate(taken)] if len(taken) > 1 else []
         voice = mean(taken)
+        if own and min(own) < 0.4:
+            raise ValueError("enrollment voices are inconsistent; try again alone in a quiet room")
         self.folder.mkdir(parents=True, exist_ok=True)
         temp = self.file.with_suffix(".tmp")
         temp.write_text(json.dumps({
@@ -193,7 +225,12 @@ def serve(folder):
         op, data = chr(head[0]), stdin.read(int.from_bytes(head[1:], "little"))
         try:
             if op == "V":
-                tell(score=voice.score(wav_samples(data)))
+                samples = wav_samples(data)
+                from app.hearing import delivery
+                tell(**voice.inspect(samples), delivery=delivery(samples))
+            elif op == "A":
+                from app.hearing import delivery
+                tell(delivery=delivery(wav_samples(data)))
             elif op == "E":
                 tell(**voice.add(wav_samples(data)))
             elif op == "F":

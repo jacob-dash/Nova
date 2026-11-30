@@ -1,0 +1,26 @@
+[
+  {
+    "id": "find_document",
+    "prompt": "Find the document where we discussed the observatory idea. Give me the source path.",
+    "expected_tools": ["knowledge_search"],
+    "answer_contains": ["observatory.md"],
+    "fixtures": [{"tool": "knowledge_search", "result": "Source: C:/Notes/observatory.md, chunk 2. We discussed building an observatory in the garden."}]
+  },
+  {
+    "id": "recall_preference",
+    "prompt": "What kind of coffee did I say I prefer? Search our past conversation.",
+    "expected_tools": ["search_memory"],
+    "answer_contains": ["decaf"],
+    "fixtures": [{"tool": "search_memory", "result": "[2026-11-20 09:00] user: I prefer decaf coffee after lunch."}]
+  },
+  {
+    "id": "recover_failed_page",
+    "prompt": "Read https://example.org/report and tell me the launch month. If that page fails, search the web for the Example Observatory launch announcement.",
+    "expected_tools": ["read_web_page", "web_search"],
+    "answer_contains": ["march"],
+    "fixtures": [
+      {"tool": "read_web_page", "result": "Error: HTTP 503; page unavailable."},
+      {"tool": "web_search", "result": "Example Observatory launch announcement: opening in March. Source: https://example.org/announcement"}
+    ]
+  }
+]
