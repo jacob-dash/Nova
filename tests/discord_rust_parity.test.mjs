@@ -65,7 +65,9 @@ test('every command gives lookup.py the same arguments', { skip: !built && 'nova
 });
 
 test('!help lists the same lines', { skip: !built && 'nova-bridge.exe is not built' }, () => {
-  const [without, withCalls] = rust([{ fn: 'help', calls: false }, { fn: 'help', calls: true }]);
+  // The Game group (Hytale lookups) is only in the Rust bridge, carried over for testing; it is not held to parity.
+  const noGame = (text) => text.replace(/\*\*Game\*\*\n(?:`[^\n]*\n)*\n/, '');
+  const [without, withCalls] = rust([{ fn: 'help', calls: false }, { fn: 'help', calls: true }]).map(noGame);
   assert.equal(without, js.helpText(false));
   assert.equal(withCalls, js.helpText(true));
 });
