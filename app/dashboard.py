@@ -1,7 +1,8 @@
-"""Read-only telemetry for NewsMap, MarketWall, Nova and StreamWall."""
+"""Read-only telemetry for NewsMap, MarketWall, Nova, StreamWall and the game link."""
 import asyncio
 import json
 import math
+import os
 import time
 from collections import Counter
 from contextlib import asynccontextmanager, suppress
@@ -163,12 +164,103 @@ class Monitor:
                 result["data"]["stats_unavailable"] = True
         return result
 
+    def game_folder(self):
+        """The game companion's control folder: game_link in the config, else DISCORD_GAME_LINK
+        from the Discord bridge's settings. None when neither is set."""
+        folder = str(self.cfg.get("game_link") or "").strip()
+        if not folder:
+            env = Path(self.cfg.get("discord_env") or Path(os.environ.get("LOCALAPPDATA", "")) / "waifu" / "discord.env")
+            try:
+                for line in env.read_text(encoding="utf-8-sig", errors="replace").splitlines():
+                    key, _, value = line.partition("=")
+                    if key.strip() == "DISCORD_GAME_LINK":
+                        folder = value.strip().strip("\"'")
+            except OSError:
+                pass
+        return Path(folder) if folder else None
+
+    async def ask_game(self, port, token, commands):
+        """Each command's answer (its JSON object) from one game companion instance, over the
+        loopback address; None when it does not answer as expected."""
+        reader, writer = await asyncio.wait_for(asyncio.open_connection("127.0.0.1", port), 2)
+        try:
+            async def line():
+                raw = await asyncio.wait_for(reader.readline(), 2.5)
+                if not raw:
+                    raise ValueError("closed")
+                return json.loads(raw)
+            writer.write(f"HELLO {token}\n".encode())
+            await writer.drain()
+            if (await line()).get("hello") != "ok":
+                return None
+            answers = []
+            for command in commands:
+                writer.write(f"{command}\n".encode())
+                await writer.drain()
+                while True:
+                    answer = await line()
+                    if answer.get("end") is True:
+                        answers.append(answer)
+                        break
+            return answers
+        finally:
+            writer.close()
+            with suppress(Exception):
+                await writer.wait_closed()
+
+    async def game(self):
+        """The game link: whether the companion runs and how its connection is. Never which
+        server it is on."""
+        result = dict(id="hytale", name="Hytale", status="down", latency_ms=None, metrics={}, detail="Not running", data={})
+        folder = self.game_folder()
+        if folder is None:
+            result["detail"] = "Not set up (game_link)"
+            return result
+        found = []
+        try:
+            for entry in folder.glob("*.json"):
+                with suppress(OSError, ValueError, TypeError, KeyError):
+                    about = json.loads(entry.read_text(encoding="utf-8"))
+                    found.append((int(about.get("started") or 0), int(about["port"]), str(about["token"])))
+        except OSError:
+            return result
+        for _, port, token in sorted(found, reverse=True):
+            start = time.monotonic()
+            try:
+                answers = await self.ask_game(port, token, ["sessions", "bridge online"])
+            except (OSError, ValueError, asyncio.TimeoutError):
+                continue
+            if not answers:
+                continue
+            latency = round((time.monotonic() - start) * 1000, 1)
+            sessions = [s for s in (answers[0].get("sessions") or []) if isinstance(s, dict)]
+            best = next((s for s in sessions if s.get("phase") == "PLAYING"), sessions[0] if sessions else None)
+            online = None
+            lines = answers[1].get("lines") or []
+            if lines and isinstance(lines[0], str):
+                head = lines[0].split(" ", 1)[0]
+                online = int(head) if head.isdigit() else 0 if lines[0].startswith("Nobody") else None
+            health = best.get("health") if best else None
+            result.update(latency_ms=latency, data={"sessions": len(sessions)})
+            result["metrics"] = {
+                "mode": {"game": "in game", "kept": "kept", "headless": "headless"}.get(best.get("mode"), "-") if best else "-",
+                "online": online,
+                "connected_seconds": number(best.get("seconds")) if best else None,
+                "health_pct": round(health[0] / health[1] * 100) if isinstance(health, list) and len(health) == 2 and number(health[1]) else None,
+            }
+            if best and best.get("phase") == "PLAYING":
+                result.update(status="up", detail="Connected")
+            else:
+                result.update(status="degraded", detail="Running, not on a server" if not sessions else "Joining")
+            return result
+        return result
+
     async def collect(self):
         async with self.lock:
             if self.latest and time.time() - self.latest["time"] < INTERVAL:
                 return self.latest
             async with httpx.AsyncClient(timeout=2.5, trust_env=False, follow_redirects=False) as client:
-                apps = await asyncio.gather(*(self.probe(client, s) for s in self.sources()))
+                apps = await asyncio.gather(*(self.probe(client, s) for s in self.sources()), self.game())
             now = time.time()
             self.latest = {"time": now, "apps": apps}
             self.record(now, apps)

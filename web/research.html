@@ -22,7 +22,7 @@
         <label>Type<select name="target_type"><option>domain</option><option>ip</option><option>url</option><option>hash</option><option>username</option><option>email</option><option>records</option></select></label>
         <label>Sources<input name="providers" placeholder="Automatic, or comma-separated providers"></label>
         <label>CSS selector for webpage source<input name="selector" maxlength="200" placeholder="Optional, e.g. #pricing"></label>
-        <p class="muted">Runs in the background and saves source results. Email searches send the address to Have I Been Pwned. SpiderFoot uses only configured passive modules.</p>
+        <p class="muted">Runs in the background and saves source results. Email searches send the address to Have I Been Pwned; the intelx source sends the target to Intelligence X. SpiderFoot uses only configured passive modules.</p>
         <button>Start research</button>
       </form></details>
       <details><summary>Add evidence, a note or a question</summary><form id="add-item">
@@ -36,7 +36,7 @@
       </form></details>
       <details><summary>Watch for changes</summary><form id="add-watch">
         <label>Target<input name="target" required maxlength="2048"></label><label>Type<select name="target_type"><option>domain</option><option>ip</option><option>url</option><option>hash</option><option>email</option><option>records</option></select></label>
-        <label>Source<select name="provider"><option>subdomains</option><option>virustotal</option><option>urlscan</option><option>internetdb</option><option>hibp</option><option>records</option><option value="webpage">Webpage text</option></select></label>
+        <label>Source<select name="provider"><option>subdomains</option><option>virustotal</option><option>urlscan</option><option>internetdb</option><option>shodan</option><option>hibp</option><option>records</option><option value="webpage">Webpage text</option></select></label>
         <div id="watch-section" hidden><label>CSS selector<input name="selector" maxlength="200" placeholder="Optional, e.g. #pricing"></label></div>
         <label>Every (hours)<input name="interval_hours" type="number" min="1" max="8760" value="24" step="1"></label>
         <p class="muted">Creates recurring queries while Nova runs. HIBP watches send the email address on every check. The first successful check establishes a baseline.</p><button>Create recurring watch</button>

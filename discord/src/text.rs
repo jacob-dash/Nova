@@ -1,7 +1,7 @@
 // Everything about words that needs no connection: cutting her answers to fit
 // a Discord message, the ! commands and what each is given, reading a
 // reminder's time, and the question she asks before a tool runs.
-use chrono::{Local, TimeZone};
+use chrono::{Datelike, Local, TimeZone, Weekday};
 use fancy_regex::Regex as Fancy;
 use regex::Regex;
 use serde_json::Value;
@@ -177,9 +177,11 @@ const COMMANDS: &[(&str, &str)] = &[
     ("remind", "remind"), ("remindme", "remind"), ("reminder", "remind"),
     ("reminders", "reminders"),
     ("unremind", "unremind"),
+    ("dailyreminder", "daily"), ("dailyremind", "daily"), ("daily", "daily"), ("everyday", "daily"),
+    ("wakeup", "wakeup"), ("wakemeup", "wakeup"), ("alarm", "wakeup"),
     ("image", "image"), ("img", "image"), ("draw", "image"), ("imagine", "image"),
     ("brief", "brief"), ("morning", "brief"),
-    ("onlinehytale", "onlinehytale"), ("seenhytale", "seenhytale"), ("playtimehytale", "playtimehytale"), ("statshytale", "statshytale"),
+    ("onlinehytale", "onlinehytale"), ("seenhytale", "seenhytale"), ("joindatehytale", "joindatehytale"), ("playtimehytale", "playtimehytale"), ("statshytale", "statshytale"),
 ];
 
 fn canonical(word: &str) -> Option<&'static str> {
@@ -198,6 +200,7 @@ const HELP_GROUPS: &[(&str, &[(&str, &str)])] = &[
     ("Game", &[
         ("onlinehytale", "`!onlinehytale` - who is online"),
         ("seenhytale", "`!seenhytale NAME` - when a player was last seen"),
+        ("joindatehytale", "`!joindatehytale NAME` - when a player was first seen"),
         ("playtimehytale", "`!playtimehytale NAME` - a player's play time"),
         ("statshytale", "`!statshytale NAME` - a player's stats"),
     ]),
@@ -278,6 +281,8 @@ const HELP_GROUPS: &[(&str, &[(&str, &str)])] = &[
         ("remind", "`!remind WHEN WHAT` - set one. WHEN is like 20m, 1h30m, 6:30pm or tomorrow 9am"),
         ("reminders", "`!reminders` - what is waiting"),
         ("unremind", "`!unremind NUMBER` - cancel one"),
+        ("daily", "`!dailyreminder [weekdays] TIME WHAT` - every day (or every weekday) at TIME, like `!dailyreminder 10am wake me up, I have to work`"),
+        ("wakeup", "`!wakeup [weekdays] TIME [WHAT]` - a daily wake-up call: I ring you until you answer, then give you the morning brief. A daily reminder that says wake or get up is one too"),
     ]),
 ];
 const HELP_CALLS: (&str, &[&str]) = ("Calls (in my call account's DM)", &[
@@ -602,6 +607,87 @@ pub fn parse_reminder(input: &str, now: f64) -> Result<(f64, String), String> {
     Ok((due, text[..prefix_u16(&text, 1500)].to_string()))
 }
 
+// ---- daily reminders: the same time every day, or every weekday. One that
+// mentions waking up (or set with !wakeup) is a wake-up call: she keeps
+// ringing until the owner answers and then gives them the morning brief.
+re!(DAILY_DAYS, Regex, r"(?i)^(?:(?:every|each|on)\s+)?(day|daily|everyday|weekdays?|workdays?)\b[\s,]*");
+re!(DAILY_CLOCK, Fancy, r"(?i)^(?:at\s+)?(\d{1,2})(?::(\d{2}))?\s*(am|pm|a\.m\.|p\.m\.)?(?![a-z0-9:])[\s,]*");
+re!(WAKE_WORDS, Regex, r"(?i)\b(wake|waking|get\s+up|alarm)\b");
+pub const DAILY_USAGE: &str = "Tell me the time and what, like `!dailyreminder 10am wake me up, I have to work` or `!dailyreminder weekdays 7:30am leave for work`. Without am or pm the time is on the 24-hour clock.";
+pub const WAKE_TEXT: &str = "time to get up";
+
+#[derive(Debug, PartialEq)]
+pub struct Daily {
+    pub due: f64,
+    pub hour: u32,
+    pub minute: u32,
+    pub weekdays: bool,
+    pub wake: bool,
+    pub text: String,
+}
+
+fn weekend(ms: f64) -> bool {
+    Local.timestamp_millis_opt(ms as i64).single().is_some_and(|t| matches!(t.weekday(), Weekday::Sat | Weekday::Sun))
+}
+
+/// The first time after `after` (ms) that the clock reads hour:minute, on a
+/// weekday when weekdays is set.
+pub fn next_daily(after: f64, hour: u32, minute: u32, weekdays: bool) -> f64 {
+    let mut day = after;
+    for _ in 0..8 {
+        let at = local_at(day, hour, minute, false);
+        if at > after && !(weekdays && weekend(at)) {
+            return at;
+        }
+        day = local_at(day, 12, 0, true); // noon the next day: clear of clock changes
+    }
+    after + DAY_MS
+}
+
+/// "weekdays 10am wake me up" -> Daily, or the line to post instead. wake:
+/// set with !wakeup, where the words may be left out.
+pub fn parse_daily(input: &str, now: f64, wake: bool) -> Result<Daily, String> {
+    let mut rest = LEAD_ME.replace(input.trim(), "").into_owned();
+    let mut weekdays = false;
+    if let Some(m) = DAILY_DAYS.captures(&rest) {
+        weekdays = m[1].to_ascii_lowercase().starts_with('w');
+        rest = rest[m.get(0).unwrap().end()..].to_string();
+    }
+    let Ok(Some(m)) = DAILY_CLOCK.captures(&rest) else { return Err(DAILY_USAGE.to_string()) };
+    let hour: u32 = m[1].parse().unwrap_or(99);
+    let minute: u32 = m.get(2).map_or(0, |x| x.as_str().parse().unwrap_or(99));
+    let half = m.get(3).and_then(|x| x.as_str().chars().next()).map(|c| c.to_ascii_lowercase());
+    if hour > 23 || minute > 59 || (half.is_some() && !(1..=12).contains(&hour)) {
+        return Err(format!("I can't read \"{}\" as a time. {DAILY_USAGE}", m[0].trim()));
+    }
+    let hour = match half {
+        Some(h) => hour % 12 + if h == 'p' { 12 } else { 0 },
+        None => hour,
+    };
+    let end = m.get(0).unwrap().end();
+    rest = rest[end..].to_string();
+    if let Some(m) = DAILY_DAYS.captures(&rest) {
+        weekdays = weekdays || m[1].to_ascii_lowercase().starts_with('w'); // "10am weekdays ..."
+        rest = rest[m.get(0).unwrap().end()..].to_string();
+    }
+    let mut text = LEAD_TO.replace(&rest, "").trim().to_string();
+    if text.is_empty() {
+        if !wake {
+            return Err(format!("What should I remind you of? {DAILY_USAGE}"));
+        }
+        text = WAKE_TEXT.to_string();
+    }
+    let wake = wake || WAKE_WORDS.is_match(&text);
+    let text = text[..prefix_u16(&text, 1500)].to_string();
+    Ok(Daily { due: next_daily(now, hour, minute, weekdays), hour, minute, weekdays, wake, text })
+}
+
+/// "every day at 10:00 AM" or "every weekday at 7:30 AM".
+pub fn daily_words(hour: u32, minute: u32, weekdays: bool) -> String {
+    let (h12, half) = (if hour % 12 == 0 { 12 } else { hour % 12 }, if hour < 12 { "AM" } else { "PM" });
+    format!("every {} at {h12}:{minute:02} {half}", if weekdays { "weekday" } else { "day" })
+}
+
 /// A moment as Discord shows it in the reader's own time zone, with how far off it is.
 pub fn stamp(ms: f64) -> String {
     let s = (ms / 1000.0).round() as i64;
@@ -688,6 +774,26 @@ mod tests {
         assert_eq!(parse_reminder("at 9 walk", now), Ok((at(10, 21, 0), "walk".into())));
         assert_eq!(parse_reminder("9:15am standup", now), Ok((at(11, 9, 15), "standup".into())));
         assert!(parse_reminder("25:00 nothing", now).is_err());
+    }
+
+    #[test]
+    fn daily_reminders() {
+        // 2026-06-10 is a Wednesday.
+        let now = Local.with_ymd_and_hms(2026, 6, 10, 10, 0, 0).unwrap().timestamp_millis() as f64;
+        let at = |d: u32, h: u32, m: u32| Local.with_ymd_and_hms(2026, 6, d, h, m, 0).unwrap().timestamp_millis() as f64;
+        let d = parse_daily("10am wake me up, i have to work", now, false).unwrap();
+        assert_eq!((d.due, d.hour, d.minute, d.weekdays, d.wake), (at(11, 10, 0), 10, 0, false, true));
+        assert_eq!(d.text, "wake me up, i have to work");
+        let d = parse_daily("every day at 6:30pm take my pills", now, false).unwrap();
+        assert_eq!((d.due, d.hour, d.minute, d.wake), (at(10, 18, 30), 18, 30, false));
+        let d = parse_daily("weekdays 7am", now, true).unwrap();
+        assert_eq!((d.weekdays, d.text.as_str(), d.wake), (true, WAKE_TEXT, true));
+        assert_eq!(next_daily(at(12, 8, 0), 7, 0, true), at(15, 7, 0)); // Friday -> Monday
+        assert_eq!(next_daily(at(12, 8, 0), 7, 0, false), at(13, 7, 0));
+        assert!(parse_daily("10am", now, false).is_err());
+        assert!(parse_daily("soon stretch", now, false).is_err());
+        assert!(parse_daily("13pm x", now, false).is_err());
+        assert_eq!(daily_words(0, 5, true), "every weekday at 12:05 AM");
     }
 
     #[test]

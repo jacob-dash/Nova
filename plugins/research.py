@@ -16,6 +16,7 @@ from app import osint, toolkit, web
 from app import page_research, public_fetch
 from app.research import store
 
+INTELX_WARNING = ("This sends the selector to Intelligence X, which searches leak, paste and darknet archives. Only record names and dates come back, never file contents.")
 CASE = {"investigation": ("string", "Optional investigation id; omit to return findings without saving")}
 _active = {}
 
@@ -43,21 +44,26 @@ def sensitive(args, ctx):
         provider = store(ctx).get(args["watch_id"], "watch")["provider"]
     if provider == "hibp" or "hibp" in str(args.get("providers", "")).lower().replace(" ", "").split(","):
         return "This sends the supplied email address to Have I Been Pwned. For watches this authorizes recurring checks."
+    if provider == "intelx":
+        return INTELX_WARNING
     if provider == "webpage" and args.get("action") in ("create", "resume", "check"):
         return "Authorize Nova to make recurring requests to this public webpage and save detected text changes."
 
 
 @toolkit.tool("osint_status", "Show which OSINT services are configured, without exposing credentials.", approval="safe",
-              keywords=["osint", "virustotal", "urlscan", "shodan", "hibp", "spiderfoot"])
+              keywords=["osint", "virustotal", "urlscan", "shodan", "intelx", "intelligence x", "hibp", "spiderfoot"])
 def osint_status(args, ctx):
     return output(osint.services(ctx))
 
 
-@toolkit.tool("osint_lookup", "Look up existing VirusTotal, urlscan, InternetDB, HIBP or passive SpiderFoot observations. Never uploads files or submits URLs.",
-    {"provider": ("string", ", ".join(osint.PROVIDERS)), "target": ("string", "Domain, public IP, URL, file hash or HIBP email"),
+@toolkit.tool("osint_lookup", "Look up existing VirusTotal, urlscan, InternetDB, Shodan, Intelligence X, HIBP or passive SpiderFoot observations. Never uploads files, submits URLs or scans hosts.",
+    {"provider": ("string", ", ".join(osint.PROVIDERS)), "target": ("string", "Domain, public IP, URL, file hash, or email (HIBP, Intelligence X)"),
      "target_type": ("string", "Optional: domain, ip, url, hash or email"), **CASE},
     required=["provider", "target"], approval="ask", risk=sensitive,
-    guide="Use osint_lookup for report-only threat context. HIBP checks disclose the requested address. A provider error or missing report proves nothing. Save findings under a named investigation when requested.")
+    keywords=["shodan", "intelx", "intelligence x", "leak search", "open ports"],
+    guide="Use osint_lookup for report-only threat context. shodan gives a public IP's stored open ports, banners and CVE guesses, or a domain's passive DNS (needs a Shodan key). "
+          "intelx lists leak, paste and darknet index entries mentioning an email, domain, IP or URL; it returns metadata only, and a mention is not proof of compromise. "
+          "HIBP and Intelligence X checks disclose the requested selector. A provider error or missing report proves nothing. Save findings under a named investigation when requested.")
 async def osint_lookup(args, ctx):
     if args.get("investigation"):
         store(ctx).get(args["investigation"], "investigation")
@@ -211,7 +217,7 @@ LEGACY = {"whois": ("whois_lookup", "domain"), "subdomains": ("find_subdomains",
 
 
 WEB_SOURCES = {"webpage": "capture_public_page", "wayback": "web_archive"}
-WATCH_PROVIDERS = ("virustotal", "urlscan", "internetdb", "hibp", "subdomains", "records", "webpage")
+WATCH_PROVIDERS = ("virustotal", "urlscan", "internetdb", "shodan", "hibp", "subdomains", "records", "webpage")
 
 
 def plan(target, kind, providers="", selector=""):
@@ -226,6 +232,7 @@ def plan(target, kind, providers="", selector=""):
     allowed = {"whois": {"domain"}, "subdomains": {"domain"}, "email_domain": {"domain", "email"},
                "sherlock": {"username"}, "records": {"records"}, "hibp": {"email"},
                "spiderfoot": {"domain", "ip"}, "internetdb": {"ip"}, "urlscan": {"domain", "url", "ip"},
+               "shodan": {"domain", "ip"}, "intelx": {"domain", "ip", "url", "email"},
                "virustotal": {"domain", "ip", "url", "hash"}, "webpage": {"url"}, "wayback": {"url"}}
     for name in names:
         if kind not in allowed.get(name, set()):
@@ -247,10 +254,14 @@ def job_risk(args, ctx):
     providers = str(args.get("providers") or "").lower().replace(" ", "").split(",")
     if args.get("target_type") == "email" and not args.get("providers") or "hibp" in providers:
         return "This sends the supplied email address to Have I Been Pwned. A watch authorizes recurring checks."
+    if "intelx" in providers:
+        return INTELX_WARNING
     if args.get("job_id") and args.get("action") == "resume":
         job = store(ctx).get(args["job_id"], "job")
         if any(s["provider"] == "hibp" for s in job["steps"]):
             return "Resuming this job sends its email address to Have I Been Pwned."
+        if any(s["provider"] == "intelx" for s in job["steps"]):
+            return "Resuming this job sends its selector to Intelligence X."
 
 
 def source_access(ctx, step):
@@ -279,7 +290,7 @@ def enqueue(ctx, args, watch_id=""):
 @toolkit.tool("start_research", "Queue a saved investigation job; returns immediately. Work resumes after restart, with per-source progress, cancellation and results.",
     {"investigation": ("string", "Investigation id"), "target": ("string", "Subject to research"),
      "target_type": ("string", "domain, ip, url, hash, username, email or records"),
-     "providers": ("string", "Optional comma-separated: whois, subdomains, email_domain, sherlock, records, virustotal, urlscan, internetdb, hibp, spiderfoot, webpage, wayback"),
+     "providers": ("string", "Optional comma-separated: whois, subdomains, email_domain, sherlock, records, virustotal, urlscan, internetdb, shodan, intelx, hibp, spiderfoot, webpage, wayback"),
      "selector": ("string", "Optional CSS selector for the webpage provider")},
     required=["investigation", "target", "target_type"], approval="ask", risk=job_risk,
     keywords=["research job", "background research"],
@@ -388,6 +399,13 @@ def snapshot(result):
         return page_research.comparison_text(data)
     if result["provider"] == "urlscan":
         data = sorted((r.get("id") for r in data or [] if r.get("id")))
+    if result["provider"] == "shodan" and isinstance(data, dict):
+        # Shodan rescans often; only ports, products, names and CVEs count as a change, not scan times.
+        data = {k: v for k, v in data.items() if k != "last_update"}
+        if isinstance(data.get("services"), list):
+            data["services"] = [{k: v for k, v in s.items() if k != "seen"} for s in data["services"]]
+        if isinstance(data.get("records"), list):
+            data["records"] = [{k: v for k, v in r.items() if k != "last_seen"} for r in data["records"]]
     if isinstance(data, str):
         # Legacy text contains retrieval timestamps, which are not a change.
         data = re.sub(r'(?i)(retrieved_at["\s:]+)[^"\n,]+', r'\1[TIME]', data)

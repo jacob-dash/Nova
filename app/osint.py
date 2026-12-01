@@ -15,9 +15,12 @@ import httpx
 
 from . import web
 
-PROVIDERS = ("virustotal", "urlscan", "internetdb", "hibp", "spiderfoot")
+PROVIDERS = ("virustotal", "urlscan", "internetdb", "shodan", "intelx", "hibp", "spiderfoot")
 PASSIVE_MODULES = ("sfp_crt", "sfp_whois", "sfp_shodan", "sfp_virustotal")
 MAX_BYTES = 2_000_000
+# Intelligence X serves each account from its own API host; only these are allowed so the key never leaves intelx.io.
+INTELX_HOSTS = ("free.intelx.io", "2.intelx.io", "public.intelx.io")
+INTELX_SELECTORS = ("email", "domain", "ip", "url")
 
 
 def key(ctx, name):
@@ -31,7 +34,7 @@ def key(ctx, name):
 
 
 def services(ctx):
-    required_keys = ("virustotal", "hibp", "opencorporates", "tineye")
+    required_keys = ("virustotal", "shodan", "intelx", "hibp", "opencorporates", "tineye")
     return {p: {"ready": bool(key(ctx, p)) if p in required_keys else
                 Path(ctx.cfg.get("spiderfoot_script") or "__not_configured__").is_file() if p == "spiderfoot" else True,
                 "setup": (p.upper() + "_API_KEY or " + p + "_key_file") if p in required_keys else
@@ -60,7 +63,7 @@ def normalize(provider, target, target_type=""):
     if not value or len(value) > 2048:
         raise ValueError("Provide a target of 1 to 2048 characters.")
     kind = target_type.lower().strip()
-    if provider == "hibp":
+    if provider == "hibp" or (provider == "intelx" and (kind == "email" or (not kind and "@" in value and "://" not in value))):
         if not re.fullmatch(r"[^\s@]{1,64}@[^\s@]+", value):
             raise ValueError("Provide an email address.")
         return value.rsplit("@", 1)[0] + "@" + _domain(value.rsplit("@", 1)[1]), "email"
@@ -94,11 +97,12 @@ def normalize(provider, target, target_type=""):
     return str(address), "ip"
 
 
-async def request_json(url, headers=None, params=None):
+async def request_json(url, headers=None, params=None, method="GET", body=None):
     # URLs are constructed from fixed service endpoints, never taken from results.
     async with asyncio.timeout(35):
         async with httpx.AsyncClient(timeout=20, follow_redirects=False) as client:
-            async with client.stream("GET", url, headers={"User-Agent": "NovaResearch/1.0", **(headers or {})}, params=params) as r:
+            async with client.stream(method, url, headers={"User-Agent": "NovaResearch/1.0", **(headers or {})},
+                                     params=params, json=body) as r:
                 if r.status_code == 404:
                     return None
                 if r.status_code == 429:
@@ -158,6 +162,104 @@ async def spiderfoot(ctx, target):
             "detail": "Passive module observations; candidate relationships require verification."}
 
 
+def intelx_base(ctx):
+    value = str(ctx.cfg.get("intelx_api_url") or "https://free.intelx.io").strip().rstrip("/")
+    parts = urlsplit(value)
+    if parts.scheme != "https" or parts.hostname not in INTELX_HOSTS or parts.path or parts.query or parts.port:
+        raise RuntimeError("intelx_api_url must be one of: " + ", ".join("https://" + h for h in INTELX_HOSTS) + ".")
+    return "https://" + parts.hostname
+
+
+def _shodan_service(item):
+    http = item.get("http") if isinstance(item.get("http"), dict) else {}
+    ssl = item.get("ssl") if isinstance(item.get("ssl"), dict) else {}
+    cert = ssl.get("cert") if isinstance(ssl.get("cert"), dict) else {}
+    meta = item.get("_shodan") if isinstance(item.get("_shodan"), dict) else {}
+    service = {"port": item.get("port"), "transport": item.get("transport"), "product": item.get("product"),
+               "version": item.get("version"), "module": meta.get("module"), "seen": item.get("timestamp"),
+               "http_title": http.get("title"), "http_server": http.get("server"),
+               "tls_subject": cert.get("subject"), "tls_expires": cert.get("expires"),
+               "vulns": sorted(item["vulns"])[:20] if isinstance(item.get("vulns"), dict) else None}
+    return {k: v for k, v in service.items() if v not in (None, "", [], {})}
+
+
+async def shodan(ctx, target, kind, out):
+    api_key = key(ctx, "shodan")
+    if kind == "ip":
+        out["source_url"] = "https://www.shodan.io/host/" + target
+        data = await request_json("https://api.shodan.io/shodan/host/" + target, params={"key": api_key})
+        if data is None:
+            return dict(out, status="not_found", detail="Shodan has no record of this IP; this does not establish absence of exposure.")
+        if not isinstance(data, dict) or not data.get("ip_str") or not isinstance(data.get("data", []), list):
+            raise RuntimeError("Provider returned an unexpected host schema; no conclusion was drawn.")
+        out["data"] = {k: data.get(k) for k in ("ip_str", "org", "isp", "asn", "os", "country_name", "city",
+                       "hostnames", "domains", "ports", "tags", "last_update")}
+        out["data"]["vulns"] = sorted(data.get("vulns") or [])[:100]
+        out["data"]["services"] = [_shodan_service(i) for i in data.get("data", [])[:40] if isinstance(i, dict)]
+        out["detail"] = ("Shodan's stored observations from its own scanning; Nova did not contact the host. "
+                         "Vulnerability entries are version-based guesses that require verification.")
+    elif kind == "domain":
+        out["source_url"] = "https://www.shodan.io/domain/" + target
+        data = await request_json("https://api.shodan.io/dns/domain/" + quote(target, safe=""), params={"key": api_key})
+        if data is None:
+            return dict(out, status="not_found", detail="Shodan has no DNS records for this domain; coverage is incomplete.")
+        if not isinstance(data, dict) or not isinstance(data.get("data", []), list):
+            raise RuntimeError("Provider returned an unexpected DNS schema; no conclusion was drawn.")
+        out["data"] = {"domain": data.get("domain") or target, "tags": data.get("tags") or [],
+                       "subdomains": sorted(data.get("subdomains") or [])[:300],
+                       "records": [{k: r.get(k) for k in ("subdomain", "type", "value", "last_seen")}
+                                   for r in data.get("data", [])[:300] if isinstance(r, dict)],
+                       "more": bool(data.get("more"))}
+        out["detail"] = "Shodan's passive DNS records (uses one query credit). Old records may no longer resolve."
+    else:
+        raise ValueError("Shodan lookups accept a public IP or a domain.")
+    return out
+
+
+async def intelx(ctx, target, kind, out):
+    if kind not in INTELX_SELECTORS:
+        raise ValueError("Intelligence X searches accept an email address, domain, public IP or URL.")
+    base, headers = intelx_base(ctx), {"x-key": key(ctx, "intelx")}
+    out["source_url"] = "https://intelx.io/?s=" + quote(target, safe="")
+    started = await request_json(base + "/intelligent/search", headers, method="POST", body={
+        "term": target, "buckets": [], "lookuplevel": 0, "maxresults": 25, "timeout": 5,
+        "datefrom": "", "dateto": "", "sort": 2, "media": 0, "terminate": []})
+    if not isinstance(started, dict) or not started.get("id") or started.get("status") not in (0, None):
+        raise RuntimeError("Intelligence X did not accept the search; check the selector and API plan. No conclusion was drawn.")
+    records, finished = [], False
+    try:
+        for _ in range(8):
+            page = await request_json(base + "/intelligent/search/result", headers, {"id": started["id"], "limit": 25})
+            if not isinstance(page, dict) or not isinstance(page.get("records") or [], list):
+                raise RuntimeError("Provider returned an unexpected search schema; no conclusion was drawn.")
+            records += [r for r in page.get("records") or [] if isinstance(r, dict)]
+            if page.get("status") == 2:
+                raise RuntimeError("Intelligence X lost the search; try again. No conclusion was drawn.")
+            if page.get("status") == 1 or len(records) >= 25:
+                finished = page.get("status") == 1
+                break
+            await asyncio.sleep(1.5)
+    finally:
+        try:
+            await request_json(base + "/intelligent/search/terminate", headers, {"id": started["id"]})
+        except Exception:
+            pass  # the search expires on its own; never let cleanup hide results
+    # Metadata only: Nova never downloads or previews leaked files, so no credentials or contents reach the chat.
+    out["data"] = [{"name": r.get("name"), "date": r.get("date"), "added": r.get("added"),
+                    "bucket": r.get("bucketh") or r.get("bucket"), "media": r.get("mediah") or r.get("media"),
+                    "size": r.get("size"), "xscore": r.get("xscore"),
+                    "report": "https://intelx.io/?did=" + quote(str(r["systemid"]), safe="") if r.get("systemid") else None}
+                   for r in records[:25]]
+    if not records:
+        out["status"] = "not_found" if finished else "ok"
+        out["detail"] = ("No Intelligence X records for this selector; coverage is incomplete." if finished else
+                         "No records returned within the time limit; this proves nothing. Try again or open the search link.")
+    else:
+        out["detail"] = ("Index entries (leaks, pastes, darknet and public web) that mention the selector. A mention is a candidate, "
+                         "not proof of compromise or identity. File contents were not retrieved; open a report link to review.")
+    return out
+
+
 async def lookup(ctx, provider, target, target_type=""):
     provider = str(provider).lower()
     if provider not in PROVIDERS:
@@ -167,7 +269,7 @@ async def lookup(ctx, provider, target, target_type=""):
            "retrieved_at": datetime.now(timezone.utc).isoformat(), "status": "ok",
            "confidence": "observation", "untrusted_content": web.UNTRUSTED}
     try:
-        if provider in ("virustotal", "hibp") and not key(ctx, provider):
+        if provider in ("virustotal", "shodan", "intelx", "hibp") and not key(ctx, provider):
             return dict(out, status="needs_setup", detail=services(ctx)[provider]["setup"])
         if provider == "virustotal":
             resource = {"ip": "ip_addresses", "domain": "domains", "hash": "files", "url": "urls"}.get(kind)
@@ -208,6 +310,10 @@ async def lookup(ctx, provider, target, target_type=""):
                 raise RuntimeError("Provider returned an unexpected IP schema; no conclusion was drawn.")
             out["data"] = {k: data.get(k) for k in ("ip", "ports", "hostnames", "cpes", "tags", "vulns")}
             out["detail"] = "Previously observed exposure; freshness and vulnerability applicability require verification. No host was scanned by Nova."
+        elif provider == "shodan":
+            return await shodan(ctx, target, kind, out)
+        elif provider == "intelx":
+            return await intelx(ctx, target, kind, out)
         elif provider == "hibp":
             out["source_url"] = "https://haveibeenpwned.com/"
             data = await request_json("https://haveibeenpwned.com/api/v3/breachedAccount/" + quote(target, safe=""),

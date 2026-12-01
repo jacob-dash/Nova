@@ -135,6 +135,14 @@ fn now_ms() -> f64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map_or(0.0, |d| d.as_millis() as f64)
 }
 
+/// A daily reminder's clock time and whether it skips weekends; None for one
+/// that goes off once.
+fn repeat_of(item: &Value) -> Option<(u32, u32, bool)> {
+    let repeat = item["repeat"].as_str()?;
+    let (hour, minute) = (item["hour"].as_u64()?, item["minute"].as_u64()?);
+    (hour < 24 && minute < 60).then_some((hour as u32, minute as u32, repeat == "weekdays"))
+}
+
 fn cut(text: &str, most: usize) -> String {
     if u16len(text) > most { format!("{}…", &text[..text::prefix_u16(text, most)]) } else { text.to_string() }
 }
@@ -612,6 +620,33 @@ impl App {
         format!("Got it, reminder #{id}. I'll {} in our DM {}: {words}", if self.rings() { "call you and put it" } else { "message you" }, text::stamp(due))
     }
 
+    /// !dailyreminder and !wakeup: kept on the same list, with the clock time
+    /// they repeat at, and moved on to the next day each time they are told.
+    fn remind_daily(&self, rest: &str, via: &str, wake: bool) -> String {
+        let daily = match text::parse_daily(rest, now_ms(), wake) {
+            Ok(daily) => daily,
+            Err(line) => return line,
+        };
+        let mut list = self.reminders();
+        let id = list.iter().filter_map(|r| r["id"].as_i64()).max().unwrap_or(0) + 1;
+        list.push(json!({
+            "id": id, "text": daily.text, "due": daily.due.round() as i64, "via": via, "created": now_ms() as i64,
+            "repeat": if daily.weekdays { "weekdays" } else { "daily" }, "hour": daily.hour, "minute": daily.minute, "wake": daily.wake,
+        }));
+        self.save_reminders(&list);
+        let when = text::daily_words(daily.hour, daily.minute, daily.weekdays);
+        let how = if daily.wake && self.rings() {
+            "I'll call you and keep ringing until you answer or write to me, then give you your morning brief. The brief comes to our DM as well"
+        } else if daily.wake {
+            "I'll message you with your morning brief"
+        } else if self.rings() {
+            "I'll call you and put it in our DM"
+        } else {
+            "I'll message you"
+        };
+        format!("Got it, daily reminder #{id}, {when}, first {}. {how}: {}\n`!unremind {id}` stops it.", text::stamp(daily.due), daily.text)
+    }
+
     fn list_reminders(&self) -> String {
         let mut list = self.reminders();
         if list.is_empty() {
@@ -619,7 +654,12 @@ impl App {
         }
         list.sort_by(|a, b| a["due"].as_f64().unwrap_or(0.0).total_cmp(&b["due"].as_f64().unwrap_or(0.0)));
         let mut lines = vec!["**Reminders waiting:**".to_string()];
-        lines.extend(list.iter().map(|r| format!("#{}: {}: {}", r["id"].as_i64().unwrap_or(0), text::stamp(r["due"].as_f64().unwrap_or(0.0)), r["text"].as_str().unwrap_or(""))));
+        lines.extend(list.iter().map(|r| {
+            let repeats = repeat_of(r).map_or(String::new(), |(hour, minute, weekdays)| {
+                format!(" ({}{})", text::daily_words(hour, minute, weekdays), if r["wake"].as_bool() == Some(true) { ", wake-up call" } else { "" })
+            });
+            format!("#{}: {}: {}{repeats}", r["id"].as_i64().unwrap_or(0), text::stamp(r["due"].as_f64().unwrap_or(0.0)), r["text"].as_str().unwrap_or(""))
+        }));
         lines.push("`!unremind <number>` cancels one.".to_string());
         lines.join("\n")
     }
@@ -665,12 +705,26 @@ impl App {
         }
         let now = now_ms();
         let mut told = Vec::new();
+        let mut briefs = Vec::new(); // where to post the morning brief, for a wake-up call
         for item in self.reminders().into_iter().filter(|r| r["due"].as_f64().unwrap_or(f64::MAX) <= now) {
             let due = item["due"].as_f64().unwrap_or(now);
             let words = item["text"].as_str().unwrap_or("");
             let late = if now - due > 120e3 { format!("\n(This was due <t:{}:R>; I couldn't reach you until now.)", (due / 1000.0).round() as i64) } else { String::new() };
-            let posted = match self.owner_channel(item["via"].as_str().unwrap_or("")).await {
-                Some(channel) => self.post(&channel, &format!("**Reminder:** {words}{late}"), false).await,
+            let wake = item["wake"].as_bool() == Some(true);
+            if let Some((hour, minute, weekdays)) = repeat_of(&item).filter(|_| now - due > 3.0 * 3600e3) {
+                // A daily one missed by hours (the PC was off) is not worth
+                // telling late, least of all a wake-up call at night: next day.
+                let mut list = self.reminders();
+                if let Some(at) = list.iter().position(|r| *r == item) {
+                    list[at]["due"] = json!(text::next_daily(now, hour, minute, weekdays).round() as i64);
+                    self.save_reminders(&list);
+                }
+                log!("daily reminder #{} was missed by hours; moved to its next day", item["id"].as_i64().unwrap_or(0));
+                continue;
+            }
+            let channel = self.owner_channel(item["via"].as_str().unwrap_or("")).await;
+            let posted = match &channel {
+                Some(channel) => self.post(channel, &format!("**{}:** {words}{late}", if wake { "Wake-up call" } else { "Reminder" }), false).await,
                 None => Err(anyhow!("not connected to Discord")),
             };
             if let Err(e) = posted {
@@ -682,17 +736,35 @@ impl App {
             self.st.borrow_mut().unsent = false;
             let mut list = self.reminders();
             if let Some(at) = list.iter().position(|r| *r == item) {
-                list.remove(at);
+                // A daily one moves on to its next day; a one-off is done.
+                match repeat_of(&item) {
+                    Some((hour, minute, weekdays)) => {
+                        list[at]["due"] = json!(text::next_daily(now.max(due), hour, minute, weekdays).round() as i64);
+                    }
+                    None => {
+                        list.remove(at);
+                    }
+                }
                 self.save_reminders(&list);
             }
             log!("reminder #{} delivered", item["id"].as_i64().unwrap_or(0));
-            told.push(json!({ "id": item["id"], "text": words }));
+            told.push(json!({ "id": item["id"], "text": words, "wake": wake }));
+            if wake {
+                briefs.extend(channel);
+            }
         }
         // The text is in the DM whatever happens next; now say it out loud too:
-        // in the call she is in, or by ringing the owner for it.
+        // in the call she is in, or by ringing the owner for it. A wake-up
+        // call rings first and the brief is gathered while the phone rings.
         if !told.is_empty() && self.rings() && self.voice && self.user.as_ref().is_some_and(|u| u.ready.get()) {
             if !self.tell_helper(json!({ "type": "announce", "items": told })) {
                 self.start_helper(json!({ "action": "announce", "items": told }));
+            }
+        }
+        if let Some(channel) = briefs.into_iter().next() {
+            let brief = self.lookup("brief", &[]).await;
+            if let Err(e) = self.post(&channel, &format!("**Your morning brief**\n{brief}"), true).await {
+                log!("could not post the morning brief: {e}");
             }
         }
         self.st.borrow_mut().ringing = false;
@@ -777,6 +849,8 @@ impl App {
             answer = self.attachment_metadata(attachments).await;
         } else if name == "remind" {
             answer = if rest.is_empty() { text::REMIND_USAGE.to_string() } else { self.remind(rest, via) };
+        } else if name == "daily" || name == "wakeup" {
+            answer = if rest.is_empty() && name == "daily" { text::DAILY_USAGE.to_string() } else { self.remind_daily(rest, via, name == "wakeup") };
         } else if name == "reminders" {
             answer = self.list_reminders();
         } else if name == "unremind" {
@@ -1100,6 +1174,9 @@ impl App {
 
     /// A message from the owner, read by either account. Nobody else's gets here.
     async fn message(self: &Rc<Self>, account: Rc<Account>, msg: Value) {
+        if msg["guild_id"].is_null() {
+            self.tell_helper(json!({ "type": "awake" })); // writing in a DM: a wake-up call can stop ringing
+        }
         let words = msg["content"].as_str().unwrap_or("").trim().to_string();
         let shared = shared_in(&msg); // pictures count in the owner's DM, and elsewhere when she is mentioned
         let id = id_text(&msg["channel_id"]);

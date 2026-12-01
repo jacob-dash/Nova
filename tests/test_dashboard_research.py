@@ -39,7 +39,7 @@ class ResearchTests(unittest.IsolatedAsyncioTestCase):
 class DashboardTests(unittest.IsolatedAsyncioTestCase):
     async def test_four_app_monitoring_is_read_only_and_cached(self):
         app = FastAPI()
-        app.include_router(make_router({"port":8777}))
+        app.include_router(make_router({"port":8777,"game_link":"","discord_env":"no-such-file.env"}))
         calls = []
         payloads = {
             "/api/health": {"ok":True,"events":40,"queued":3,"triage":"claude","uptimeSec":120},
@@ -62,14 +62,15 @@ class DashboardTests(unittest.IsolatedAsyncioTestCase):
         data=first.json()
         self.assertEqual(len(calls),7)
         self.assertTrue(all(url.startswith("http://127.0.0.1:") for url,_ in calls))
-        self.assertEqual([a["id"] for a in data["apps"]],["newsmap","marketwall","nova","streamwall"])
-        self.assertEqual([a["status"] for a in data["apps"]],["up","up","up","down"])
+        self.assertEqual([a["id"] for a in data["apps"]],["newsmap","marketwall","nova","streamwall","hytale"])
+        self.assertEqual([a["status"] for a in data["apps"]],["up","up","up","down","down"])
+        self.assertEqual(data["apps"][4]["detail"],"Not set up (game_link)")
         self.assertEqual(data["apps"][0]["data"]["categories"][0],{"label":"world","value":2})
         self.assertEqual(data["apps"][2]["metrics"]["tokens_today"],1100)
         self.assertEqual(data["apps"][3]["metrics"],{})
         self.assertEqual(calls[0][1]["headers"]["Host"],"news.example.com")
         series=second.json()["series"]
-        self.assertEqual(set(series),{"newsmap","marketwall","nova","streamwall"})
+        self.assertEqual(set(series),{"newsmap","marketwall","nova","streamwall","hytale"})
         self.assertEqual(len(series["nova"]),1)
         self.assertEqual(series["nova"][0][1:4],[1,0,0])
         self.assertEqual(series["streamwall"][0][1:4],[0,0,1])

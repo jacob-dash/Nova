@@ -45,6 +45,8 @@ of project configuration. Do not commit key files.
 | VirusTotal | `VIRUSTOTAL_API_KEY` or `virustotal_key_file` | GET existing domain/IP/URL/file-hash reports; never submit URLs or upload files |
 | urlscan | Optional `URLSCAN_API_KEY` or `urlscan_key_file` | Search existing scans and return report/screenshot references; never submit a scan |
 | Shodan InternetDB | None | Public IP observations: ports, hostnames, CPEs and vulnerability references; Nova does no host scanning |
+| Shodan | `SHODAN_API_KEY` or `shodan_key_file` | Public IP: stored open ports, service banners, TLS names and CVE guesses from Shodan's own scans. Domain: passive DNS records (one query credit each). Nova never scans |
+| Intelligence X | `INTELX_API_KEY` or `intelx_key_file`; `intelx_api_url` is `https://free.intelx.io` (free key) or `https://2.intelx.io` (paid) | Searches leak, paste, darknet and web archives for an email, domain, IP or URL and returns record names, dates, buckets and report links only. Leaked files are never downloaded or previewed |
 | Have I Been Pwned | `HIBP_API_KEY` or `hibp_key_file`, with a suitable subscription | Verified breach metadata for a supplied email address; no breach contents/passwords |
 | SpiderFoot | `spiderfoot_script` and optional `spiderfoot_python` | Run an existing local installation using an explicit passive module allowlist |
 | Wayback Machine | None | List, read and compare archived captures |
@@ -55,7 +57,10 @@ of project configuration. Do not commit key files.
 HIBP checks transmit the supplied email address. Conversational checks ask
 explicitly even when auto-approve is on. Creating a HIBP watch authorizes its
 recurring checks; pause it to stop them. UI forms and Discord `!breaches` name
-this disclosure before the action. Service licensing and quotas still apply;
+this disclosure before the action. Intelligence X searches likewise send the
+selector to intelx.io and always ask first. A Shodan watch on an IP alerts
+when ports, products, names or CVE guesses change, not when Shodan merely
+rescans. Service licensing and quotas still apply;
 VirusTotal's public API has noncommercial-use restrictions.
 
 Install SpiderFoot separately following its upstream instructions, then set:

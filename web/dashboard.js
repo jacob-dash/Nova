@@ -1,9 +1,9 @@
-// Live monitor for NewsMap, MarketWall, Nova and StreamWall. Polls the local
+// Live monitor for NewsMap, MarketWall, Nova, StreamWall and the game link. Polls the local
 // read-only /api/dashboard every 5 s; history is 24 h of 5-minute buckets kept
 // by Nova (see app/dashboard.py). No controls: it is always live.
 'use strict';
-const APPS = ['newsmap', 'marketwall', 'nova', 'streamwall'];
-const NAMES = {newsmap: 'NewsMap', marketwall: 'MarketWall', nova: 'Nova', streamwall: 'StreamWall'};
+const APPS = ['newsmap', 'marketwall', 'nova', 'streamwall', 'hytale'];
+const NAMES = {newsmap: 'NewsMap', marketwall: 'MarketWall', nova: 'Nova', streamwall: 'StreamWall', hytale: 'Hytale'};
 const STATUS = {up: 'Up', degraded: 'Degraded', down: 'Down', unknown: 'Unknown'};
 const SVG = 'http://www.w3.org/2000/svg';
 const $ = id => document.getElementById(id);
@@ -44,6 +44,7 @@ function stats(app) {
   if (app.id === 'newsmap') return [[compact(m.events_24h ?? m.events), 'events 24h'], [compact(m.queued), 'queued'], [d.triage || '-', 'triage']];
   if (app.id === 'marketwall') return [[num(m.priced) ? `${m.priced}/${m.tracked}` : '-', 'priced'], [signed(m.average_change), 'avg change'],
     [num(m.advancing) ? `${m.advancing} / ${m.declining}` : '-', 'up / down']];
+  if (app.id === 'hytale') return [[m.mode || '-', 'connection'], [num(m.online) ? String(m.online) : '-', 'online'], [duration(m.connected_seconds), 'connected']];
   if (app.id === 'nova') return [[compact(m.calls_today), 'calls today'], [compact(m.tokens_today), 'tokens today'], [duration(m.uptime_seconds), 'uptime']];
   return [[num(m.live) ? `${m.live}/${m.capacity}` : num(m.filled) ? `${m.filled}/${m.capacity}` : '-', num(m.live) ? 'live' : 'filled'],
     [compact(m.topics), 'topics'], [app.status === 'up' ? (d.auto ? 'auto' : 'manual') : '-', 'mode']];

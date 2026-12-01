@@ -25,6 +25,7 @@ pub fn question(command: &str) -> Option<&'static str> {
     match command {
         "onlinehytale" => Some("online"),
         "seenhytale" => Some("seen"),
+        "joindatehytale" => Some("joindate"),
         "playtimehytale" => Some("playtime"),
         "statshytale" => Some("stats"),
         _ => None,

@@ -241,6 +241,11 @@ fn main() {
                         Ok((due, words)) => json!({ "due": due, "text": words }),
                         Err(error) => json!({ "error": error }),
                     },
+                    "daily" => match text::parse_daily(&word("text"), ask["now"].as_f64().unwrap_or(0.0), ask["wake"].as_bool().unwrap_or(false)) {
+                        Ok(d) => json!({ "due": d.due, "hour": d.hour, "minute": d.minute, "weekdays": d.weekdays, "wake": d.wake, "text": d.text }),
+                        Err(error) => json!({ "error": error }),
+                    },
+                    "dailywords" => json!(text::daily_words(ask["hour"].as_u64().unwrap_or(0) as u32, ask["minute"].as_u64().unwrap_or(0) as u32, ask["weekdays"].as_bool().unwrap_or(false))),
                     "image" => {
                         let (shape, quality, prompt) = text::image_words(&word("text"));
                         json!({ "shape": shape, "quality": quality, "prompt": prompt })
