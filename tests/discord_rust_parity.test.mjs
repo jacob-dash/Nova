@@ -25,7 +25,7 @@ vm.runInContext([
   between('const COMMANDS =', 'let sherlockRunning ='),
   between('function imageWords(', '/** Make a picture:'),
   between('const UNIT_MS =', '/** A moment as Discord shows it'),
-  'globalThis.js = { COMMANDS, commandIn, lookupWords, privateLookup, helpText, imageWords, parseReminder, okQuestion, YES, NO };',
+  'globalThis.js = { COMMANDS, commandIn, lookupWords, privateLookup, helpText, imageWords, parseReminder, parseDaily, dailyWords, okQuestion, YES, NO };',
 ].join('\n'), context);
 const { js } = context;
 const plain = (value) => JSON.parse(JSON.stringify(value ?? null));
@@ -53,7 +53,7 @@ test('every command and alias is read the same way', { skip: !built && 'nova-bri
 });
 
 test('every command gives lookup.py the same arguments', { skip: !built && 'nova-bridge.exe is not built' }, () => {
-  const names = [...new Set(Object.values(js.COMMANDS))].filter((name) => !['help', 'remind', 'reminders', 'unremind', 'image'].includes(name));
+  const names = [...new Set(Object.values(js.COMMANDS))].filter((name) => !['help', 'remind', 'reminders', 'unremind', 'daily', 'wakeup', 'image'].includes(name));
   const cases = names.flatMap((name) => RESTS.map((rest) => ({ name, rest: rest.trim() })));
   const words = rust(cases.map((c) => ({ fn: 'words', ...c })));
   const hidden = rust(cases.map((c) => ({ fn: 'private', ...c })));
@@ -80,6 +80,21 @@ test('reminders are read the same way', { skip: !built && 'nova-bridge.exe is no
     `10m ${'long '.repeat(400)}`];
   const answers = rust(texts.map((text) => ({ fn: 'remind', text, now })));
   texts.forEach((text, i) => assert.deepEqual(answers[i], plain(js.parseReminder(text, now)), text));
+});
+
+test('daily reminders are read the same way', { skip: !built && 'nova-bridge.exe is not built' }, () => {
+  const now = new Date(2026, 5, 10, 10, 0, 0).getTime();      // a Wednesday
+  const friday = new Date(2026, 5, 12, 10, 0, 0).getTime();
+  const texts = ['10am wake me up, i have to work', 'every day at 6:30pm take my pills', 'weekdays 7am', 'weekdays 7:30am leave for work',
+    '7am weekdays get up', 'daily 9 stand up', 'each day at 23:59 bed', 'on workdays 6am alarm', 'me 8:15 a.m. to stretch', '10am', 'soon stretch',
+    '13pm x', '25:00 x', '0:30 night', '12am midnight', '12pm lunch', 'at 5 pizzas', 'everyday 10 Wake up', `7am ${'long '.repeat(400)}`, ''];
+  const cases = [];
+  for (const at of [now, friday]) for (const wake of [false, true]) for (const text of texts) cases.push({ text, now: at, wake });
+  const answers = rust(cases.map((c) => ({ fn: 'daily', ...c })));
+  cases.forEach((c, i) => assert.deepEqual(answers[i], plain(js.parseDaily(c.text, c.now, c.wake)), `${c.text} (wake ${c.wake})`));
+  const clocks = [[0, 0, false], [0, 5, true], [9, 30, false], [12, 0, true], [13, 7, false], [23, 59, true]];
+  const said = rust(clocks.map(([hour, minute, weekdays]) => ({ fn: 'dailywords', hour, minute, weekdays })));
+  clocks.forEach(([h, m, w], i) => assert.equal(said[i], js.dailyWords(h, m, w)));
 });
 
 test('pictures, answers and the OK question are read the same way', { skip: !built && 'nova-bridge.exe is not built' }, () => {

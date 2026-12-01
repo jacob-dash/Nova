@@ -97,6 +97,69 @@ class ResearchTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(result["status"], "ok")
             self.assertEqual(result["data"], [])
 
+    async def test_shodan_host_and_domain_keep_key_out_of_results(self):
+        with patch.dict(os.environ, {}, clear=True), patch.object(osint, "request_json", AsyncMock()) as request:
+            self.assertEqual((await osint.lookup(self.ctx, "shodan", "8.8.8.8"))["status"], "needs_setup")
+            request.assert_not_awaited()
+        self.ctx.cfg["shodan_api_key"] = "private-shodan-key"
+        host = {"ip_str": "8.8.8.8", "org": "Google", "ports": [53, 443], "vulns": ["CVE-2", "CVE-1"], "last_update": "t1",
+                "data": [{"port": 443, "transport": "tcp", "product": "nginx", "timestamp": "t1", "http": {"title": "Hi"},
+                          "_shodan": {"module": "https"}, "vulns": {"CVE-1": {}}, "raw": "x" * 5000}]}
+        with patch.object(osint, "request_json", AsyncMock(return_value=host)) as request:
+            result = await osint.lookup(self.ctx, "shodan", "8.8.8.8")
+        self.assertEqual(request.call_args.args[0], "https://api.shodan.io/shodan/host/8.8.8.8")
+        self.assertEqual(result["data"]["vulns"], ["CVE-1", "CVE-2"])
+        self.assertEqual(result["data"]["services"][0], {"port": 443, "transport": "tcp", "product": "nginx", "module": "https",
+                                                         "seen": "t1", "http_title": "Hi", "vulns": ["CVE-1"]})
+        self.assertEqual(result["source_url"], "https://www.shodan.io/host/8.8.8.8")
+        self.assertNotIn("private-shodan-key", json.dumps(result))
+        # A rescan alone is not a change for a watch.
+        later = dict(result, data=dict(result["data"], last_update="t2", services=[dict(result["data"]["services"][0], seen="t2")]))
+        self.assertEqual(research.snapshot(result), research.snapshot(later))
+        dns = {"domain": "example.com", "subdomains": ["www"], "data": [{"subdomain": "www", "type": "A", "value": "1.2.3.4", "last_seen": "t"}]}
+        with patch.object(osint, "request_json", AsyncMock(return_value=dns)) as request:
+            result = await osint.lookup(self.ctx, "shodan", "Example.com")
+        self.assertIn("/dns/domain/example.com", request.call_args.args[0])
+        self.assertEqual(result["data"]["records"][0]["value"], "1.2.3.4")
+        with patch.object(osint, "request_json", AsyncMock(return_value=None)):
+            self.assertEqual((await osint.lookup(self.ctx, "shodan", "8.8.8.8"))["status"], "not_found")
+        self.assertEqual((await osint.lookup(self.ctx, "shodan", "https://example.com/"))["status"], "error")
+
+    async def test_intelx_returns_metadata_only_and_terminates(self):
+        self.ctx.cfg["intelx_api_key"] = "private-intelx-key"
+        record = {"systemid": "abc-1", "name": "combo.txt", "date": "2024-01-01", "bucketh": "Leaks", "mediah": "Text",
+                  "size": 10, "storageid": "s", "keyvalues": [{"password": "hunter2"}]}
+        calls = []
+        async def fake(url, headers=None, params=None, method="GET", body=None):
+            calls.append((method, url, headers, params, body))
+            if url.endswith("/intelligent/search"):
+                return {"id": "search-1", "status": 0}
+            if url.endswith("/result"):
+                return {"records": [record] if len([c for c in calls if c[1].endswith("/result")]) == 2 else [], "status": 3 if len(calls) < 3 else 1}
+            return None
+        with patch.object(osint, "request_json", fake), patch.object(osint.asyncio, "sleep", AsyncMock()):
+            result = await osint.lookup(self.ctx, "intelx", "Someone@Example.com")
+        self.assertEqual(result["target_type"], "email")
+        self.assertEqual(calls[0][:2], ("POST", "https://free.intelx.io/intelligent/search"))
+        self.assertEqual(calls[0][4]["term"], "Someone@example.com")
+        self.assertEqual(calls[0][2], {"x-key": "private-intelx-key"})
+        self.assertTrue(calls[-1][1].endswith("/intelligent/search/terminate"))
+        self.assertEqual(result["data"], [{"name": "combo.txt", "date": "2024-01-01", "added": None, "bucket": "Leaks",
+                                           "media": "Text", "size": 10, "xscore": None, "report": "https://intelx.io/?did=abc-1"}])
+        self.assertNotIn("hunter2", json.dumps(result))
+        self.assertNotIn("private-intelx-key", json.dumps(result))
+        self.assertFalse(any("/file/" in c[1] for c in calls))
+        empty = AsyncMock(side_effect=[{"id": "s", "status": 0}, {"records": [], "status": 1}, None])
+        with patch.object(osint, "request_json", empty):
+            self.assertEqual((await osint.lookup(self.ctx, "intelx", "example.com"))["status"], "not_found")
+        self.ctx.cfg["intelx_api_url"] = "https://evil.example.com"
+        with patch.object(osint, "request_json", AsyncMock()) as request:
+            self.assertEqual((await osint.lookup(self.ctx, "intelx", "example.com"))["status"], "error")
+            request.assert_not_awaited()
+        self.assertIn("Intelligence X", research.sensitive({"provider": "intelx", "target": "example.com"}, self.ctx))
+        self.assertIn("Intelligence X", research.job_risk({"target_type": "domain", "providers": "intelx"}, self.ctx))
+        self.assertEqual([s["provider"] for s in research.plan("me@example.com", "email", "intelx,hibp")], ["intelx", "hibp"])
+
     async def test_provider_limits_and_errors_never_become_clean_results(self):
         def response(request):
             return httpx.Response(429, json={"message": "secret test key"})
