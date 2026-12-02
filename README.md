@@ -13,8 +13,6 @@ work out what you mean, picks the right tool, and either does it or delegates
 it to Claude Code agents that write and test software for you. Then she tells
 you how it went.
 
-![Nova waving](web/model/nova-fox/wave-preview.gif)
-
 ## Why Nova
 
 - **Hands-free.** Turn the mic on and talk. She hears when you start and stop,
