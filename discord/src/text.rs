@@ -286,7 +286,7 @@ const HELP_GROUPS: &[(&str, &[(&str, &str)])] = &[
         ("wakeup", "`!wakeup [weekdays] TIME [WHAT]` - a daily wake-up call: I ring you until you answer, then give you the morning brief. A daily reminder that says wake or get up is one too"),
     ]),
     ("My page in a browser (DM only)", &[
-        ("weblogin", "`!weblogin` - a one-time password and the link to sign in to my page in a browser, from anywhere; `!weblogin off` signs every browser out"),
+        ("weblogin", "`!weblogin` - the link to sign in to my page in a browser with GitHub, from anywhere; `!weblogin off` signs every browser out"),
     ]),
 ];
 const HELP_CALLS: (&str, &[&str]) = ("Calls (in my call account's DM)", &[

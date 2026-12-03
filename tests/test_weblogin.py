@@ -1,10 +1,12 @@
-"""The sign-in gate in front of her page on the internet (app/weblogin.py)."""
-import json
+"""The sign-in gate in front of her page on the internet (app/weblogin.py).
+
+Signing in is GitHub only; these run against a stand-in for github.com."""
 import tempfile
 import time
 import unittest
 from pathlib import Path
 
+import httpx
 from fastapi import FastAPI, Request, WebSocket
 from fastapi.testclient import TestClient
 
@@ -12,11 +14,16 @@ from app import weblogin
 
 HOST = "nova.example.com"
 PORT = 8778
+OWNER = 121268690
+SECRET = "s3cret-client-value"
 
 
-def make(tmp, port=PORT):
+def make(tmp, **extra):
     """A small app guarded the way app/server.py guards hers."""
-    gate = weblogin.Gate({"web_hostname": HOST, "web_port": port}, tmp)
+    (Path(tmp) / "gh.key").write_text(SECRET + "\n", encoding="utf-8")
+    cfg = {"web_hostname": HOST, "web_port": PORT, "github_client_id": "Iv23test",
+           "github_user_ids": [OWNER], "github_key_file": str(Path(tmp) / "gh.key"), **extra}
+    gate = weblogin.Gate(cfg, tmp)
     app = FastAPI()
 
     @app.middleware("http")
@@ -33,7 +40,7 @@ def make(tmp, port=PORT):
 
     @app.post("/api/weblogin")
     async def door():
-        return {"password": gate.new_password()}
+        return {"signed_out": gate.sign_out_all()}
 
     @app.post("/mcp")
     async def mcp():
@@ -51,11 +58,6 @@ def make(tmp, port=PORT):
     return gate, app
 
 
-def tunnel(app, **kw):
-    """A client that arrives the way the tunnel does: on the gate's port, by her public name."""
-    return TestClient(app, base_url=f"https://{HOST}", client=("203.0.113.9", 5000), **kw)
-
-
 class Scoped:
     """TestClient says every request came in on its URL's port; this pins the port instead."""
     def __init__(self, app, port):
@@ -70,15 +72,52 @@ class Scoped:
 class GateTest(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
-        self.gate, app = make(Path(self.tmp.name))
+        self.dir = Path(self.tmp.name)
+        self.user_id, self.seen = OWNER, []
+        self.gate, app = make(self.dir)
+        self.gate.github_http = httpx.MockTransport(self.github)
         self.app = Scoped(app, PORT)
         self.local = TestClient(Scoped(app, 8777), base_url="http://127.0.0.1:8777")
 
     def tearDown(self):
         self.tmp.cleanup()
 
-    def sign_in(self, client, password=None):
-        return client.post("/auth/login", json={"password": self.gate.new_password() if password is None else password})
+    # ----------------------------------------------------------- helpers ----
+    def github(self, request):
+        """A stand-in for github.com: the token exchange and 'who is this'."""
+        self.seen.append(request)
+        if request.url.path == "/login/oauth/access_token":
+            form = dict(httpx.QueryParams(request.content.decode()))
+            if form.get("code") != "good-code" or form.get("client_secret") != SECRET:
+                return httpx.Response(200, json={"error": "bad_verification_code"})
+            return httpx.Response(200, json={"access_token": "gho_x", "token_type": "bearer"})
+        if request.url.path == "/user" and request.headers.get("authorization") == "Bearer gho_x":
+            return httpx.Response(200, json={"id": self.user_id, "login": "someone"})
+        return httpx.Response(401, json={"message": "Bad credentials"})
+
+    def tunnel(self, address=None):
+        """A client that arrives the way the tunnel does: on the gate's port, by her public name."""
+        headers = {"cf-connecting-ip": address} if address else None
+        return TestClient(self.app, base_url=f"https://{HOST}", client=("203.0.113.9", 5000), headers=headers)
+
+    def start(self, client):
+        r = client.get("/auth/github", follow_redirects=False)
+        self.assertEqual(r.status_code, 303)
+        sent = httpx.URL(r.headers["location"])
+        self.assertEqual((sent.host, sent.path), ("github.com", "/login/oauth/authorize"))
+        self.assertEqual(sent.params["redirect_uri"], f"https://{HOST}/auth/github/callback")
+        self.assertEqual(sent.params["client_id"], "Iv23test")
+        self.assertIn("samesite=lax", r.headers["set-cookie"].lower())
+        return sent.params["state"]
+
+    def back(self, client, state, code="good-code", **extra):
+        return client.get("/auth/github/callback", params={"code": code, "state": state, **extra},
+                          follow_redirects=False)
+
+    def signed_in(self, address=None):
+        c = self.tunnel(address)
+        self.assertEqual(self.back(c, self.start(c)).status_code, 200)
+        return c
 
     def socket(self, client, origin=f"https://{HOST}", cookie=None):
         """The test client names its own host on a websocket; a browser would send these."""
@@ -87,20 +126,24 @@ class GateTest(unittest.TestCase):
             headers["cookie"] = f"{weblogin.COOKIE}={cookie}"
         return client.websocket_connect("/ws", headers=headers)
 
+    # ------------------------------------------------------------- tests ----
     def test_strangers_get_nothing_but_the_sign_in_page(self):
-        c = tunnel(self.app, follow_redirects=False)
+        c = self.tunnel()
         self.assertEqual(c.get("/api/status").status_code, 401)
         self.assertEqual(c.post("/api/weblogin").status_code, 404)
         self.assertEqual(c.post("/mcp").status_code, 404)
-        page = c.get("/", headers={"accept": "text/html"})
+        self.assertEqual(c.post("/auth/login", json={"password": "x"}).status_code, 401)   # no passwords any more
+        page = c.get("/", headers={"accept": "text/html"}, follow_redirects=False)
         self.assertEqual((page.status_code, page.headers["location"]), (303, "/login"))
-        self.assertEqual(c.get("/login").status_code, 200)
-        self.assertIn("!weblogin", c.get("/login").text)
+        login = c.get("/login").text
+        self.assertIn('href="/auth/github"', login)
+        self.assertNotIn("<script", login)
+        self.assertNotIn("!weblogin", login)
         for path in weblogin.PUBLIC_PATHS:   # her icon, for a phone's home screen; nothing else
             self.assertEqual(c.get(path).status_code, 404, path)      # past the gate (this small app has no files)
             self.assertEqual(c.post(path).status_code, 401, path)
         self.assertEqual(c.get("/icons/../app.js").status_code, 401)
-        self.assertEqual(c.get("/icons/other.png").status_code, 401)
+        self.assertEqual(c.get("/login.js").status_code, 401)
         with self.assertRaises(Exception):
             with self.socket(c):
                 pass
@@ -110,88 +153,88 @@ class GateTest(unittest.TestCase):
 
     def test_the_local_port_is_untouched(self):
         self.assertEqual(self.local.get("/api/status").json(), {"ok": True})
-        self.assertIn("password", self.local.post("/api/weblogin").json())
+        self.assertEqual(self.local.post("/api/weblogin").json(), {"signed_out": 0})
 
-    def test_a_password_signs_in_once(self):
-        c = tunnel(self.app)
-        password = self.gate.new_password()
-        self.assertEqual(self.sign_in(c, password.upper().replace("-", " ")).status_code, 200)
+    def test_the_owner_signs_in(self):
+        c = self.signed_in()
         cookie = c.cookies.get(weblogin.COOKIE)
         self.assertTrue(cookie)
         self.assertEqual(c.get("/api/status").json(), {"ok": True})
         self.assertEqual(c.post("/mcp").status_code, 404)           # never through the tunnel
         self.assertEqual(c.post("/api/weblogin").status_code, 404)
+        self.assertEqual(c.get("/login", follow_redirects=False).headers["location"], "/")
         with self.socket(TestClient(self.app), cookie=cookie) as ws:
             self.assertEqual(ws.receive_json(), {"hello": True})
-        self.assertEqual(self.sign_in(tunnel(self.app), password).status_code, 401)   # spent
-        saved = (Path(self.tmp.name) / "web-sessions.json").read_text(encoding="utf-8")
+        saved = (self.dir / "web-sessions.json").read_text(encoding="utf-8")
         self.assertNotIn(cookie, saved)                              # only its hash is kept
+        self.assertNotIn("gho_x", saved)                             # nor GitHub's token
+        self.assertIn(f"github:{OWNER}", saved)
 
-    def test_wrong_and_lapsed_passwords(self):
-        c = tunnel(self.app)
-        password = self.gate.new_password()
-        self.assertEqual(self.sign_in(c, "aaaa-bbbb-cccc-dddd").status_code, 401)
-        self.assertEqual(self.sign_in(c, "").status_code, 401)
-        self.assertEqual(c.post("/auth/login", content=b"not json").status_code, 401)
-        self.assertEqual(self.sign_in(c, password).status_code, 200)  # a wrong guess does not spend it
-        password = self.gate.new_password()
-        self.gate.pending = (self.gate.pending[0], time.time() - 1)
-        self.assertEqual(self.sign_in(tunnel(self.app), password).status_code, 401)
-        old = self.gate.new_password()
-        self.gate.new_password()
-        self.assertEqual(self.sign_in(tunnel(self.app), old).status_code, 401)   # replaced by a newer one
+    def test_the_way_back_is_a_page_that_moves_on(self):
+        c = self.tunnel()
+        r = self.back(c, self.start(c))
+        self.assertIn('http-equiv="refresh"', r.text)    # not a redirect: see _github_callback
+        self.assertIn("strict", r.headers["set-cookie"].lower())
 
-    def test_guessing_is_throttled_per_address(self):
-        password = self.gate.new_password()
-        c = tunnel(self.app)
+    def test_another_account_is_refused(self):
+        self.user_id = 999
+        c = self.tunnel()
+        r = self.back(c, self.start(c))
+        self.assertEqual(r.status_code, 403)
+        self.assertIn("not allowed", r.text)
+        self.assertIsNone(c.cookies.get(weblogin.COOKIE))
+        self.assertEqual(c.get("/api/status").status_code, 401)
+
+    def test_the_state_must_be_this_browsers_and_works_once(self):
+        c = self.tunnel()
+        state = self.start(c)
+        other = self.tunnel()                                     # never started a sign-in
+        self.assertEqual(self.back(other, state).status_code, 403)
+        self.assertEqual(self.back(c, state).status_code, 403)   # spent by the try above
+        state = self.start(c)
+        self.assertEqual(self.back(c, "made-up").status_code, 403)
+        self.assertEqual(self.back(c, state).status_code, 403)   # its cookie was cleared
+        self.assertEqual(self.seen, [])                           # GitHub was never asked
+        state = self.start(c)
+        self.gate.github_states = {k: time.time() - 1 for k in self.gate.github_states}
+        self.assertEqual(self.back(c, state).status_code, 403)   # lapsed
+
+    def test_cancelled_or_bad_codes(self):
+        c = self.tunnel()
+        self.assertEqual(self.back(c, self.start(c), code="", error="access_denied").status_code, 403)
+        r = self.back(c, self.start(c), code="stale-code")
+        self.assertEqual(r.status_code, 502)
+        self.assertNotIn(SECRET, r.text)
+        self.assertIsNone(c.cookies.get(weblogin.COOKIE))
+
+    def test_failures_are_throttled_per_address(self):
+        c = self.tunnel("198.51.100.1")
         for _ in range(weblogin.PER_ADDRESS):
-            self.assertEqual(self.sign_in(c, "zzzz-zzzz-zzzz-zzzz").status_code, 401)
-        self.assertEqual(self.sign_in(c, password).status_code, 429)
-        other = TestClient(self.app, base_url=f"https://{HOST}", headers={"cf-connecting-ip": "198.51.100.7"})
-        self.assertEqual(self.sign_in(other, password).status_code, 200)
+            self.back(c, "made-up")
+        self.assertEqual(c.get("/auth/github", follow_redirects=False).status_code, 429)
+        self.signed_in("198.51.100.2")                            # someone else is not held up
 
-    def test_strangers_guessing_cannot_lock_the_owner_out(self):
-        password = self.gate.new_password()
+    def test_strangers_failing_cannot_lock_the_owner_out(self):
         for i in range(60):   # many addresses, each under its own limit, together far past 100
-            c = TestClient(self.app, base_url=f"https://{HOST}", headers={"cf-connecting-ip": f"198.51.100.{i}"})
+            c = self.tunnel(f"198.51.100.{i}")
             for _ in range(weblogin.PER_ADDRESS - 1):
-                self.assertEqual(self.sign_in(c, "zzzz-zzzz-zzzz-zzzz").status_code, 401)
-        self.assertEqual(self.sign_in(tunnel(self.app), password).status_code, 200)
+                self.assertEqual(self.back(c, "made-up").status_code, 403)
+        self.signed_in()
         self.assertLessEqual(len(self.gate.wrong), weblogin.WRONG_KEPT)
 
-    def test_a_long_or_chunked_body_is_not_read(self):
-        password = self.gate.new_password()
-        c = tunnel(self.app)
-        padded = json.dumps({"password": password, "pad": "x" * (weblogin.MAX_BODY * 4)}).encode()
-
-        def chunks():      # no Content-Length: the body arrives in pieces
-            for i in range(0, len(padded), 500):
-                yield padded[i:i + 500]
-
-        self.assertEqual(c.post("/auth/login", content=chunks(),
-                                headers={"content-type": "application/json"}).status_code, 401)
-        self.assertEqual(c.post("/auth/login", content=padded).status_code, 401)
-        self.assertEqual(c.post("/auth/login", content=b"\xff\xfe").status_code, 401)
-        short = json.dumps({"password": password}).encode()
-        self.assertEqual(c.post("/auth/login", content=iter([short[:5], short[5:]])).status_code, 200)
-
     def test_sign_in_page_headers(self):
-        r = tunnel(self.app).get("/login")
+        r = self.tunnel().get("/login")
         csp = r.headers["content-security-policy"]
         self.assertIn("script-src 'self'", csp)
         self.assertNotIn("unsafe-inline", csp)
         self.assertIn("frame-ancestors 'none'", csp)
         self.assertIn("max-age=", r.headers["strict-transport-security"])
         self.assertIn("noindex", r.headers["x-robots-tag"])
-        self.assertIn('src="login.js"', r.text)
-        self.assertNotIn("<script>", r.text)          # nothing inline for the policy to refuse
-        self.assertIn("/login.js", weblogin.PUBLIC_PATHS)
 
     def test_wrong_host_or_origin_is_refused(self):
         self.assertEqual(TestClient(self.app, base_url="https://evil.example").get("/login").status_code, 403)
         self.assertEqual(TestClient(self.app, base_url="http://127.0.0.1:8777").get("/api/status").status_code, 403)
-        c = tunnel(self.app)
-        self.sign_in(c)
+        c = self.signed_in()
         cookie = c.cookies.get(weblogin.COOKIE)
         self.assertEqual(c.get("/api/status", headers={"origin": "https://evil.example"}).status_code, 403)
         with self.assertRaises(Exception):
@@ -199,29 +242,37 @@ class GateTest(unittest.TestCase):
                 pass
 
     def test_signing_out(self):
-        a, b = tunnel(self.app), tunnel(self.app)
-        self.sign_in(a)
-        self.sign_in(b)
+        a, b = self.signed_in(), self.signed_in()
         self.assertEqual(a.post("/auth/logout").status_code, 200)
         self.assertEqual(a.get("/api/status").status_code, 401)
         self.assertEqual(b.get("/api/status").status_code, 200)
-        waiting = self.gate.new_password()
-        self.assertEqual(self.gate.sign_out_all(), 1)
+        c = self.tunnel()
+        waiting = self.start(c)                                   # a sign-in on its way back
+        self.assertEqual(self.local.post("/api/weblogin").json(), {"signed_out": 1})   # !weblogin off
         self.assertEqual(b.get("/api/status").status_code, 401)
-        self.assertEqual(self.sign_in(b, waiting).status_code, 401)
+        self.assertEqual(self.back(c, waiting).status_code, 403)
 
     def test_sessions_survive_a_restart_and_lapse(self):
-        c = tunnel(self.app)
-        self.sign_in(c)
-        token = c.cookies.get(weblogin.COOKIE)
-        again = weblogin.Gate({"web_hostname": HOST, "web_port": PORT}, Path(self.tmp.name))
+        token = self.signed_in().cookies.get(weblogin.COOKIE)
+        again = weblogin.Gate({"web_hostname": HOST, "web_port": PORT}, self.dir)
         self.assertTrue(again.valid(token))
         for session in again.sessions.values():
             session["expires"] = time.time() - 1
         self.assertFalse(again.valid(token))
 
+    def test_nobody_gets_in_without_an_allowed_account(self):
+        for extra in ({"github_user_ids": []}, {"github_client_id": ""}):
+            gate, app = make(self.dir, **extra)
+            c = TestClient(Scoped(app, PORT), base_url=f"https://{HOST}")
+            self.assertFalse(gate.github_ready)
+            page = c.get("/login").text
+            self.assertNotIn("/auth/github", page)
+            self.assertIn("not set up", page)
+            self.assertEqual(c.get("/auth/github", follow_redirects=False).status_code, 401)
+            self.assertEqual(c.get("/auth/github/callback?code=x&state=y", follow_redirects=False).status_code, 401)
+
     def test_off_without_a_hostname(self):
-        gate = weblogin.Gate({}, Path(self.tmp.name))
+        gate = weblogin.Gate({}, self.dir)
         self.assertFalse(gate.enabled)
         self.assertFalse(gate.remote({"server": ("127.0.0.1", 8778)}))
 
