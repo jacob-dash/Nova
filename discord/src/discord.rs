@@ -17,7 +17,7 @@ use tokio::time::Instant;
 use tokio_tungstenite::tungstenite::Message;
 
 const USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) discord/1.0.9210 Chrome/134.0.6998.205 Electron/35.3.0 Safari/537.36";
-const BOT_AGENT: &str = "DiscordBot (https://github.com/ru-dash/nova-waifu, 0.1.0)";
+const BOT_AGENT: &str = "DiscordBot (https://github.com/jacob-dash/Nova, 0.1.0)";
 const DISCORD_EPOCH: u64 = 1_420_070_400_000;
 
 /// What the bridge needs to know of a channel.
