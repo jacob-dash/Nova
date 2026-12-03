@@ -20,7 +20,7 @@ class CompanionUITests(unittest.IsolatedAsyncioTestCase):
         async with async_playwright() as playwright:
             browser = await playwright.chromium.launch(headless=True)
             try:
-                page = await browser.new_page(viewport=dict(width=400, height=720))
+                page = await browser.new_page(viewport=dict(width=900, height=720))
                 async def route(request_route):
                     request = request_route.request
                     url = request.url
@@ -76,11 +76,15 @@ class CompanionUITests(unittest.IsolatedAsyncioTestCase):
                 await page.locator('#quiet-company').uncheck()
                 await page.wait_for_function('!NovaCompanion.quiet')
                 self.assertTrue(any('updates arrived' in text for text in await page.evaluate('notes')))
-                await page.set_viewport_size(dict(width=320, height=640))
+                await page.set_viewport_size(dict(width=600, height=640))
                 box = await page.locator('#companion-panel').bounding_box()
                 self.assertGreaterEqual(box['x'], 0)
-                self.assertLessEqual(box['x'] + box['width'], 320)
+                self.assertLessEqual(box['x'] + box['width'], 600)
                 self.assertLessEqual(box['y'] + box['height'], 640)
+                # On a phone the button and its panel are left out altogether (style.css).
+                await page.set_viewport_size(dict(width=400, height=720))
+                self.assertFalse(await page.locator('#btn-companion').is_visible())
+                self.assertFalse(await page.locator('#companion-panel').is_visible())
             finally:
                 await browser.close()
 

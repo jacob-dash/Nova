@@ -910,7 +910,30 @@ async def brief(args):
     return reply.json()["text"] + f"\n\nFull page: http://127.0.0.1:{port}/brief"
 
 
-LOOKUPS = {"brief": brief, "market": market, "calendar": calendar, "news": news, "anime": anime,
+async def weblogin(args):
+    """A one-time password for her page on the internet, from the running Nova
+    (app/weblogin.py), or with "off" every browser signed out."""
+    import httpx
+    port = toolkit.ctx.cfg.get("port", 8777)
+    off = args[:1] == ["off"]
+    try:
+        async with httpx.AsyncClient(timeout=15) as http:
+            reply = await http.post(f"http://127.0.0.1:{port}/api/weblogin", json={"action": "off" if off else "new"})
+    except httpx.HTTPError:
+        return "Nova isn't running, so there is no page to sign in to. Start her and try again."
+    if reply.status_code == 409:
+        return "My web page is not switched on: web_hostname in config.json is empty, or its port could not be opened."
+    if reply.status_code != 200:
+        return "This Nova does not have the web page yet; restart her to pick it up."
+    data = reply.json()
+    if off:
+        count = data.get("signed_out", 0)
+        return f"Signed out {count} browser{'' if count == 1 else 's'}. Any password I gave you earlier no longer works."
+    return (f"Sign in at <{data['url']}> with this password:\n`{data['password']}`\n"
+            f"It works once and lapses in {data['minutes']} minutes. `!weblogin off` signs every browser out.")
+
+
+LOOKUPS = {"brief": brief, "weblogin": weblogin, "market": market, "calendar": calendar, "news": news, "anime": anime,
            "subdomains": subdomains, "hosts": hosts, "whois": whois, "expand": expand, "sherlock": sherlock,
            "ip": ip, "wifi": wifi, "webcam": webcam, "metadata": metadata, "github": github,
            "records": records, "courts": courts, "recordread": recordread,

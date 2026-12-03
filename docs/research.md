@@ -1,6 +1,6 @@
 # Nova research workspace
 
-Restart Nova and open **Settings → Research workspace**, or visit
+Restart Nova and visit
 `http://127.0.0.1:8777/research.html`. Restart the Discord bridge for its shortcuts.
 The regular Nova setup installs the workspace dependencies, including CSS selector support for webpage research.
 

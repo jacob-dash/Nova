@@ -1,8 +1,11 @@
-"""Read-only telemetry for NewsMap, MarketWall, Nova, StreamWall and the game link."""
+"""Read-only telemetry for NewsMap, MarketWall, Nova, StreamWall, the game link and any
+service listed under "services" in config.json. Every sample also goes to the repairer
+(app/repair.py), which sends a T3 Code repair job for a service that stays broken."""
 import asyncio
 import json
 import math
 import os
+import re
 import time
 from collections import Counter
 from contextlib import asynccontextmanager, suppress
@@ -14,10 +17,15 @@ import httpx
 from fastapi import APIRouter
 from fastapi.responses import FileResponse
 
+from .repair import Repairer
+
 INTERVAL = 5
 BUCKET = 300          # 5-minute buckets
 WINDOW = 24 * 3600    # kept and shown: 24 hours
 ROOT = Path(__file__).resolve().parent.parent
+SERVICE_ID = re.compile(r"[a-z][a-z0-9_-]{0,30}")
+SERVICE_KEYS = ("name", "url", "health_path", "port", "project", "process", "logs", "repair", "repair_on", "notes")
+monitor = None   # the running Monitor, for plugins/service_repair.py
 
 
 def number(value):
@@ -40,6 +48,7 @@ class Monitor:
         self.latest = None
         self.lock = asyncio.Lock()
         self.path = Path(cfg.get("dashboard_history") or ROOT / "data" / "dashboard-history.json")
+        self.repair = Repairer(cfg, cfg.get("service_repair_state") or ROOT / "data" / "service-repair.json")
 
     def record(self, now, apps):
         start = int(now // BUCKET * BUCKET)
@@ -77,17 +86,101 @@ class Monitor:
         except OSError:
             pass
 
-    def sources(self):
+    def services(self):
+        """The registry: every monitored service, in page order. A service is a dict:
+
+            id, name        how it is keyed and shown
+            url             its local origin; health_path is what is fetched from it
+            port            for a service with no HTTP: the local port that must accept a connection
+            project         the T3 Code project (a name or a folder) repair jobs go to
+            process         words that pick its process out by name or command line
+            logs            log files (wildcards allowed; the newest match is read)
+            notes           anything a repair agent should know (how it is restarted, ...)
+            repair          false to never send a repair job for it
+            repair_on       which fault states get a job: down, disconnected, unhealthy
+
+        The five built in below have their own readers. "services" in config.json adds
+        more (checked over HTTP or by port) and can set any key above on a built-in one
+        by using its id. Nothing else has to change for a new service to be monitored,
+        shown and repaired."""
         from .newsmap import _env
-        env = _env(Path(self.cfg.get("newsmap_dir") or ROOT.parent / "NewsMap"))
+        news = Path(self.cfg.get("newsmap_dir") or ROOT.parent / "NewsMap")
+        env = _env(news)
         port = int(env.get("PORT") or 3000)
         public = env.get("PUBLIC_URL") or f"http://localhost:{port}"
-        return (
-            ("newsmap", "NewsMap", f"http://127.0.0.1:{port}", {"Host": urlsplit(public).netloc}),
-            ("marketwall", "MarketWall", self.cfg.get("market_wall_url") or "http://127.0.0.1:8792", {}),
-            ("nova", "Nova", f"http://127.0.0.1:{int(self.cfg.get('port') or 8777)}", {}),
-            ("streamwall", "StreamWall", self.cfg.get("stream_wall_url") or "http://127.0.0.1:8791", {}),
-        )
+        game = self.game_folder()
+        listed = [
+            dict(id="newsmap", name="NewsMap", url=f"http://127.0.0.1:{port}", headers={"Host": urlsplit(public).netloc},
+                 project=str(news), logs=[str(news / "data" / "logs" / "20*.log")]),
+            dict(id="marketwall", name="MarketWall", url=self.cfg.get("market_wall_url") or "http://127.0.0.1:8792"),
+            dict(id="nova", name="Nova", url=f"http://127.0.0.1:{int(self.cfg.get('port') or 8777)}", project=str(ROOT),
+                 logs=[str(news / "data" / "logs" / "nova-*.log")],
+                 notes="The monitor that sent this runs inside Nova, so she was alive enough to send it. The user "
+                       "may be talking to her: restart her only if the fix needs it."),
+            dict(id="streamwall", name="StreamWall", url=self.cfg.get("stream_wall_url") or "http://127.0.0.1:8791"),
+            dict(id="hytale", name="Hytale", kind="game", process=["meridian-proxy"],
+                 logs=[str(game.parent / "meridian-proxy.log"), str(game.parent / "logs" / "launcher.log")] if game else [],
+                 notes="This is the game companion (the Meridian proxy) and its link to a game server, read "
+                       "through its control port. Never put the server's address in anything you write."),
+        ]
+        for service in listed:
+            service.setdefault("kind", service["id"])
+        extra = self.cfg.get("services")
+        for entry in extra if isinstance(extra, list) else []:
+            if not isinstance(entry, dict) or not SERVICE_ID.fullmatch(str(entry.get("id") or "")):
+                continue
+            given = {k: entry[k] for k in SERVICE_KEYS if k in entry}
+            for key in ("process", "logs"):
+                if key in given:
+                    given[key] = [str(v) for v in (given[key] if isinstance(given[key], list) else [given[key]])]
+            known = next((s for s in listed if s["id"] == entry["id"]), None)
+            if known:
+                known.update(given)
+            else:
+                listed.append({"id": entry["id"], "kind": "http" if entry.get("url") else "tcp", **given,
+                               "name": str(entry.get("name") or entry["id"])[:40]})
+        return listed
+
+    async def check(self, client, service):
+        kind = service["kind"]
+        if kind == "game":
+            return await self.game()
+        if kind in ("http", "tcp"):
+            return await self.simple(client, service)
+        return await self.probe(client, service)
+
+    async def simple(self, client, service):
+        """A service from the config: up when its health path answers with success
+        (degraded when that answer is JSON saying ok: false, or an error status),
+        or, with no url, when its port accepts a connection."""
+        result = dict(id=service["id"], name=service["name"], status="down", latency_ms=None, metrics={}, detail="No response", data={})
+        start = time.monotonic()
+        try:
+            if service["kind"] == "tcp":
+                port = int(service.get("port") or 0)
+                result["checked"] = f"a TCP connection to 127.0.0.1:{port}"
+                _, writer = await asyncio.wait_for(asyncio.open_connection("127.0.0.1", port), 2)
+                writer.close()
+                result.update(status="up", detail="Port open")
+            else:
+                base = local_base(service["url"])
+                path = str(service.get("health_path") or "/")
+                path = path if path.startswith("/") else "/" + path
+                result.update(url=base, checked=f"GET {base}{path}")
+                response = await client.get(base + path)
+                result["metrics"] = {"http": response.status_code}
+                said_no = False
+                with suppress(ValueError):
+                    body = response.json() if len(response.content) < 200_000 else None
+                    said_no = isinstance(body, dict) and body.get("ok") is False
+                if response.is_success and not said_no:
+                    result.update(status="up", detail="Responding")
+                else:
+                    result.update(status="degraded", detail="Reports it is not ok" if response.is_success else f"HTTP {response.status_code}")
+            result["latency_ms"] = round((time.monotonic() - start) * 1000, 1)
+        except (httpx.HTTPError, OSError, ValueError, TypeError, asyncio.TimeoutError) as e:
+            result["error"] = f"{type(e).__name__}: {e}"[:160]
+        return result
 
     async def read(self, client, base, path, headers, health=False):
         start = time.monotonic()
@@ -102,12 +195,15 @@ class Monitor:
         return data, latency
 
     async def probe(self, client, source):
+        if isinstance(source, dict):
+            source = (source["id"], source["name"], source["url"], source.get("headers") or {})
         ident, name, base, headers = source
         result = dict(id=ident, name=name, status="down", latency_ms=None, metrics={}, detail="No response", data={})
         try:
             base = local_base(base)
             result["url"] = base
             path = {"newsmap": "/api/health", "marketwall": "/api/board", "nova": "/api/status", "streamwall": "/api/state"}[ident]
+            result["checked"] = f"GET {base}{path}, which must answer with this app's usual data"
             data, latency = await self.read(client, base, path, headers, health=ident == "newsmap")
             if ident == "newsmap":
                 if not isinstance(data.get("ok"), bool) or number(data.get("events")) is None: raise ValueError("Unexpected health data")
@@ -136,7 +232,8 @@ class Monitor:
                     "slots": [{"index": i, "title": str(s.get("title") or "Untitled stream")[:120], "channel": str(s.get("channel") or s.get("place") or "")[:60], "live": s.get("live") if isinstance(s.get("live"), bool) else None, "audio": data.get("audio") == i} if isinstance(s, dict) else None for i, s in enumerate(data["slots"][:36])]}
                 result.update(status="up", detail="Responding")
             result["latency_ms"] = latency
-        except (httpx.HTTPError, ValueError, TypeError, KeyError):
+        except (httpx.HTTPError, ValueError, TypeError, KeyError) as e:
+            result["error"] = f"{type(e).__name__}: {e}"[:160]
             return result
 
         # Optional statistics failing must not invent zero values or hide primary health.
@@ -214,16 +311,21 @@ class Monitor:
         result = dict(id="hytale", name="Hytale", status="down", latency_ms=None, metrics={}, detail="Not running", data={})
         folder = self.game_folder()
         if folder is None:
-            result["detail"] = "Not set up (game_link)"
+            result.update(detail="Not set up (game_link)", fault="unconfigured")   # nothing to repair
             return result
+        result["checked"] = ("the game companion's control port (named in its control folder) must answer "
+                             "and report a session that is playing on a server")
         found = []
         try:
             for entry in folder.glob("*.json"):
                 with suppress(OSError, ValueError, TypeError, KeyError):
                     about = json.loads(entry.read_text(encoding="utf-8"))
                     found.append((int(about.get("started") or 0), int(about["port"]), str(about["token"])))
+                    if isinstance(about.get("pid"), int):   # checked against the live process list before use
+                        result.setdefault("pids", []).append({"pid": about["pid"], "started": int(about.get("started") or 0)})
         except OSError:
             return result
+        result["ports"] = [port for _, port, _ in found]
         for _, port, token in sorted(found, reverse=True):
             start = time.monotonic()
             try:
@@ -251,7 +353,7 @@ class Monitor:
             if best and best.get("phase") == "PLAYING":
                 result.update(status="up", detail="Connected")
             else:
-                result.update(status="degraded", detail="Running, not on a server" if not sessions else "Joining")
+                result.update(status="degraded", detail="Running, not on a server" if not sessions else "Joining", fault="disconnected")
             return result
         return result
 
@@ -260,10 +362,18 @@ class Monitor:
             if self.latest and time.time() - self.latest["time"] < INTERVAL:
                 return self.latest
             async with httpx.AsyncClient(timeout=2.5, trust_env=False, follow_redirects=False) as client:
-                apps = await asyncio.gather(*(self.probe(client, s) for s in self.sources()), self.game())
+                services = self.services()
+                apps = await asyncio.gather(*(self.check(client, s) for s in services))
             now = time.time()
-            self.latest = {"time": now, "apps": apps}
             self.record(now, apps)
+            if self.repair.opt["enabled"]:
+                try:
+                    await self.repair.observe(now, apps, {s["id"]: s for s in services})
+                except Exception as e:   # the repairer must never cost a sample
+                    print(f"[service repair] {type(e).__name__}: {e}")
+                for app in apps:
+                    app["repair"] = self.repair.snapshot(app["id"])
+            self.latest = {"time": now, "apps": apps, "repair": self.repair.summary()}
             return self.latest
 
     async def run(self):
@@ -282,11 +392,12 @@ class Monitor:
 
 
 def make_router(cfg=None):
-    monitor = Monitor(cfg or {})
+    global monitor
+    monitor = watched = Monitor(cfg or {})
 
     @asynccontextmanager
     async def lifespan(app):
-        task = asyncio.create_task(monitor.run())
+        task = asyncio.create_task(watched.run())
         try: yield
         finally:
             task.cancel()
@@ -303,8 +414,13 @@ def make_router(cfg=None):
         return FileResponse(ROOT / "web/research.html")
 
     @router.get("/api/dashboard")
-    async def snapshot():
-        latest = await monitor.collect()
-        return {**latest, "series": monitor.series(), "interval": INTERVAL, "bucket_seconds": BUCKET, "window_seconds": WINDOW}
+    async def api_snapshot():
+        return await snapshot()
 
     return router
+
+
+async def snapshot():
+    """What /api/dashboard answers; also served, cleaned, on the status port (app/statuspage.py)."""
+    latest = await monitor.collect()
+    return {**latest, "series": monitor.series(), "interval": INTERVAL, "bucket_seconds": BUCKET, "window_seconds": WINDOW}

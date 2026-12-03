@@ -181,6 +181,7 @@ const COMMANDS: &[(&str, &str)] = &[
     ("wakeup", "wakeup"), ("wakemeup", "wakeup"), ("alarm", "wakeup"),
     ("image", "image"), ("img", "image"), ("draw", "image"), ("imagine", "image"),
     ("brief", "brief"), ("morning", "brief"),
+    ("weblogin", "weblogin"),
     ("onlinehytale", "onlinehytale"), ("seenhytale", "seenhytale"), ("joindatehytale", "joindatehytale"), ("playtimehytale", "playtimehytale"), ("statshytale", "statshytale"),
 ];
 
@@ -284,6 +285,9 @@ const HELP_GROUPS: &[(&str, &[(&str, &str)])] = &[
         ("daily", "`!dailyreminder [weekdays] TIME WHAT` - every day (or every weekday) at TIME, like `!dailyreminder 10am wake me up, I have to work`"),
         ("wakeup", "`!wakeup [weekdays] TIME [WHAT]` - a daily wake-up call: I ring you until you answer, then give you the morning brief. A daily reminder that says wake or get up is one too"),
     ]),
+    ("My page in a browser (DM only)", &[
+        ("weblogin", "`!weblogin` - a one-time password and the link to sign in to my page in a browser, from anywhere; `!weblogin off` signs every browser out"),
+    ]),
 ];
 const HELP_CALLS: (&str, &[&str]) = ("Calls (in my call account's DM)", &[
     "`!call` - I ring you",
@@ -323,7 +327,7 @@ pub fn private_lookup(name: &str, rest: &str) -> bool {
     SOURCE_LOOKUPS.contains(&name)
         || name == "expand"
         || OPERATIONS.contains(&name)
-        || ["wifi", "webcam", "metadata", "osint", "breaches", "investigations", "research", "researchjob", "briefing", "brief"].contains(&name)
+        || ["wifi", "webcam", "metadata", "osint", "breaches", "investigations", "research", "researchjob", "briefing", "brief", "weblogin"].contains(&name)
         || (name == "ip" && rest.trim().is_empty())
 }
 
@@ -380,6 +384,13 @@ pub fn lookup_words(name: &str, rest: &str) -> Result<Vec<String>, String> {
             one(rest)
         } else {
             Err("Use `!researchjob [ID]`.".into())
+        };
+    }
+    if name == "weblogin" {
+        return match rest.to_lowercase().as_str() {
+            "" => Ok(vec![]),
+            "off" => one("off"),
+            _ => Err("Use `!weblogin` or `!weblogin off`.".into()),
         };
     }
     if ["investigations", "briefing", "brief"].contains(&name) {

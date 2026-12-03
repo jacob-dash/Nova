@@ -516,7 +516,7 @@ async def expand_url(args, ctx):
         url = str(args.get("url") or "").strip()
         seen = set()
         async with asyncio.timeout(SECONDS):
-            async with httpx.AsyncClient(headers=web.HEADERS, follow_redirects=False,
+            async with web.public_client(headers=web.HEADERS, follow_redirects=False,
                                          timeout=httpx.Timeout(10, connect=8)) as client:
                 for hop in range(MAX_HOPS + 1):
                     # Same public-address guard as Nova's page reader, at every hop.

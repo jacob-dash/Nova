@@ -209,7 +209,7 @@ class Nova {
    *  true or false (without it the answer is no); autoApprove false makes
    *  every tool that is not marked safe ask, as the page's switch does.
    *  images: pictures that come with the message, each as base64. */
-  async ask(text, onSpeech = () => {}, { onText, onApproval, autoApprove = true, images = null, delivery = null } = {}) {
+  async ask(text, onSpeech = () => {}, { onText, onApproval, autoApprove = true, images = null, delivery = null, tools = true } = {}) {
     await this.connect();
     // A reply still under way is cut off by the new message. Nova then sends a
     // 'done' for the old one: everything up to and including it is not ours.
@@ -272,7 +272,7 @@ class Nova {
       this.ws.send(JSON.stringify({ type: 'settings', auto_approve: autoApprove }));
       // Pictures go the way the page sends them: base64 in the same message.
       // Nova checks and shrinks them and shows them to her (app/vision.py).
-      this.ws.send(JSON.stringify({ type: 'user', text, delivery, ...(images?.length ? { images: images.map((data) => ({ data })) } : {}) }));
+      this.ws.send(JSON.stringify({ type: 'user', text, delivery, ...(tools ? {} : { tools: false }), ...(images?.length ? { images: images.map((data) => ({ data })) } : {}) }));
     });
   }
 
@@ -365,7 +365,8 @@ function pieces(text, room = MESSAGE_ROOM) {
 
 /** Post text in a channel, in as many messages as it takes. */
 async function post(channel, text) {
-  for (const piece of pieces(text)) await channel.send(piece);
+  // Nobody is pinged by anything she posts, @everyone included.
+  for (const piece of pieces(text)) await channel.send({ content: piece, allowedMentions: { parse: [] } });
 }
 
 /** Show her as typing in a channel until the returned function is called.
@@ -439,6 +440,7 @@ const COMMANDS = {
   wakeup: 'wakeup', wakemeup: 'wakeup', alarm: 'wakeup',
   image: 'image', img: 'image', draw: 'image', imagine: 'image',
   brief: 'brief', morning: 'brief',
+  weblogin: 'weblogin',
 };
 // What !help posts: one line per command, in groups. A line whose command is
 // not in COMMANDS is left out, so only commands that exist are listed.
@@ -525,6 +527,9 @@ const HELP_GROUPS = [
     ['daily', '`!dailyreminder [weekdays] TIME WHAT` - every day (or every weekday) at TIME, like `!dailyreminder 10am wake me up, I have to work`'],
     ['wakeup', '`!wakeup [weekdays] TIME [WHAT]` - a daily wake-up call: I ring you until you answer, then give you the morning brief. A daily reminder that says wake or get up is one too'],
   ]],
+  ['My page in a browser (DM only)', [
+    ['weblogin', '`!weblogin` - a one-time password and the link to sign in to my page in a browser, from anywhere; `!weblogin off` signs every browser out'],
+  ]],
 ];
 const HELP_CALLS = ['Calls (in my call account\'s DM)', [
   '`!call` - I ring you',
@@ -554,7 +559,7 @@ function commandIn(text) {
 function privateLookup(name, rest) {
   if (SOURCE_LOOKUPS.includes(name)) return true;
   if (['expand', 'privateurl', 'expandproxy', 'dnssec', 'dorks', 'discordsearch', 'discordarchive', 'risks', 'kev', 'signals', 'canaries', 'workbench', 'ops'].includes(name)) return true;
-  return ['wifi', 'webcam', 'metadata', 'osint', 'breaches', 'investigations', 'research', 'researchjob', 'briefing', 'brief'].includes(name) || (name === 'ip' && !rest.trim());
+  return ['wifi', 'webcam', 'metadata', 'osint', 'breaches', 'investigations', 'research', 'researchjob', 'briefing', 'brief', 'weblogin'].includes(name) || (name === 'ip' && !rest.trim());
 }
 
 /** Run lookup.py with Nova's Python and give back what it printed. No shell:
@@ -581,6 +586,7 @@ function lookupWords(name, rest) {
   if (['vt', 'urlscan', 'exposure', 'breaches'].includes(name)) return rest && rest.length <= 2048 && !/\s/.test(rest) ? [rest.replace(/^<([^<>]+)>$/, '$1')] : `Use \`!${name} TARGET\`.`;
   if (name === 'research') return rest && rest.length <= 500 ? [rest] : 'Use `!research QUERY`.';
   if (name === 'researchjob') return !rest || /^[a-f0-9]{16}$/.test(rest) ? (rest ? [rest] : []) : 'Use `!researchjob [ID]`.';
+  if (name === 'weblogin') return !rest ? [] : rest.toLowerCase() === 'off' ? ['off'] : 'Use `!weblogin` or `!weblogin off`.';
   if (['investigations', 'briefing', 'brief'].includes(name)) return rest ? `Use \`!${name}\` without arguments.` : [];
   // Preserve quoted county/state names and the entire query; Python validates
   // these options. execFile receives one literal argument, never shell code.
@@ -1955,7 +1961,10 @@ async function main(test = null, helper = null) {
           log('you picked up the wake-up call');
           await pause(1500);                  // the phone needs a moment before it plays sound
           const text = await Promise.race([brief, pause(20e3).then(() => '')]);
-          if (call === mine) void said(wakeNote(items, text));
+          // The brief holds mail subjects and invites written by others and
+          // nobody has spoken yet, so this turn runs with her tools off, like
+          // every other turn she starts on her own (reminders, the spoken brief).
+          if (call === mine) void said(wakeNote(items, text), { tools: false });
           return;                             // an ordinary call from here, until they hang up
         }
         leave();
@@ -2136,7 +2145,10 @@ async function main(test = null, helper = null) {
     }
     if (!mentioned) return null;
     asking?.settle(false);      // as in the DM: something new takes the question back
-    const where = channel.name ? `#${channel.name}` : 'a group chat';
+    // Anyone in a server can name a thread, and the name goes into what she
+    // is told, so only plain name characters are kept (as in bridge.rs).
+    const plain = [...String(channel.name || '')].filter((c) => /[\p{L}\p{N}_-]/u.test(c)).slice(0, 32).join('');
+    const where = channel.name ? (plain ? `#${plain}` : 'a server channel') : 'a group chat';
     // She is told where she is: her answer is not private there.
     const told = `${words || (shared.length ? 'Look at this.' : 'Hey Nova.')}\n[written in ${where} on Discord, where other people can read your answer]`;
     if (shared.length) return showed(channel, told, shared);
@@ -2191,7 +2203,7 @@ async function main(test = null, helper = null) {
    *  written is the DM message's channel; stopped is when the owner stopped
    *  talking, for the log's timing of a spoken turn; images are the pictures
    *  that came with a written message, as base64. */
-  async function said(text, { written = null, stopped = 0, images = null, delivery = null } = {}) {
+  async function said(text, { written = null, stopped = 0, images = null, delivery = null, tools = true } = {}) {
     turn?.abort();
     const mine = turn = new AbortController();
     call?.media?.hush();
@@ -2222,7 +2234,7 @@ async function main(test = null, helper = null) {
         onText: say,
         onApproval: (tool, reason) => (APPROVE_ALL && !ALWAYS_ASKS.has(tool?.name)
           ? approveUnasked(tool, reason) : askOwner(tool, reason, say, mine.signal, written)),
-      } : APPROVE_ALL ? {
+      } : !tools ? { delivery, tools } : APPROVE_ALL ? {
         // Spoken, in a call. A tool in ALWAYS_ASKS still waits for a written
         // yes or no, asked for in the DM of the call.
         onApproval: (tool, reason) => (ALWAYS_ASKS.has(tool?.name) && call?.channel

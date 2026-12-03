@@ -51,7 +51,12 @@ impl Channel {
     /// How a place that is not the DM is called: "#general" or "a group chat".
     fn place(&self) -> String {
         match self {
-            Channel::Discord { name: Some(name), .. } | Channel::Console { name: Some(name) } => format!("#{name}"),
+            // Anyone in a server can name a thread, and the name goes into
+            // what she is told, so only plain name characters are kept.
+            Channel::Discord { name: Some(name), .. } | Channel::Console { name: Some(name) } => {
+                let plain: String = name.chars().filter(|c| c.is_alphanumeric() || *c == '-' || *c == '_').take(32).collect();
+                if plain.is_empty() { "a server channel".to_string() } else { format!("#{plain}") }
+            }
             _ => "a group chat".to_string(),
         }
     }
@@ -787,15 +792,31 @@ impl App {
         let order = base64::engine::general_purpose::STANDARD.encode(action.to_string());
         let mut command = tokio::process::Command::new(self.cfg.node());
         command.arg(self.cfg.here.join("bridge.mjs")).arg("--helper").arg(order).current_dir(&self.cfg.here).stdin(Stdio::piped()).stdout(Stdio::null());
-        // Whatever Node prints when it crashes goes to the log.
-        let crash = std::fs::OpenOptions::new().append(true).create(true).open(&self.cfg.log_file);
-        command.stderr(crash.map_or_else(|_| Stdio::null(), Stdio::from));
+        // Whatever Node prints when it crashes goes to the log, through scrub().
+        command.stderr(Stdio::piped());
         #[cfg(windows)]
         command.creation_flags(NO_WINDOW);
         let mut child = match command.spawn() {
             Ok(child) => child,
             Err(e) => return log!("could not start the call helper ({}): {e}", self.cfg.node().display()),
         };
+        if let Some(mut errors) = child.stderr.take() {
+            spawn_local(async move {
+                let mut held = Vec::new();
+                let mut chunk = [0u8; 4096];
+                while let Ok(n) = errors.read(&mut chunk).await {
+                    if n == 0 { break; }
+                    held.extend_from_slice(&chunk[..n]);
+                    while let Some(end) = held.iter().position(|&b| b == b'\n') {
+                        let line: Vec<u8> = held.drain(..=end).collect();
+                        let line = String::from_utf8_lossy(&line);
+                        if !line.trim().is_empty() { log!("  helper: {}", line.trim_end()); }
+                    }
+                }
+                let rest = String::from_utf8_lossy(&held);
+                if !rest.trim().is_empty() { log!("  helper: {}", rest.trim_end()); }
+            });
+        }
         let what = action["action"].as_str().unwrap_or("call").to_string();
         log!("call helper started ({what}, process {})", child.id().unwrap_or(0));
         let (tx, mut lines) = mpsc::unbounded_channel::<String>();

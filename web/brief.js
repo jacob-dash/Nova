@@ -254,6 +254,10 @@ async function openMail(m) {
   const head = h('div', 'mailhead');
   head.append(h('h3', '', m.subject), h('p', 'mailmeta', `${m.from} · ${m.when}`));
   const frame = document.createElement('iframe');
+  // This sandbox and the CSP below are what keep mail HTML from running as
+  // Nova's own page (which can drive her whole API). The server's clean-up of
+  // the HTML is a best effort only: never add allow-scripts, allow-same-origin
+  // or allow-forms here.
   frame.setAttribute('sandbox', 'allow-popups allow-popups-to-escape-sandbox');
   frame.className = 'mailbody';
   const actions = h('div', 'mailactions');

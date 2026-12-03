@@ -13,10 +13,13 @@ import asyncio
 import ipaddress
 import json
 import re
+import socket
 import time
+import zlib
 from html.parser import HTMLParser
 from urllib.parse import quote, urlsplit
 
+import httpcore
 import httpx
 
 MAX_BYTES = 2_000_000     # downloaded per page; the rest is dropped
@@ -49,6 +52,99 @@ class WebError(Exception):
 
 
 # ------------------------------------------------------------- fetching ----
+def _public_ip(ip):
+    ip = getattr(ip, "ipv4_mapped", None) or ip
+    if not ip.is_global or ip.is_multicast or ip.is_reserved or getattr(ip, "is_site_local", False):
+        return None
+    return ip
+
+
+class _PublicOnly(httpcore.AsyncNetworkBackend):
+    """Resolves each host itself at the moment of connecting, refuses if any
+    address is on this PC or the local network, and dials the address it
+    checked. A name that answers public for the check and 127.0.0.1 for the
+    connection (DNS rebinding) cannot slip between the two. TLS still
+    verifies the certificate against the host name."""
+
+    def __init__(self):
+        self._inner = httpcore.AnyIOBackend()
+
+    async def connect_tcp(self, host, port, timeout=None, local_address=None, socket_options=None):
+        try:
+            found = await asyncio.get_running_loop().getaddrinfo(host, port, type=socket.SOCK_STREAM)
+        except OSError:
+            raise httpcore.ConnectError(f"Could not find the site {host}.") from None
+        ips = []
+        for info in found:
+            ip = _public_ip(ipaddress.ip_address(info[4][0].split("%")[0]))
+            if ip is None:
+                raise httpcore.ConnectError(f"{host} is on this PC or the local network.")
+            ips.append(str(ip))
+        error = httpcore.ConnectError(f"Could not reach {host}.")
+        for ip in dict.fromkeys(ips):
+            try:
+                return await self._inner.connect_tcp(ip, port, timeout, local_address, socket_options)
+            except (httpcore.ConnectError, httpcore.ConnectTimeout) as e:
+                error = e
+        raise error
+
+    async def connect_unix_socket(self, *args, **kwargs):
+        raise httpcore.ConnectError("Not a web address.")
+
+    async def sleep(self, seconds):
+        await self._inner.sleep(seconds)
+
+
+def public_client(**options) -> httpx.AsyncClient:
+    """An httpx client that can only reach the public internet (see
+    _PublicOnly) and ignores proxy settings from the environment."""
+    transport = httpx.AsyncHTTPTransport()
+    transport._pool._network_backend = _PublicOnly()
+    return httpx.AsyncClient(transport=transport, trust_env=False, **options)
+
+
+async def iter_limited(response, limit: int):
+    """The body in chunks, decompressed here rather than by httpx, and never
+    more than limit + 1 bytes in all, so a small gzip bomb cannot fill memory.
+    Read past limit means the body was longer than that."""
+    try:
+        held = response.content  # already in memory (not a stream, or read before)
+    except httpx.ResponseNotRead:
+        held = None
+    if held is not None:
+        yield held[:limit + 1]
+        return
+    coding = response.headers.get("content-encoding", "").strip().lower()
+    if coding in ("", "identity"):
+        unpack = None
+    elif coding in ("gzip", "x-gzip", "deflate"):
+        unpack = zlib.decompressobj(zlib.MAX_WBITS | 32)  # gzip or zlib, told apart by header
+    else:
+        raise WebError(f"The site sent its answer packed as {coding[:20]}, which is not read.")
+    total = 0
+    async for chunk in response.aiter_raw():
+        if unpack is not None:
+            try:
+                chunk = unpack.decompress(unpack.unconsumed_tail + chunk, limit + 1 - total)
+            except zlib.error:
+                raise WebError("The site sent a damaged answer.") from None
+        total += len(chunk)
+        yield chunk
+        if total > limit:
+            return
+
+
+async def read_limited(response, limit: int, *, strict: bool = False) -> bytes:
+    """Up to limit bytes of the body (see iter_limited). strict raises when
+    the body is longer; otherwise it is cut."""
+    body = bytearray()
+    async for chunk in iter_limited(response, limit):
+        body += chunk
+    if len(body) > limit and strict:
+        raise ValueError("Response exceeded the download size limit.")
+    return bytes(body[:limit])
+
+
 async def _check_public(url: str):
     parts = urlsplit(url)
     if parts.scheme not in ("http", "https") or not parts.hostname:
@@ -62,7 +158,7 @@ async def _check_public(url: str):
     for info in found:
         ip = ipaddress.ip_address(info[4][0].split("%")[0])
         ip = getattr(ip, "ipv4_mapped", None) or ip
-        if not ip.is_global:
+        if _public_ip(ip) is None:
             raise WebError(
                 f"{parts.hostname} is on this PC or the local network, and this tool "
                 "only reads the public internet."
@@ -81,7 +177,7 @@ async def _get(url: str, accept=None):
 
 async def _get_as(url, agent, accept):
     headers = dict(HEADERS, **{"User-Agent": agent}, **({"Accept": accept} if accept else {}))
-    async with httpx.AsyncClient(
+    async with public_client(
         headers=headers, follow_redirects=False, timeout=httpx.Timeout(10, connect=8)
     ) as client:
         for _ in range(MAX_REDIRECTS + 1):
@@ -93,12 +189,8 @@ async def _get_as(url, agent, accept):
                 kind = r.headers.get("content-type", "").split(";")[0].strip().lower()
                 if r.status_code < 400 and kind and not accept and not kind.startswith(TEXT_TYPES):
                     return r.status_code, kind, "", str(r.url)  # not worth downloading
-                body = bytearray()
-                async for chunk in r.aiter_bytes():
-                    body += chunk
-                    if len(body) >= MAX_BYTES:
-                        break
-                return r.status_code, kind, _decode(bytes(body[:MAX_BYTES]), r.charset_encoding), str(r.url)
+                body = await read_limited(r, MAX_BYTES)
+                return r.status_code, kind, _decode(body, r.charset_encoding), str(r.url)
     raise WebError("That address redirected too many times.")
 
 

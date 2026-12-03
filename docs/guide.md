@@ -134,7 +134,7 @@ T3 Code through its `t3` command-line tool and never sends anything to a thread.
 
 Type **`!brief`** in Nova's chat (opens the brief, gathered fresh, in the same
 tab each time) or in your Discord DM (posts it as text with a link), or open
-<http://127.0.0.1:8777/brief> (also **Morning brief** under the gear). It is one
+<http://127.0.0.1:8777/brief> (or type `!brief` to her on the page). It is one
 screen with no scrolling, sized to fill a 4K monitor:
 
 - **Coding agents**: what changed since your last brief. What needs you
@@ -180,6 +180,9 @@ Run `setup-tools.ps1` once and restart Nova. See
 **Application dashboard:** Open <http://127.0.0.1:8777/dashboard> for live status,
 graphs and app statistics from NewsMap, MarketWall, Nova and StreamWall. It is a
 single read-only monitoring page. See [monitoring details](operations-dashboard.md).
+With `"service_repair": {"enabled": true}` in `config.json`, a service that stays
+down, disconnected or unhealthy gets a T3 Code repair job by itself, and Nova tells
+you how it ends; more services are added under `"services"`. Both are described there.
 
 **Nova tooling:** The security workbench, Burp XML imports, Canarytoken management,
 public research, risk register and signal observations are Nova tools. Discord DM commands
@@ -254,6 +257,58 @@ file there when she starts; nothing in `app/` changes. They come with:
 | `read_clipboard` | `clipboard.py` | The text or file names you last copied | always |
 | `send_screenshots` | `screenshots.py` | "Send me a screenshot of my monitors." Saves one full-size PNG per monitor in `%LOCALAPPDATA%\waifu\screenshots` and hands the files over where you asked: attached in Discord (a JPEG copy when a PNG is over Discord's 10 MB), or as a card on her page with the pictures and an Open folder button. She is not shown the pictures herself. Optional `monitor` for just one. "One screenshot of all my monitors together" sets `combined`: a single PNG of the whole virtual screen, the monitors side by side as Windows arranges them, delivered the same way. `screenshot_keep` (default 300) is how many files the folder keeps | always, with a privacy warning; over Discord even with `DISCORD_APPROVE_ALL=1` |
 | `generate_image` | `image_gen.py` | Drawings, logos, diagrams and stylized scenes made as SVG by the existing Claude Code subscription, then rendered locally to PNG with resvg. No separate image API, API key or paid fallback; subscription usage limits still apply. Claude does not natively render photorealistic raster images. Discord `!image` and `!draw` use the same path. `image_claude_model` optionally overrides the tool model; `image_hourly_limit` defaults to 30. | no |
+| `publish_subdomain`, `remove_subdomain`, `list_subdomains` | `cloudflare_sites.py` | Put a site running on this PC online at `name.<your domain>` through the Cloudflare Tunnel (a tunnel rule plus a proxied CNAME), take one down, or list what is published and whether the tunnel is connected. Only local or home-network addresses can be published, and only records that point at the tunnel are ever changed or removed | publishing always; removing unless auto-approve is on; listing never |
+| `list_zone_settings`, `set_zone_setting` | `cloudflare_sites.py` | "Make my domain HTTPS only." Reads or changes the Cloudflare HTTPS settings of the whole domain: `always_use_https`, `automatic_https_rewrites`, `opportunistic_encryption`, `tls_1_3`, `min_tls_version`, `ssl` and `hsts`. A change reports the value before and after. HSTS defaults to 30 days without subdomains and is never preloaded | listing never; changing unless auto-approve is on; **turning HSTS on, changing the SSL mode or weakening HTTPS always asks** |
+| `list_dns_records` | `cloudflare_sites.py` | The domain's DNS records at Cloudflare (type, name, target, proxied or not), or those of one hostname. Read-only | no |
+
+### Cloudflare tools setup
+
+The Cloudflare tools read five keys from `config.json`: `cloudflare_key_file`
+(a text file holding only the API token, kept outside the project, for example
+`%LOCALAPPDATA%\waifu\cloudflare.key`), `cloudflare_account_id`,
+`cloudflare_zone_id`, `cloudflare_tunnel_id` and `cloudflare_domain`. Each may
+instead be set in the environment under the same name in upper case, and the
+token as `CLOUDFLARE_API_TOKEN`. The token is read each time a tool runs; it is
+never shown to the model, logged or stored anywhere else. The zone settings and
+DNS listing tools need only the token and `cloudflare_zone_id`.
+
+Create the token under My Profile > API Tokens with only these permissions,
+limited to the one zone and account:
+
+| Permission | Needed for |
+| --- | --- |
+| Zone > Zone > Read | all of them |
+| Zone > Zone Settings > Edit | `list_zone_settings`, `set_zone_setting` |
+| Zone > DNS > Edit | publishing and removing subdomains, `list_dns_records` |
+| Account > Cloudflare Tunnel > Edit | publishing, removing and listing subdomains |
+
+When the token lacks one, the tool's answer names the missing permission.
+Settings apply to every subdomain on the domain. HSTS is hard to undo: browsers
+that have seen it refuse plain HTTP until its max-age runs out, so it is only
+turned on when asked for by name.
+
+### Her page in a browser, from anywhere (`web_hostname`)
+
+With `web_hostname` set in `config.json` (for example `nova.example.com`) she
+also listens on a second loopback port, `web_port` (8778), and that port is the
+only one the Cloudflare Tunnel is pointed at (`web_hostname` ->
+`http://127.0.0.1:8778`, plus a proxied CNAME to the tunnel). Her ordinary port
+is never published. Everything arriving on the second port has to be signed in:
+
+1. Send `!weblogin` in the Discord DM. She answers with the link and a one-time
+   password (works once, lapses in ten minutes; asking again replaces it).
+2. Type it at `https://<web_hostname>/login`. The browser stays signed in for
+   `web_session_days` (30) through a cookie only that site can read.
+3. `!weblogin off` signs every browser out and cancels a waiting password.
+
+Not signed in, a visitor gets the sign-in page and nothing else: no files, no
+API, no socket. Five wrong passwords from one address lock that address out
+for ten minutes. The CLI's tool channel (`/mcp`) and the door that hands out
+passwords (`/api/weblogin`) are never served on that port, signed in or not.
+Signed in, it is her whole page with everything she can do on the PC, so treat
+a signed-in browser like the PC itself and use `!weblogin off` if a phone or
+laptop goes missing. The mic key and other PC-side events stay with the page on
+the PC. The code is `app/weblogin.py`; `tests/test_weblogin.py` checks the rules.
 
 ### Network, metadata and GitHub contact tools
 

@@ -2,6 +2,7 @@
 import asyncio
 import json
 import re
+import socket
 import subprocess
 import sys
 import threading
@@ -10,18 +11,19 @@ import uuid
 import webbrowser
 from datetime import datetime
 from pathlib import Path
+from urllib.parse import urlsplit
 
 import httpx
 import uvicorn
 from fastapi import FastAPI, Request, Response, WebSocket, WebSocketDisconnect
-from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 
 from .llm import LLMError, Refused, check, complete_once, make_turn, model_label, on_usage
 from .memory import Memory
 from .companion import Companion, quiet_status
-from . import cli, models, toolkit, vision
-from .tools import DESKTOP, HOME, IMAGE_TOOLS, NO_WINDOW, approval_level, catalog, run_tool, validate_args
+from . import cli, models, statuspage, toolkit, vision, weblogin
+from .tools import DESKTOP, HOME, IMAGE_TOOLS, NO_WINDOW, approval_level, builtin_risk, catalog, run_tool, validate_args
 from .voice import FISH_RATE, SOUNDS, Voice
 from .hearing import wav_delivery, delivery_context
 
@@ -53,6 +55,18 @@ UI_KEYS = {"scene": str, "backdrop": bool, "voice_volume": int}  # voice_volume:
 
 ALLOWED_HOSTS = {f"{h}:{CFG['port']}" for h in ("127.0.0.1", "localhost")}
 ALLOWED_ORIGINS = {f"http://{h}" for h in ALLOWED_HOSTS}
+# Who may put her page in a frame: herself, the Market Wall's window (her page behind the charts) and the
+# Stream Wall (the App Monitor and Research dashboards on its tiles).
+_WALLS = [urlsplit(str(CFG.get(key) or default)) for key, default in (
+    ("market_wall_url", "http://127.0.0.1:8792"), ("stream_wall_url", "http://127.0.0.1:8791"))]
+FRAME_ANCESTORS = " ".join(
+    ["'self'"] + sorted({f"{w.scheme}://{h}:{w.port or 80}" for w in _WALLS for h in ("127.0.0.1", "localhost")})
+)
+LOOPBACK = {"127.0.0.1", "localhost", "::1"}
+# Her page on the internet: a second port, behind a sign-in, for the tunnel (see weblogin.py).
+GATE = weblogin.Gate(CFG, ROOT / "data")
+# The App Monitor on the internet: a third port, read-only, for the tunnel (see statuspage.py).
+STATUS = statuspage.StatusPort(CFG)
 
 
 # ---------------------------------------------------------------- prompt ----
@@ -319,6 +333,7 @@ class Session:
         self.pending = {}
         self.auto_approve = True  # the default; the page can switch it off
         self.remote = None  # set by a client that is not the page: the Discord bridge
+        self.web = False    # her page, but opened over the internet (see weblogin.py)
         self.successful_steps = []
         self.turn_id = None
         self.sequence_failed = False
@@ -345,7 +360,7 @@ class Session:
         # A tool can also flag one particular call as risky (a click that could
         # buy or send something): that always waits for the user, with the reason.
         level = approval_level(call["name"])
-        reason = toolkit.risk(call["name"], call["args"])
+        reason = toolkit.risk(call["name"], call["args"]) or builtin_risk(call["name"], call["args"])
         if not reason and (level == "safe" or (level == "ask" and self.auto_approve)):
             return True
         future = asyncio.get_running_loop().create_future()
@@ -569,8 +584,10 @@ async def speak_up(note, notice=None) -> bool:
 async def tell_page(**event) -> bool:
     """Pass an event from a plugin to the open page (the newest, should there be
     two), such as the mic key being pressed. False when no page is open. A
-    remote client (the Discord bridge) is not a page and is passed over."""
-    pages = [s for s in sessions if not s.remote]
+    remote client (the Discord bridge) is not a page and is passed over, and so
+    is a page opened over the internet: these events are about the PC's own
+    keys and screen."""
+    pages = [s for s in sessions if not s.remote and not s.web]
     if not pages:
         return False
     await pages[-1].send(**event)
@@ -617,11 +634,14 @@ TOUCHES = {
 @app.websocket("/ws")
 async def websocket(ws: WebSocket):
     # Browsers let any web page open a socket to localhost, so check who is asking.
-    if ws.headers.get("origin") not in ALLOWED_ORIGINS:
+    # Through the tunnel it must be her own page, signed in.
+    web = GATE.remote(ws.scope)
+    if not (GATE.socket_ok(ws) if web else ws.headers.get("origin") in ALLOWED_ORIGINS):
         await ws.close(code=1008)
         return
     await ws.accept()
     session = Session(ws)
+    session.web = web
     sessions.append(session)
     try:
         while True:
@@ -654,7 +674,11 @@ async def websocket(ws: WebSocket):
                 )
             elif kind == "user" and str(msg.get("text", "")).strip():
                 await session.cancel()
-                session.task = asyncio.create_task(session.run_turn(str(msg["text"]).strip(), delivery=msg.get('delivery')))
+                # tools: false is for a turn the user did not write, such as the
+                # Discord bridge's wake-up call, which carries the morning brief.
+                session.task = asyncio.create_task(session.run_turn(
+                    str(msg["text"]).strip(), tools=msg.get("tools") is not False, delivery=msg.get('delivery')
+                ))
             elif kind == "idle":
                 if not quiet_status(companion, CFG)['active'] and not (session.task and not session.task.done()) and not turn_lock.locked():
                     session.task = asyncio.create_task(session.run_turn(nudge=IDLE_NUDGE))
@@ -691,14 +715,39 @@ async def websocket(ws: WebSocket):
 # ------------------------------------------------------------------ http ----
 @app.middleware("http")
 async def local_only(request: Request, call_next):
+    if GATE.remote(request.scope):
+        # From the internet, through the tunnel: nothing without a session.
+        refused = await GATE.guard(request)
+        if refused is not None:
+            return refused
+        response = await call_next(request)
+        # Cloudflare must keep no copy of a signed-in answer, and must not tell the
+        # browser to keep her files for hours (it did: a phone ran a stale page).
+        if "no-store" not in response.headers.get("Cache-Control", ""):
+            response.headers["Cache-Control"] = "private, no-cache"
+        response.headers["CDN-Cache-Control"] = "no-store"
+        response.headers.setdefault("Content-Security-Policy", weblogin.PAGE_CSP)
+        response.headers.setdefault("Strict-Transport-Security", weblogin.HSTS)
+        response.headers.setdefault("X-Robots-Tag", "noindex, nofollow")
+        response.headers.setdefault("X-Content-Type-Options", "nosniff")
+        response.headers.setdefault("Referrer-Policy", "no-referrer")
+        return response
     origin = request.headers.get("origin")
     if request.headers.get("host") not in ALLOWED_HOSTS or (
         origin is not None and origin not in ALLOWED_ORIGINS
     ):
         return JSONResponse({"error": "forbidden"}, status_code=403)
+    # A cross-site GET (an <img> on some web page) carries no Origin, but the
+    # browser marks it, so the API refuses it. Pages themselves stay loadable:
+    # the Market Wall frames her from another site (localhost vs 127.0.0.1).
+    if request.url.path.startswith("/api/") and request.headers.get("sec-fetch-site") == "cross-site":
+        return JSONResponse({"error": "forbidden"}, status_code=403)
     response = await call_next(request)
     # The page's files are checked against the disk each load, never served stale.
     response.headers.setdefault("Cache-Control", "no-cache")
+    # Only her own pages and the two walls may show her in a frame.
+    response.headers.setdefault("Content-Security-Policy", f"frame-ancestors {FRAME_ANCESTORS}")
+    response.headers.setdefault("X-Content-Type-Options", "nosniff")
     return response
 
 
@@ -717,6 +766,28 @@ async def status():
         "image_max_edge": int(CFG.get("image_max_edge") or vision.MAX_EDGE),
         "max_images": vision.MAX_IMAGES,
     }
+
+
+@app.post("/api/weblogin")
+async def web_login(request: Request):
+    """A one-time password for signing in to her page over the internet, for the
+    Discord bridge's !weblogin. {"action": "off"} signs every browser out instead.
+    Only ever answered on the local port (weblogin.LOCAL_ONLY_PATHS)."""
+    try:
+        body = await request.json()
+    except ValueError:
+        body = None
+    if not GATE.enabled or not GATE.listening:
+        return JSONResponse({"error": "The web page is not switched on (web_hostname in config.json)."}, status_code=409)
+    if isinstance(body, dict) and body.get("action") == "off":
+        count = GATE.sign_out_all()
+        for session in [s for s in sessions if s.web]:
+            try:
+                await session.ws.close(code=1008)
+            except Exception:
+                pass  # already gone
+        return {"signed_out": count}
+    return {"password": GATE.new_password(), "url": GATE.origin + "/login", "minutes": weblogin.PASSWORD_MINUTES}
 
 
 def ui_choices():
@@ -944,7 +1015,11 @@ async def tts(request: Request):
 
 @app.get("/")
 async def index():
-    return FileResponse(ROOT / "web" / "index.html", headers={"Cache-Control": "no-store"})
+    # Her own scripts and styles are asked for by a name that changes at every
+    # start (?v=), so no browser or proxy in between can hand the page old ones.
+    page = (ROOT / "web" / "index.html").read_text(encoding="utf-8")
+    page = re.sub(r'\b(src|href)="((?!vendor/)[\w./-]+\.(?:js|css))"', rf'\1="\2?v={BOOT}"', page)
+    return HTMLResponse(page, headers={"Cache-Control": "no-store"})
 
 
 from .dashboard import make_router
@@ -997,6 +1072,10 @@ def appear(url):
 
 
 def main():
+    if str(CFG["host"]).strip().lower() not in LOOPBACK:
+        # Nothing but two headers guards her port, and any program can send
+        # those: on a network address anyone on the network could drive her.
+        sys.exit(f'Refusing to listen on {CFG["host"]}: set "host" to 127.0.0.1 in config.json.')
     if models.uses(CFG, "ollama"):
         ensure_ollama()
     if not voice.idle_seconds:   # kept loaded for good, so load it now; else the mic asks
@@ -1014,7 +1093,24 @@ def main():
         print(f"[plugins] {problem}")
     if "--no-browser" not in sys.argv:
         threading.Timer(1.2, appear, [url]).start()
-    uvicorn.run(app, host=CFG["host"], port=CFG["port"], log_level="warning")
+    config = uvicorn.Config(STATUS.wrap(app), host=CFG["host"], port=CFG["port"], log_level="warning")
+    listen = [config.bind_socket()]
+    if GATE.enabled:
+        # The tunnel's port: loopback too, and everything on it has to sign in.
+        door = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        try:
+            door.bind(("127.0.0.1", GATE.port))
+            door.set_inheritable(True)
+            listen.append(door)
+            GATE.listening = True
+            print(f"Her page on the internet: {GATE.origin} (port {GATE.port}, sign in with !weblogin)")
+        except OSError as e:
+            door.close()
+            print(f"[weblogin] port {GATE.port} could not be opened ({e}); the web page is off.")
+    status = STATUS.bind()
+    if status is not None:
+        listen.append(status)
+    uvicorn.Server(config).run(sockets=listen)
 
 
 if __name__ == "__main__":

@@ -4,7 +4,8 @@
 --pad:clamp(8px,.9vw,16px);--gap:clamp(6px,.6vw,12px)}
 *{box-sizing:border-box}
 html,body{height:100%}
-body{margin:0;background:var(--page);color:var(--ink);font:clamp(11px,.72vw,14px)/1.35 "Segoe UI",system-ui,sans-serif;-webkit-font-smoothing:antialiased;
+html{-webkit-text-size-adjust:100%;text-size-adjust:100%}
+body{margin:0;background:var(--page);color:var(--ink);font:clamp(11px,.72vw,14px)/1.35 "Segoe UI",-apple-system,system-ui,sans-serif;-webkit-font-smoothing:antialiased;
 display:grid;grid-template-rows:auto auto minmax(140px,1fr);gap:var(--gap);padding:var(--gap);min-height:520px;overflow:hidden}
 @media(max-height:520px){body{overflow:auto}}
 .bar{display:flex;align-items:baseline;gap:calc(var(--pad)*1.4);padding:0 2px}
@@ -16,7 +17,7 @@ h2{font-size:1em;font-weight:600;margin:0}
 .shape.up{background:var(--up)}
 .shape.degraded{background:var(--degraded);border-radius:0;clip-path:polygon(50% 0,100% 100%,0 100%)}
 .shape.down{background:var(--down);border-radius:1px}
-.tiles{display:grid;grid-template-columns:repeat(5,minmax(0,1fr));gap:var(--gap)}
+.tiles{display:grid;grid-template-columns:repeat(var(--n,5),minmax(0,1fr));gap:var(--gap)}
 .tile{background:var(--panel);border:1px solid var(--ring);border-radius:6px;padding:var(--pad);min-width:0;display:grid;gap:calc(var(--gap)*.8);position:relative;overflow:hidden}
 .tile::before{content:"";position:absolute;inset:0 0 auto;height:2px;background:var(--c)}
 .tile.down{border-color:color-mix(in srgb,var(--down) 55%,transparent)}
@@ -33,6 +34,10 @@ h2{font-size:1em;font-weight:600;margin:0}
 .stat b{display:block;font-weight:500;font-size:1.08em;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;font-variant-numeric:tabular-nums}
 .stat span{display:block;color:var(--muted);font-size:.86em;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .detail{color:var(--degraded);font-size:.86em;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.repair{color:var(--ink2);font-size:.86em;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.repair.busy{color:var(--degraded)}
+.repair.good{color:#3fc13f}
+.repair.bad{color:#ec6a6a}
 .panel{background:var(--panel);border:1px solid var(--ring);border-radius:6px;padding:var(--pad);min-width:0;min-height:0;display:flex;flex-direction:column;gap:var(--gap)}
 .panel-head{display:flex;align-items:baseline;gap:12px;flex-wrap:wrap}
 .sub{color:var(--muted);font-size:.9em}
@@ -59,3 +64,28 @@ h2{font-size:1em;font-weight:600;margin:0}
 .tip div b{margin-left:auto;font-weight:500;color:var(--ink);font-variant-numeric:tabular-nums;padding-left:12px}
 .tip i{width:10px;height:2px;background:var(--c)}
 @media(max-width:900px){.tiles{grid-template-columns:repeat(2,minmax(0,1fr))}body{overflow:auto;grid-template-rows:auto auto 260px}}
+/* Phones and other touch screens. Portrait-only for narrow mouse windows, so the
+   Stream Wall's landscape tile and desktop windows keep the layout above. Keep the
+   query in step with MOBILE in dashboard.js. */
+@media (max-width:640px) and (orientation:portrait),(pointer:coarse) and (max-width:1000px){
+body{display:flex;flex-direction:column;height:auto;min-height:100%;overflow:auto;font-size:14px;--pad:14px;--gap:12px;
+padding:max(12px,env(safe-area-inset-top)) max(12px,env(safe-area-inset-right)) max(16px,env(safe-area-inset-bottom)) max(12px,env(safe-area-inset-left))}
+.tiles{grid-template-columns:minmax(0,1fr)}
+.tile{border-radius:10px;gap:10px}
+.state{font-size:.93em}
+.headline strong{font-size:1.9em}
+.stat b{font-size:1.05em}
+.stat span,.detail,.repair{font-size:.86em}
+.detail,.repair{white-space:normal}
+.panel{border-radius:10px}
+.panel-head{column-gap:10px;row-gap:6px}
+.key,.legend{margin-left:0;width:100%;flex-wrap:wrap;row-gap:4px;column-gap:14px}
+.legend b{font-weight:500;color:var(--ink);font-variant-numeric:tabular-nums}
+.health{column-gap:10px;row-gap:8px}
+.strip{height:20px;touch-action:pan-y}
+.health .pct{min-width:3.6em}
+.latency-panel{flex:none}
+.chart{flex:none;height:240px;touch-action:pan-y}
+.tip{max-width:calc(100vw - 16px);font-size:13px}
+}
+@media (pointer:coarse) and (orientation:landscape) and (max-width:1000px){.tiles{grid-template-columns:repeat(2,minmax(0,1fr))}}

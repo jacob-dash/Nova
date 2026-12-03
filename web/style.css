@@ -10,7 +10,7 @@ button, input, textarea, select { font: inherit; color: inherit; }
 input[type=checkbox] { accent-color: var(--accent); }
 [hidden] { display: none !important; }
 
-#app { position: relative; height: 100vh; }
+#app { position: relative; height: 100vh; height: 100dvh; }
 
 /* ---- stage: she fills the window ---- */
 #stage {
@@ -171,7 +171,7 @@ button svg {
 
 /* ---- caption, only while her voice is off ---- */
 #caption {
-  position: absolute; left: 50%; bottom: 96px; transform: translateX(-50%);
+  position: absolute; left: 50%; bottom: calc(96px + var(--keyboard, 0px)); transform: translateX(-50%);
   width: min(720px, calc(100% - 32px)); display: flex; justify-content: center;
   pointer-events: none;
 }
@@ -183,7 +183,7 @@ button svg {
 
 /* ---- bottom bar ---- */
 #bar {
-  position: absolute; left: 50%; bottom: 16px; transform: translateX(-50%);
+  position: absolute; left: 50%; bottom: calc(16px + var(--keyboard, 0px)); transform: translateX(-50%);
   width: min(720px, calc(100% - 32px)); display: flex; gap: 10px; align-items: flex-end;
 }
 #nameplate {
@@ -254,6 +254,15 @@ button svg {
 
 @media (max-width: 560px) {
   #nameplate { display: none; }
+  /* A phone has no room for the Companion button and its panel. */
+  #btn-companion, #companion-panel { display: none; }
   #caption .line { font-size: 16px; }
 }
+/* Touch screens. The page is pinned so the keyboard cannot push it about, and
+   text boxes are 16px: below that an iPhone zooms the whole page in on a tap. */
+@media (pointer: coarse) {
+  html, body { position: fixed; inset: 0; width: 100%; overscroll-behavior: none; }
+  #input, #settings input[type=text], #settings input[type=password], #settings select, #companion-panel input, #companion-panel textarea { font-size: 16px; }
+}
+
 @media (prefers-reduced-motion: reduce) { .sparkles i, .tool, .toast, #caption .line { animation: none; } .puff { display: none; } }

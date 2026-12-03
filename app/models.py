@@ -206,11 +206,14 @@ def key(cfg, role) -> str:
         other = next(r for r in ROLES if r != role)
         if cfg["models"][other].get("base_url") == chosen.get("base_url"):
             found = _read(key_file(cfg, other))
-    if not found:
+    # The provider-wide keys below go only to that provider's own address,
+    # never to a base URL someone typed in.
+    preset = PROVIDERS[chosen["provider"]].get("base_url")
+    if not found and preset and chosen.get("base_url") == preset:
         env = PROVIDERS[chosen["provider"]].get("env")
         found = os.environ.get(env, "").strip() if env else ""
-    if not found and chosen["provider"] == "openai":
-        found = _read(KEY_DIR / "openai.key")  # an older key file, if one is still there
+        if not found and chosen["provider"] == "openai":
+            found = _read(KEY_DIR / "openai.key")  # an older key file, if one is still there
     return found
 
 
@@ -232,11 +235,15 @@ def save(cfg, body):
         if given is None:
             chosen[role] = dict(cfg["models"][role])
             continue
-        if isinstance(given, dict):  # the page never sets these two
-            given = {**given, **{
-                k: cfg["models"][role][k] for k in ("extra", "key_file")
-                if k in cfg["models"][role] and k not in given
-            }}
+        if isinstance(given, dict):
+            # The page never sets these two, and nothing that calls this may:
+            # key_file names a file to write the key to (any path would do) and
+            # a file whose contents are sent as the key. Only data/models.json,
+            # edited by hand, sets them; they carry over from it here.
+            given = {k: v for k, v in given.items() if k not in ("extra", "key_file")}
+            given.update({
+                k: cfg["models"][role][k] for k in ("extra", "key_file") if k in cfg["models"][role]
+            })
         chosen[role] = _clean(role, given)
         new_key = str(given.get("key") or "").strip()
         if new_key:

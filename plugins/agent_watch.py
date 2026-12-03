@@ -27,6 +27,7 @@ import time
 from datetime import datetime, timezone
 
 from app import t3, toolkit
+from app.repair import TITLE as REPAIR_TITLE
 
 POLL_SECONDS = 30
 TICK_SECONDS = 5          # how often held news is offered to her again
@@ -136,6 +137,8 @@ async def sweep(ctx) -> list[dict]:
 
     made = []
     for kind, thread in events:
+        if kind != "waiting" and str(thread.get("title") or "").startswith(REPAIR_TITLE):
+            continue   # a service repair job: plugins/service_repair.py reports how it ended
         summary = await _last_words(thread["threadId"]) if kind != "waiting" else ""
         made.append(_event(kind, thread, summary))
     with _lock:

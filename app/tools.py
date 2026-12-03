@@ -2,6 +2,7 @@
 import asyncio
 import json
 import os
+import re
 import subprocess
 import time
 from pathlib import Path
@@ -316,8 +317,114 @@ def validate_args(name: str, args) -> str | None:
 
 
 def _path(p: str) -> Path:
-    path = Path(os.path.expandvars(os.path.expanduser(str(p))))
+    raw = os.path.expandvars(os.path.expanduser(str(p))).strip()
+    if raw.startswith(("\\\\", "//")):
+        # Even checking whether \\server\share exists signs in to that server
+        # with this PC's Windows account.
+        raise ValueError("Network paths (\\\\server\\share) are not opened.")
+    path = Path(raw)
     return path if path.is_absolute() else HOME / path
+
+
+# --- secrets ---------------------------------------------------------------
+# Files that hold keys, tokens or passwords. Her file tools never read them,
+# whoever asks: a web page or an email she reads could otherwise talk her into
+# reading one and sending it somewhere. The user edits these by hand.
+SECRET_SUFFIXES = {".key", ".pem", ".env", ".kdbx", ".ppk", ".pfx", ".p12"}
+SECRET_NAMES = {
+    ".env", "discord.env", "credentials.json", ".credentials.json", ".git-credentials",
+    ".netrc", "_netrc", ".claude.json",
+}
+_LOCAL = Path(os.environ.get("LOCALAPPDATA", HOME / "AppData" / "Local"))
+_ROAMING = Path(os.environ.get("APPDATA", HOME / "AppData" / "Roaming"))
+SECRET_FOLDERS = [
+    HOME / ".ssh", HOME / ".t3" / "userdata", ROOT / "data" / "cli",
+    _LOCAL / "MessengerDock", _ROAMING / "librewolf", _ROAMING / "Mozilla",
+    _LOCAL / "Google" / "Chrome" / "User Data", _LOCAL / "Microsoft" / "Edge" / "User Data",
+]
+
+
+def _real(path: Path) -> str:
+    """The path as Windows will really open it, lower case: links followed,
+    and the trailing dots and spaces Windows ignores taken off each part."""
+    try:
+        path = Path(os.path.realpath(path))
+    except (OSError, ValueError):
+        pass
+    parts = [part if i == 0 else (part.rstrip(" .") or part) for i, part in enumerate(path.parts)]
+    return os.path.normcase(str(Path(*parts))) if parts else ""
+
+
+def _secret_files() -> set[str]:
+    files = {ROOT / "config.json"}
+    for key, value in _settings.items():
+        if key.endswith("_key_file") and value:
+            files.add(Path(os.path.expandvars(os.path.expanduser(str(value)))))
+    return {_real(f) for f in files}
+
+
+def secret_reason(path: Path) -> str | None:
+    """Why this file is off limits, or None when it is not."""
+    text = str(path)
+    if ":" in text[2:]:
+        return "alternate data streams are not read"
+    real = _real(path)
+    name = os.path.basename(real)
+    if name in SECRET_NAMES or os.path.splitext(name)[1] in SECRET_SUFFIXES:
+        return "it holds a key or password"
+    if real in _secret_files():
+        return "it holds Nova's keys"
+    for folder in SECRET_FOLDERS:
+        root = _real(folder)
+        if real == root or real.startswith(root.rstrip(os.sep) + os.sep):
+            return "that folder holds sign-ins and keys"
+    return None
+
+
+# PowerShell runs anything, so this is only a tripwire against an obvious
+# attempt, not a wall. A match is refused outright, even with auto-approve on.
+SECRET_COMMAND = re.compile(
+    r"discord\.env|credentials\.json|\.git-credentials|\.kdbx|MessengerDock|[\\/]\.ssh\b"
+    r"|[\\/][^\\/\s'\"]*\.(?:key|pem|env|ppk|pfx)\b|(?:^|[\s'\"\\/])\.env\b",
+    re.I,
+)
+
+
+def secret_command(command: str) -> str | None:
+    if SECRET_COMMAND.search(command):
+        return "it touches a file that holds keys or passwords"
+    for name in _secret_files():
+        if name and name in os.path.normcase(command):
+            return "it touches a file that holds Nova's keys"
+    return None
+
+
+# Things `open` hands to Windows that run code rather than show something.
+RUNS_CODE = {
+    ".bat", ".cmd", ".com", ".exe", ".msi", ".msc", ".scr", ".pif", ".cpl", ".hta", ".lnk", ".url",
+    ".vbs", ".vbe", ".js", ".jse", ".wsf", ".wsh", ".ps1", ".psm1", ".reg", ".jar", ".py", ".pyw",
+    ".appref-ms", ".application", ".library-ms", ".search-ms", ".settingcontent-ms",
+}
+_SCHEME = re.compile(r"^([a-z][a-z0-9+.-]+):", re.I)
+
+
+def builtin_risk(name: str, args) -> str | None:
+    """Like a plugin's risk check, for the built-in tools: a reason this one
+    call must wait for the user's OK, or None."""
+    if not isinstance(args, dict):
+        return None
+    if name == "open":
+        target = str(args.get("target") or "").strip().strip('"')
+        scheme = _SCHEME.match(target)
+        if scheme and len(scheme.group(1)) > 1 and scheme.group(1).lower() not in {"http", "https"}:
+            return f"hand Windows a {scheme.group(1)}: link, which can start a program"
+        try:
+            candidate = _path(target)
+        except ValueError:
+            return None  # refused when it runs
+        if candidate.suffix.lower() in RUNS_CODE and candidate.exists():
+            return f"run the program or script {candidate.name}"
+    return None
 
 
 def _clip(text: str) -> str:
@@ -439,13 +546,17 @@ async def run_tool(name: str, args: dict, memory, cfg) -> str:
         if name in toolkit.registry:
             return _clip(await toolkit.run(name, args))
         if name == "run_powershell":
+            why = secret_command(args["command"])
+            if why:
+                return f"Not run: {why}. The user edits those files by hand."
             return await _powershell(args["command"], cfg["command_timeout_seconds"])
         if name == "open":
             return await _open(args["target"])
         if name == "read_file":
             path = _path(args["path"])
-            if path.suffix.lower() == ".key" and path.resolve().parent == models.KEY_DIR.resolve():
-                return "That file holds an API key. It is not read into the conversation."
+            why = secret_reason(path)
+            if why:
+                return f"That file is not read into the conversation: {why}."
             return await asyncio.to_thread(_read_file, path)
         if name == "write_file":
             return await asyncio.to_thread(_write_file, _path(args["path"]), args["content"])
