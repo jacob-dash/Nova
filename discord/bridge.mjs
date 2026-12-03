@@ -419,6 +419,7 @@ const COMMANDS = {
   courts: 'courts', recordsources: 'courts',
   recordread: 'recordread', readrecord: 'recordread',
   ip: 'ip', geoip: 'ip',
+  ipgeolocation: 'ipgeolocation',
   wifi: 'wifi', wireless: 'wifi',
   webcam: 'webcam',
   metadata: 'metadata', exif: 'metadata',
@@ -505,6 +506,7 @@ const HELP_GROUPS = [
     ['expand', '`!expand URL` - follows the redirects through Tor, never from your IP (DM only)'],
     ['sherlock', '`!sherlock USER [GitHub,Reddit]` - public username matches and a text report'],
     ['ip', '`!ip [ADDRESS]` - approximate location, ISP/ASN; omit ADDRESS for your IP (DM only)'],
+    ['ipgeolocation', '`!ipgeolocation ADDRESS` - approximate network location of one public IPv4/IPv6 address: country, region, city, ISP, ASN, timezone'],
     ['github', '`!github URL [--no-commits]` - public email candidates with source links'],
     ['emails', '`!emails DOMAIN` - public email candidates from search snippets with sources'],
     ['emailinfo', '`!emailinfo EMAIL_OR_DOMAIN` - MX, SPF and DMARC; does not verify a mailbox'],
@@ -600,6 +602,8 @@ function lookupWords(name, rest) {
     return file ? [file] : 'Use `!metadata https://example.com/original.jpg`, attach an image to the same message, or give a local file path.';
   }
   if (name === 'ip') return words.length <= 1 ? words : 'Use it like `!ip` or `!ip 8.8.8.8`.';
+  // One word, as written: lookup.py (app/ipgeo.py) checks it is a public address.
+  if (name === 'ipgeolocation') return words.length === 1 ? words : 'Use `!ipgeolocation ADDRESS` with one literal IPv4 or IPv6 address, like `!ipgeolocation 8.8.8.8`.';
   if (name === 'wifi') return !words.length || (words.length === 1 && /^nearby$/i.test(words[0])) ? words.map(w => w.toLowerCase()) : 'Use `!wifi` or `!wifi nearby`.';
   if (name === 'webcam') return words.length ? 'Use `!webcam` (no arguments).' : [];
   if (name === 'github') {

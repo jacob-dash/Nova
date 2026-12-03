@@ -22,7 +22,7 @@ from fastapi.staticfiles import StaticFiles
 from .llm import LLMError, Refused, check, complete_once, make_turn, model_label, on_usage
 from .memory import Memory
 from .companion import Companion, quiet_status
-from . import cli, models, statuspage, toolkit, vision, weblogin
+from . import cli, ipgeo, models, statuspage, toolkit, vision, weblogin
 from .tools import DESKTOP, HOME, IMAGE_TOOLS, NO_WINDOW, approval_level, builtin_risk, catalog, run_tool, validate_args
 from .voice import FISH_RATE, SOUNDS, Voice
 from .hearing import wav_delivery, delivery_context
@@ -788,6 +788,14 @@ async def web_login(request: Request):
                 pass  # already gone
         return {"signed_out": count}
     return {"url": GATE.origin + "/login", "github": GATE.github_ready}
+
+
+@app.get("/api/ipgeolocation")
+async def ip_geolocation(ip: str = ""):
+    """!ipgeolocation ADDRESS typed on her page: the same plain text the Discord
+    bridge posts (app/ipgeo.py), with no model call. A private or malformed
+    address is refused there without any lookup."""
+    return {"text": await ipgeo.report(ip[:200].split())}
 
 
 def ui_choices():
