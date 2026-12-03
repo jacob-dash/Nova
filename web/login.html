@@ -17,30 +17,21 @@
          background: #12131a; color: #e8e8f0; font: 16px/1.5 system-ui, "Segoe UI", sans-serif; }
   main { width: 100%; max-width: 380px; background: #1b1d28; border: 1px solid #2c2f40; border-radius: 14px; padding: 28px 24px; }
   h1 { margin: 0 0 6px; font-size: 22px; }
-  p { margin: 0 0 18px; color: #a9acc0; font-size: 14px; }
-  code { background: #262938; padding: 1px 6px; border-radius: 5px; color: #e8e8f0; }
-  label { display: block; font-size: 13px; color: #a9acc0; margin-bottom: 6px; }
-  input { width: 100%; padding: 12px; border-radius: 9px; border: 1px solid #3a3e55; background: #12131a; color: inherit;
-          font: 18px ui-monospace, Consolas, monospace; letter-spacing: 1px; }
-  input:focus-visible, button:focus-visible { outline: 2px solid #f0b95a; outline-offset: 2px; }
-  button { width: 100%; margin-top: 14px; padding: 12px; border: 0; border-radius: 9px; background: #f0b95a; color: #1a1408;
-           font: 600 16px system-ui, sans-serif; cursor: pointer; }
-  button:disabled { opacity: .6; cursor: default; }
-  #problem { min-height: 21px; margin: 12px 0 0; color: #ff9d9d; font-size: 14px; }
+  p { margin: 0; color: #a9acc0; font-size: 14px; }
+  a.github { display: block; text-align: center; margin: 16px 0 0; padding: 12px; border-radius: 9px; background: #e8e8f0;
+             color: #12131a; font: 600 16px system-ui, sans-serif; text-decoration: none; }
+  a.github:focus-visible { outline: 2px solid #f0b95a; outline-offset: 2px; }
 </style>
 </head>
 <body>
 <main>
   <h1>Nova</h1>
-  <p>Send <code>!weblogin</code> to Nova in your Discord DM. She answers with a password that works once, for ten minutes.</p>
-  <form id="form">
-    <label for="password">One-time password</label>
-    <input id="password" name="password" type="text" inputmode="text" autocomplete="one-time-code" autocapitalize="none"
-           autocorrect="off" spellcheck="false" placeholder="xxxx-xxxx-xxxx-xxxx" maxlength="40" required autofocus>
-    <button id="go" type="submit">Sign in</button>
-    <p id="problem" role="alert"></p>
-  </form>
+  <!-- github -->
+  <a class="github" href="/auth/github">Sign in with GitHub</a>
+  <!-- /github -->
+  <!-- off -->
+  <p>Signing in is not set up: github_client_id and github_user_ids in config.json.</p>
+  <!-- /off -->
 </main>
-<script src="login.js"></script>
 </body>
 </html>

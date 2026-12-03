@@ -911,8 +911,8 @@ async def brief(args):
 
 
 async def weblogin(args):
-    """A one-time password for her page on the internet, from the running Nova
-    (app/weblogin.py), or with "off" every browser signed out."""
+    """Where to sign in to her page on the internet (with GitHub, app/weblogin.py),
+    or with "off" every browser signed out, from the running Nova."""
     import httpx
     port = toolkit.ctx.cfg.get("port", 8777)
     off = args[:1] == ["off"]
@@ -928,9 +928,10 @@ async def weblogin(args):
     data = reply.json()
     if off:
         count = data.get("signed_out", 0)
-        return f"Signed out {count} browser{'' if count == 1 else 's'}. Any password I gave you earlier no longer works."
-    return (f"Sign in at <{data['url']}> with this password:\n`{data['password']}`\n"
-            f"It works once and lapses in {data['minutes']} minutes. `!weblogin off` signs every browser out.")
+        return f"Signed out {count} browser{'' if count == 1 else 's'}. Signing in again needs GitHub."
+    if not data.get("github"):
+        return f"Signing in to <{data['url']}> is not set up yet: github_client_id and github_user_ids in config.json."
+    return f"Sign in at <{data['url']}> with GitHub. `!weblogin off` signs every browser out."
 
 
 LOOKUPS = {"brief": brief, "weblogin": weblogin, "market": market, "calendar": calendar, "news": news, "anime": anime,
