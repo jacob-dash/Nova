@@ -181,15 +181,29 @@ async def all_threads(timeout: float = 30) -> tuple[list[dict], list[str]]:
     return threads, problems
 
 
+def _thread_id(value) -> str:
+    """A thread id as T3 Code makes them. Anything else (above all a value
+    starting with "-", which the CLI would read as an option) is refused."""
+    value = str(value or "").strip()
+    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_:.-]{0,127}", value):
+        raise ValueError(f"'{value[:40]}' is not a T3 Code thread id.")
+    return value
+
+
 async def thread_detail(thread_id: str, messages: int = 2) -> dict:
     """`t3 thread show` as data: {"thread": {...}, "messages": [...]}."""
-    return json.loads(await _t3("thread", "show", thread_id.strip(), "--messages", str(messages), "--json", timeout=30))
+    return json.loads(await _t3("thread", "show", _thread_id(thread_id), "--messages", str(messages), "--json", timeout=30))
 
 
 async def start_job(project: str, message: str, cfg: dict, *, title: str = "",
-                    worktree: str = "", branch: str = "") -> dict:
-    """Start a job and return its structured identity for persistent orchestration."""
+                    worktree: str = "", branch: str = "", provider: str = "", model: str = "") -> dict:
+    """Start a job and return its structured identity for persistent orchestration.
+
+    A `model` (with its `provider`) pins the thread to that model; without one the
+    project's default model is used, or the configured one when it has none."""
     command = ["thread", "start", _project_path(project), "-", "--json"]
+    if model:
+        command += ["--provider", provider or cfg["t3_provider"], "--model", model]
     if title:
         command += ["--title", title]
     if worktree:
@@ -199,7 +213,7 @@ async def start_job(project: str, message: str, cfg: dict, *, title: str = "",
     try:
         out = await _t3(*command, stdin=message)
     except RuntimeError as e:
-        if "no default model" not in str(e):
+        if model or "no default model" not in str(e):
             raise
         # The project has never picked a model, so name the configured one.
         out = await _t3(*command, "--provider", cfg["t3_provider"], "--model", cfg["t3_model"], stdin=message)
@@ -216,12 +230,12 @@ async def start_thread(project: str, message: str, cfg: dict) -> str:
 
 
 async def send_to_thread(thread: str, message: str) -> str:
-    await _t3("thread", "send", thread.strip(), "-", stdin=message)
+    await _t3("thread", "send", _thread_id(thread), "-", stdin=message)
     return "Sent. The agent will pick it up as its next turn."
 
 
 async def show_thread(thread: str) -> str:
-    data = json.loads(await _t3("thread", "show", thread.strip(), "--messages", "4", "--json"))
+    data = json.loads(await _t3("thread", "show", _thread_id(thread), "--messages", "4", "--json"))
     info = data["thread"]
     lines = [f"{info['title']}: {info['status']}"]
     if info.get("pendingRequestCount"):
@@ -311,6 +325,28 @@ async def _sign_in():
 FULL_ACCESS = ("orchestration:read", "orchestration:operate", "settings:write", "source-control:write")
 
 
+async def _clear_clipboard(credential: str, signing_in):
+    """The pairing code gives full access to T3 Code, so it leaves the
+    clipboard once sign-in ends or the code expires, unless the user has
+    copied something else over it by then."""
+    try:
+        await asyncio.wait_for(asyncio.shield(signing_in), 600)
+    except BaseException:
+        pass
+    def clear():
+        held = subprocess.run(
+            ["powershell", "-NoProfile", "-NonInteractive", "-Command", "Get-Clipboard -Raw"],
+            capture_output=True, creationflags=NO_WINDOW, timeout=15,
+        ).stdout.decode("utf-8", "replace").strip()
+        if held == credential:
+            subprocess.run(["powershell", "-NoProfile", "-NonInteractive", "-Command", "Set-Clipboard -Value $null"],
+                           creationflags=NO_WINDOW, timeout=15)
+    try:
+        await asyncio.to_thread(clear)
+    except (OSError, subprocess.SubprocessError):
+        pass
+
+
 async def _start_sign_in() -> str:
     global _sign_in_task
     if _sign_in_task and not _sign_in_task.done():
@@ -320,13 +356,15 @@ async def _start_sign_in() -> str:
     # T3 Code. Make a short-lived one and leave it on the clipboard, so it never
     # has to be read out or typed.
     code_note = "If it asks for a pairing code, make one in T3 Code under Settings, Sharing and access."
+    credential = ""
     try:
         made = json.loads(await _t3(
             "auth", "pairing", "create", *(part for scope in FULL_ACCESS for part in ("--scope", scope)),
             "--ttl", "10m", "--label", "Nova sign-in", "--json",
         ))
+        credential = made["credential"]
         await asyncio.to_thread(
-            subprocess.run, ["clip.exe"], input=made["credential"].encode(), check=True, creationflags=NO_WINDOW
+            subprocess.run, ["clip.exe"], input=credential.encode(), check=True, creationflags=NO_WINDOW
         )
         code_note = "If it asks for a pairing code, one is on the clipboard: paste it in. It works for ten minutes."
     except (RuntimeError, OSError, ValueError, KeyError, subprocess.SubprocessError):
@@ -334,6 +372,8 @@ async def _start_sign_in() -> str:
     _sign_in_task = asyncio.create_task(_sign_in())
     # Never approved, or refused: nothing to do but let the next request ask again.
     _sign_in_task.add_done_callback(lambda task: task.cancelled() or task.exception())
+    if credential:
+        asyncio.create_task(_clear_clipboard(credential, _sign_in_task))
     return (
         "Nothing was archived yet: T3 Code needs the user to approve Nova once (it lasts 30 days). "
         "The approval page is now open in their browser. They should pick Full access (anything "

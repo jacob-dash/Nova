@@ -2,8 +2,18 @@
 <html lang="en">
 <head>
 <meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
+<!-- maximum-scale: an iPhone must not zoom the page when a text box is tapped (pinching still works there).
+     resizes-visual: a phone's keyboard covers the page instead of squeezing it (app.js lifts the bar above it). -->
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, interactive-widget=resizes-visual">
 <title>Companion</title>
+<!-- Her face (the Hiyori model) as the tab icon and as the icon when the page is saved to a home screen. -->
+<link rel="icon" type="image/png" sizes="32x32" href="icons/favicon-32.png">
+<link rel="icon" type="image/png" sizes="192x192" href="icons/icon-192.png">
+<link rel="apple-touch-icon" href="icons/apple-touch-icon.png">
+<link rel="manifest" href="manifest.json">
+<meta name="apple-mobile-web-app-title" content="Nova">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="theme-color" content="#ffb6dc">
 <link rel="stylesheet" href="style.css">
 <link rel="stylesheet" href="companion.css">
 </head>
@@ -39,9 +49,6 @@
     <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="3"/><path d="M12.22 2h-.44a2 2 0 0 0-2 2v.18a2 2 0 0 1-1 1.73l-.43.25a2 2 0 0 1-2 0l-.15-.08a2 2 0 0 0-2.73.73l-.22.38a2 2 0 0 0 .73 2.73l.15.1a2 2 0 0 1 1 1.72v.51a2 2 0 0 1-1 1.74l-.15.09a2 2 0 0 0-.73 2.73l.22.38a2 2 0 0 0 2.73.73l.15-.08a2 2 0 0 1 2 0l.43.25a2 2 0 0 1 1 1.73V20a2 2 0 0 0 2 2h.44a2 2 0 0 0 2-2v-.18a2 2 0 0 1 1-1.73l.43-.25a2 2 0 0 1 2 0l.15.08a2 2 0 0 0 2.73-.73l.22-.39a2 2 0 0 0-.73-2.73l-.15-.08a2 2 0 0 1-1-1.74v-.5a2 2 0 0 1 1-1.74l.15-.09a2 2 0 0 0 .73-2.73l-.22-.38a2 2 0 0 0-2.73-.73l-.15.08a2 2 0 0 1-2 0l-.43-.25a2 2 0 0 1-1-1.73V4a2 2 0 0 0-2-2z"/></svg>
   </button>
   <div id="settings" hidden>
-    <p><a href="research.html" target="_blank" rel="noopener">Research workspace · investigations, jobs & briefings</a></p>
-    <p><a href="/brief" target="_blank" rel="noopener" style="color:inherit">Morning brief ↗</a></p>
-    <a href="/dashboard" target="_blank" rel="noopener" style="color:inherit">Application dashboard ↗</a>
     <label title="Keep listening and answer whenever you speak"><input type="checkbox" id="opt-mic" checked> Mic</label>
     <label title="Let your voice cut her off mid-sentence. Use headphones, or she will interrupt herself."><input type="checkbox" id="opt-interrupt"> Interrupt her by voice</label>
     <label title="Speak replies aloud"><input type="checkbox" id="opt-voice" checked> Voice</label>

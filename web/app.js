@@ -1150,7 +1150,7 @@ function armIdleTimer() {
 
 // -------------------------------------------------------------- setup ----
 function connect() {
-  ws = new WebSocket(`ws://${location.host}/ws`);
+  ws = new WebSocket(`${location.protocol === 'https:' ? 'wss' : 'ws'}://${location.host}/ws`);
   ws.onopen = () => {
     ws.send(JSON.stringify({ type: 'settings', auto_approve: $('opt-auto').checked }));
     setBusy(false);
@@ -1169,6 +1169,11 @@ function connect() {
     staleDone = 0;
     busy = false;
     setState('disconnected, retrying…');
+    // Over the internet a refused socket can mean the sign-in has lapsed or was
+    // taken back (!weblogin off): then it is the sign-in page, not another try.
+    if (location.protocol === 'https:') {
+      fetch('/api/status').then((r) => { if (r.status === 401) location.replace('/login'); }).catch(() => {});
+    }
     setTimeout(connect, 2000);
   };
 }
@@ -1224,6 +1229,19 @@ async function init() {
     input.value = '';
     input.style.height = 'auto';
   });
+  // A phone's keyboard: she and the page stay exactly where they are, and only
+  // the bar (and her caption) step up above it. --keyboard is how much of the
+  // window the keyboard covers; the browser's own nudge of the page is undone.
+  const view = window.visualViewport;
+  if (view) {
+    const keepStill = () => {
+      const covered = Math.abs(view.scale - 1) < 0.01 ? Math.round(window.innerHeight - view.height) : 0;
+      document.documentElement.style.setProperty('--keyboard', covered > 80 ? `${covered}px` : '0px');
+      if (window.scrollX || window.scrollY) window.scrollTo(0, 0);
+    };
+    view.addEventListener('resize', keepStill);
+    view.addEventListener('scroll', keepStill);
+  }
   input.addEventListener('keydown', (e) => {
     if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); $('composer').requestSubmit(); }
   });

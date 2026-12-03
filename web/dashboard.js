@@ -1,13 +1,22 @@
-// Live monitor for NewsMap, MarketWall, Nova, StreamWall and the game link. Polls the local
-// read-only /api/dashboard every 5 s; history is 24 h of 5-minute buckets kept
-// by Nova (see app/dashboard.py). No controls: it is always live.
+// Live monitor for NewsMap, MarketWall, Nova, StreamWall, the game link and whatever else
+// Nova's service registry lists. Polls the local read-only /api/dashboard every 5 s;
+// history is 24 h of 5-minute buckets kept by Nova (see app/dashboard.py). No controls:
+// it is always live. Each tile also shows the automatic repair of its service
+// (app/repair.py): the open job, why none was sent yet, or how the last one ended.
 'use strict';
-const APPS = ['newsmap', 'marketwall', 'nova', 'streamwall', 'hytale'];
+// The services shown, in order. Replaced by the list the server sends, so a service
+// added to the registry gets its tile, health strip and line with no change here.
+let APPS = ['newsmap', 'marketwall', 'nova', 'streamwall', 'hytale'];
 const NAMES = {newsmap: 'NewsMap', marketwall: 'MarketWall', nova: 'Nova', streamwall: 'StreamWall', hytale: 'Hytale'};
+const SPARE = ['#7a6ff0', '#2aa7b8', '#d9518f', '#8a9a3a', '#c26b3d', '#5f8fd6'];  // for services with no color of their own
 const STATUS = {up: 'Up', degraded: 'Degraded', down: 'Down', unknown: 'Unknown'};
+const FAULT = {down: 'Down', disconnected: 'Disconnected', unhealthy: 'Unhealthy'};
+const JOB = {starting: 'sending to T3 Code', working: 'agent working', waiting: 'agent is waiting on you', verifying: 'checking the fix'};
 const SVG = 'http://www.w3.org/2000/svg';
 const $ = id => document.getElementById(id);
 const state = {data: null, failed: false};
+// The phone layout (see the end of dashboard.css; keep the two queries in step).
+const MOBILE = window.matchMedia?.('(max-width:640px) and (orientation:portrait),(pointer:coarse) and (max-width:1000px)') ?? {matches: false};
 
 function el(tag, attrs = {}, ...kids) {
   const node = tag.startsWith('svg:') ? document.createElementNS(SVG, tag.slice(4)) : document.createElement(tag);
@@ -22,7 +31,7 @@ function el(tag, attrs = {}, ...kids) {
   return node;
 }
 const num = v => typeof v === 'number' && Number.isFinite(v);
-const color = id => `var(--${id})`;
+const color = id => `var(--${id}, ${SPARE[Math.max(0, APPS.indexOf(id)) % SPARE.length]})`;
 function compact(v) {
   if (!num(v)) return '-';
   const a = Math.abs(v);
@@ -46,6 +55,7 @@ function stats(app) {
     [num(m.advancing) ? `${m.advancing} / ${m.declining}` : '-', 'up / down']];
   if (app.id === 'hytale') return [[m.mode || '-', 'connection'], [num(m.online) ? String(m.online) : '-', 'online'], [duration(m.connected_seconds), 'connected']];
   if (app.id === 'nova') return [[compact(m.calls_today), 'calls today'], [compact(m.tokens_today), 'tokens today'], [duration(m.uptime_seconds), 'uptime']];
+  if (app.id !== 'streamwall') return [[app.detail || '-', 'check'], [num(m.http) ? String(m.http) : '-', 'http status'], [STATUS[app.status] || '-', 'now']];
   return [[num(m.live) ? `${m.live}/${m.capacity}` : num(m.filled) ? `${m.filled}/${m.capacity}` : '-', num(m.live) ? 'live' : 'filled'],
     [compact(m.topics), 'topics'], [app.status === 'up' ? (d.auto ? 'auto' : 'manual') : '-', 'mode']];
 }
@@ -57,16 +67,33 @@ function uptime(rows) {
 }
 const bucketStatus = r => !r ? 'neutral' : r[3] ? 'down' : r[2] ? 'degraded' : r[1] ? 'up' : 'neutral';
 
+// The repair line of a tile: [text, kind, hover text], or null when there is nothing to say.
+function repairLine(app) {
+  const r = app.repair;
+  if (!r || state.failed) return null;
+  if (r.job) return [`Repair ${r.job.id}: ${JOB[r.job.status] || r.job.status}`, 'busy', r.job.thread ? `T3 Code thread ${r.job.thread}` : ''];
+  if (r.fault && r.hold) return [`Repair: ${r.hold}`, 'held', ''];
+  if (r.last) return [`Last repair ${r.last.id}: ${r.last.outcome}, ${duration(Math.max(0, state.data.time - r.last.closed))} ago`,
+    r.last.outcome === 'fixed' ? 'good' : 'bad', r.last.summary || ''];
+  return null;
+}
+
 function renderTiles(apps, series) {
+  $('app-cards').style.setProperty('--n', String(Math.min(APPS.length, 6)));
+  const auto = state.data.repair;
+  $('repair-state').textContent = !auto ? '' : !auto.enabled ? 'Auto-repair off' : auto.paused ? 'Auto-repair paused'
+    : `Auto-repair on, ${auto.open} of ${auto.max_jobs} jobs running`;
   $('app-cards').replaceChildren(...APPS.map(id => {
     const app = apps.find(a => a.id === id) || {id, status: 'unknown', metrics: {}, data: {}};
     const status = state.failed ? 'unknown' : app.status;
+    const fix = repairLine(app), fault = !state.failed && app.repair && FAULT[app.repair.fault];
     return el('article', {class: `tile ${status}`, style: {'--c': color(id)}},
       el('div', {class: 'tile-top'}, el('i', {class: 'dot'}), el('h2', {text: NAMES[id]}),
-        el('span', {class: 'state'}, el('i', {class: `shape ${status === 'unknown' ? 'neutral' : status}`}), el('span', {text: STATUS[status] || status}))),
+        el('span', {class: 'state'}, el('i', {class: `shape ${status === 'unknown' ? 'neutral' : status}`}), el('span', {text: fault || STATUS[status] || status}))),
       el('div', {class: 'headline'}, el('strong', {text: state.failed ? '-' : ms(app.latency_ms)}), el('small', {text: 'ms'}),
         el('span', {class: 'uptime'}, el('b', {text: pct(uptime(series[id]))}), el('small', {text: ' uptime 24h'}))),
       status === 'degraded' && app.detail ? el('div', {class: 'detail', text: app.detail, title: app.detail}) : null,
+      fix ? el('div', {class: `repair ${fix[1]}`, text: fix[0], title: fix[2] || fix[0]}) : null,
       el('div', {class: 'stats'}, ...stats(app).map(([v, l]) => el('div', {class: 'stat'}, el('b', {text: String(v), title: String(v)}), el('span', {text: l})))));
   }));
 }
@@ -79,16 +106,36 @@ function slots(data) {
 const indexed = rows => new Map((rows || []).map(r => [r[0], r]));
 
 function showTip(event, title, lines) {
+  lastTip = event.pointerType || 'mouse';
   const tip = $('tip');
   tip.replaceChildren(el('strong', {text: title}), ...lines.map(([c, label, value]) =>
     el('div', {style: c ? {'--c': c} : {}}, c ? el('i') : null, el('span', {text: label}), el('b', {text: value}))));
   tip.hidden = false;
   const w = tip.offsetWidth || 180, h = tip.offsetHeight || 80;
-  const x = event.clientX + 14 + w > window.innerWidth ? event.clientX - w - 14 : event.clientX + 14;
-  const y = Math.min(event.clientY + 14, window.innerHeight - h - 8);
+  const touch = lastTip !== 'mouse';
+  let x = event.clientX + 14 + w > window.innerWidth ? event.clientX - w - 14 : event.clientX + 14;
+  if (touch) x = event.clientX - w / 2;
+  x = Math.max(8, Math.min(x, window.innerWidth - w - 8));
+  let y = touch ? event.clientY - h - 24 : event.clientY + 14;
+  if (touch && y < 8) y = event.clientY + 32;
+  y = Math.max(8, Math.min(y, window.innerHeight - h - 8));
   tip.style.setProperty('left', x + 'px'); tip.style.setProperty('top', y + 'px');
 }
 const hideTip = () => { $('tip').hidden = true; };
+let lastTip = 'mouse';
+// Hover with a mouse; tap or drag sideways with a finger. A finger lifting fires
+// pointerleave at once, so a touch tip stays until the next tap elsewhere or a scroll.
+function scrub(node, show, hide) {
+  node.addEventListener('pointermove', show);
+  node.addEventListener('pointerdown', show);
+  node.addEventListener('pointerleave', e => { if (e.pointerType === 'mouse') hide(); });
+  node.setAttribute('data-scrub', '1');
+  scrubHide.add(hide);
+}
+const scrubHide = new Set();
+const hideAll = () => { for (const hide of scrubHide) hide(); };
+document.addEventListener('pointerdown', e => { if (!e.target.closest?.('[data-scrub]')) hideAll(); });
+window.addEventListener('scroll', () => { if (lastTip !== 'mouse') hideAll(); }, {passive: true});
 
 function renderHealth(data) {
   const times = slots(data), n = times.length, size = data.bucket_seconds || 300;
@@ -97,14 +144,13 @@ function renderHealth(data) {
     const map = indexed(data.series?.[id]);
     const svg = el('svg:svg', {class: 'strip', viewBox: `0 0 ${n} 1`, preserveAspectRatio: 'none', role: 'img', 'aria-label': `${NAMES[id]} health, last 24 hours`});
     times.forEach((t, i) => svg.append(el('svg:rect', {x: i + 0.1, y: 0, width: 0.8, height: 1, fill: `var(--${bucketStatus(map.get(t)) === 'neutral' ? 'none' : bucketStatus(map.get(t))})`})));
-    svg.addEventListener('mousemove', e => {
+    scrub(svg, e => {
       const box = svg.getBoundingClientRect(), i = Math.max(0, Math.min(n - 1, Math.floor((e.clientX - box.left) / box.width * n)));
       const r = map.get(times[i]), total = r ? r[1] + r[2] + r[3] : 0;
       showTip(e, `${NAMES[id]}  ${clock(times[i])} - ${clock(times[i] + size)}`, r ? [
         [null, 'Up checks', `${r[1]} of ${total}`], [null, 'Degraded', String(r[2])], [null, 'Down', String(r[3])], [null, 'Avg response', `${ms(r[4])} ms`]]
         : [[null, 'No measurement', 'Nova was not sampling']]);
-    });
-    svg.addEventListener('mouseleave', hideTip);
+    }, hideTip);
     rows.push(el('span', {class: 'name', text: NAMES[id]}), svg, el('span', {class: 'pct', text: pct(uptime(data.series?.[id]))}));
   }
   const axis = el('div', {class: 'axis-row'}, ...[24, 18, 12, 6].map(h => el('span', {text: `-${h}h`})), el('span', {text: 'now'}));
@@ -118,12 +164,15 @@ function niceMax(v) {
 }
 
 function renderLatency(data) {
-  const box = $('latency-chart'), W = box.clientWidth, H = box.clientHeight;
-  $('latency-legend').replaceChildren(...APPS.map(id => el('span', {style: {'--c': color(id)}}, el('i'), el('span', {text: NAMES[id]}))));
+  const box = $('latency-chart'), W = box.clientWidth, H = box.clientHeight, phone = MOBILE.matches;
   const times = slots(data), maps = Object.fromEntries(APPS.map(id => [id, indexed(data.series?.[id])]));
+  // The latest bucket with a value, per app: right-edge labels, or in the legend on a phone.
+  const latest = id => { for (let i = times.length - 1; i >= 0; i--) { const v = maps[id].get(times[i])?.[4]; if (num(v)) return v; } return null; };
+  $('latency-legend').replaceChildren(...APPS.map(id => el('span', {style: {'--c': color(id)}}, el('i'), el('span', {text: NAMES[id]}),
+    phone && num(latest(id)) ? el('b', {text: `${ms(latest(id))}`}) : null)));
   const values = APPS.flatMap(id => [...maps[id].values()].map(r => r[4]).filter(num));
   if (!values.length || W < 50 || H < 50) { box.replaceChildren(el('div', {class: 'empty', text: 'Collecting response times'})); return; }
-  const L = 40, R = 84, T = 6, B = 20, pw = W - L - R, ph = H - T - B;
+  const L = phone ? 34 : 40, R = phone ? 6 : 84, T = 6, B = 20, pw = W - L - R, ph = H - T - B;
   // Scale to the 99th percentile so one timeout spike cannot flatten the rest; spikes pin to the top edge.
   const sorted = values.slice().sort((a, b) => a - b), top = niceMax(sorted[Math.min(sorted.length - 1, Math.floor(sorted.length * 0.99))] * 1.1);
   const X = i => L + i / (times.length - 1) * pw, Y = v => T + ph - Math.min(v, top) / top * ph;
@@ -132,7 +181,13 @@ function renderLatency(data) {
     const v = top * k / 4, y = Y(v);
     svg.append(el('svg:line', {class: k ? 'grid' : 'base', x1: L, x2: L + pw, y1: y, y2: y}), el('svg:text', {x: L - 6, y: y + 4, 'text-anchor': 'end', text: v >= 10 || !v ? String(Math.round(v)) : v.toFixed(1)}));
   }
-  for (let i = 0; i < times.length; i += 36) svg.append(el('svg:text', {x: X(i), y: H - 4, 'text-anchor': i ? 'middle' : 'start', text: clock(times[i])}));
+  // Time ticks on whole hours of buckets, spaced so the labels never run into each other or 'now'.
+  const perHour = Math.max(1, Math.round(3600 / (data.bucket_seconds || 300))), gap = pw / Math.max(1, times.length - 1);
+  const step = perHour * ([1, 2, 3, 4, 6, 8, 12].find(h => h * perHour * gap >= 64) || 12);
+  for (let i = 0; i < times.length; i += step) {
+    if (X(times.length - 1) - X(i) < 48) break;
+    svg.append(el('svg:text', {x: X(i), y: H - 4, 'text-anchor': i ? 'middle' : 'start', text: clock(times[i])}));
+  }
   svg.append(el('svg:text', {x: X(times.length - 1), y: H - 4, 'text-anchor': 'end', text: 'now'}));
   const ends = [];
   for (const id of APPS) {
@@ -151,35 +206,57 @@ function renderLatency(data) {
   ends.sort((a, b) => a.y - b.y);
   for (let i = 1; i < ends.length; i++) ends[i].y = Math.max(ends[i].y, ends[i - 1].y + 13);
   for (let i = ends.length - 1; i >= 0; i--) ends[i].y = Math.min(ends[i].y, T + ph - (ends.length - 1 - i) * 13);
-  for (const e of ends) svg.append(el('svg:text', {class: 'end', x: L + pw + 8, y: e.y + 4, text: `${NAMES[e.id]} ${ms(e.v)}`}));
+  if (!phone) for (const e of ends) svg.append(el('svg:text', {class: 'end', x: L + pw + 8, y: e.y + 4, text: `${NAMES[e.id]} ${ms(e.v)}`}));
   const cross = el('svg:line', {class: 'cross', y1: T, y2: T + ph, x1: L, x2: L, visibility: 'hidden'});
   const hit = el('svg:rect', {x: L, y: T, width: pw, height: ph, fill: 'transparent'});
   svg.append(cross, hit);
-  hit.addEventListener('mousemove', e => {
+  scrub(hit, e => {
     const r = svg.getBoundingClientRect(), x = (e.clientX - r.left) * W / r.width;
     const i = Math.max(0, Math.min(times.length - 1, Math.round((x - L) / pw * (times.length - 1))));
     cross.setAttribute('x1', X(i)); cross.setAttribute('x2', X(i)); cross.setAttribute('visibility', 'visible');
     showTip(e, `${clock(times[i])} - ${clock(times[i] + (data.bucket_seconds || 300))}`,
       APPS.map(id => { const row = maps[id].get(times[i]); return [color(id), NAMES[id], row && num(row[4]) ? `${ms(row[4])} ms (max ${ms(row[5])})` : 'no data']; }));
-  });
-  hit.addEventListener('mouseleave', () => { cross.setAttribute('visibility', 'hidden'); hideTip(); });
+  }, () => { cross.setAttribute('visibility', 'hidden'); hideTip(); });
   box.replaceChildren(svg);
+}
+
+// The tab title names what is wrong first, so it reads even when the title is cut short.
+function renderTitle(apps) {
+  const counts = {up: 0, degraded: 0, down: 0};
+  for (const id of APPS) { const a = apps.find(x => x.id === id); if (a && a.status in counts) counts[a.status]++; }
+  const worst = counts.down ? 'down' : counts.degraded ? 'degraded' : counts.up ? 'up' : 'neutral';
+  const text = counts.down || counts.degraded
+    ? [counts.down && `${counts.down} down`, counts.degraded && `${counts.degraded} degraded`].filter(Boolean).join(', ')
+    : counts.up === APPS.length ? `All ${APPS.length} up` : `${counts.up} of ${APPS.length} up`;
+  document.title = state.failed ? 'Connection lost · Sphere Status' : worst === 'up' ? 'Sphere Status · All systems up' : `${text} · Sphere Status`;
 }
 
 function render() {
   if (!state.data) return;
+  renderTitle(state.data.apps || []);
   const series = state.data.series || {};
   renderTiles(state.data.apps || [], series);
   renderHealth(state.data);
   renderLatency(state.data);
 }
 
+// AbortSignal.timeout arrived in Safari 16; older iPhones get the same with a controller.
+function timeout(ms) {
+  if (AbortSignal.timeout) return AbortSignal.timeout(ms);
+  const c = new AbortController(); setTimeout(() => c.abort(), ms); return c.signal;
+}
+
 async function refresh() {
   try {
-    const response = await fetch('/api/dashboard', {cache: 'no-store', signal: AbortSignal.timeout(8000)});
+    const response = await fetch('/api/dashboard', {cache: 'no-store', signal: timeout(8000)});
     if (!response.ok) throw Error('HTTP ' + response.status);
     state.data = await response.json();
     state.failed = false;
+    const listed = (state.data.apps || []).filter(a => a && /^[a-z][a-z0-9_-]*$/.test(a.id));
+    if (listed.length) {
+      APPS = listed.map(a => a.id);
+      for (const a of listed) if (!NAMES[a.id]) NAMES[a.id] = String(a.name || a.id);
+    }
   } catch {
     state.failed = true;
   }
@@ -191,5 +268,6 @@ async function loop() { clearTimeout(timer); await refresh(); timer = setTimeout
 let resizing;
 const redraw = () => { clearTimeout(resizing); resizing = setTimeout(() => state.data && renderLatency(state.data), 80); };
 window.addEventListener('resize', redraw);
+MOBILE.addEventListener?.('change', redraw);
 if (typeof ResizeObserver === 'function') new ResizeObserver(redraw).observe($('latency-chart'));
 loop();

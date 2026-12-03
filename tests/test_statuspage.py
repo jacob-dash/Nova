@@ -1,0 +1,167 @@
+"""The public, read-only App Monitor port (app/statuspage.py)."""
+import json
+import unittest
+
+from fastapi import FastAPI
+from fastapi.testclient import TestClient
+from starlette.websockets import WebSocketDisconnect
+
+from app import statuspage
+
+HOST = "status.example.com"
+PORT = 8779
+
+SNAPSHOT = {
+    "time": 1.0,
+    "series": {"nova": [[0, 1, 0, 0]]},
+    "apps": [{
+        "id": "nova", "name": "Nova", "status": "up", "latency_ms": 5,
+        "url": "http://127.0.0.1:8777", "checked": "GET http://127.0.0.1:8777/api/status",
+        "pids": [{"pid": 1, "started": 0}], "ports": [8777],
+        "repair": {"fault": None, "hold": "waiting",
+                   "job": {"id": "r-1", "status": "working", "thread": "mcp:secret-thread"},
+                   "last": {"id": "r-0", "outcome": "fixed", "closed": 1, "thread": "mcp:t",
+                            "summary": r"read C:\Users\someone\app.log"}},
+    }],
+}
+
+
+class Scoped:
+    """TestClient says every request came in on its URL's port; this pins the port instead."""
+    def __init__(self, app, port):
+        self.app, self.port = app, port
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] in ("http", "websocket"):
+            scope = dict(scope, server=("127.0.0.1", self.port))
+        await self.app(scope, receive, send)
+
+
+async def snapshot():
+    return SNAPSHOT
+
+
+class StatusPortTest(unittest.TestCase):
+    def setUp(self):
+        app = FastAPI()
+
+        @app.get("/api/status")
+        async def private():
+            return {"private": True}
+
+        @app.get("/api/dashboard")
+        async def dashboard():
+            return SNAPSHOT
+
+        @app.websocket("/ws")
+        async def ws(socket):
+            await socket.accept()
+            await socket.send_text("private")
+
+        self.status = statuspage.StatusPort({"status_hostname": HOST, "status_port": PORT}, snapshot)
+        served = self.status.wrap(app)
+        self.public = TestClient(Scoped(served, PORT), base_url=f"https://{HOST}")
+        self.local = TestClient(Scoped(served, 8777), base_url="http://127.0.0.1:8777")
+
+    def test_serves_the_page_and_its_files(self):
+        for path in ("/", "/dashboard", "/dashboard.css", "/dashboard.js"):
+            r = self.public.get(path)
+            self.assertEqual(r.status_code, 200, path)
+            self.assertIn("frame-ancestors 'none'", r.headers["content-security-policy"])
+        self.assertIn("<title>Sphere Status</title>", self.public.get("/").text)
+        html = self.public.get("/").text
+        self.assertRegex(html, r'href="dashboard\.css\?v=[0-9a-f]{10}"')
+        self.assertRegex(html, r'src="dashboard\.js\?v=[0-9a-f]{10}"')
+        self.assertEqual(self.public.get("/dashboard.css?v=abc").status_code, 200)
+        self.assertRegex(html, r'href="status/logo\.svg\?v=[0-9a-f]{10}"')
+        for path in ("/status/logo.svg", "/status/apple-touch-icon.png", "/status/site.webmanifest", "/favicon.ico"):
+            self.assertEqual(self.public.get(path).status_code, 200, path)
+        self.assertEqual(self.public.get("/icons/icon-192.png").status_code, 404)  # Nova's own icons stay hers
+
+    def test_snapshot_is_cleaned(self):
+        r = self.public.get("/api/dashboard")
+        self.assertEqual(r.status_code, 200)
+        app = r.json()["apps"][0]
+        for key in ("url", "checked", "pids", "ports"):
+            self.assertNotIn(key, app)
+        self.assertNotIn("thread", app["repair"]["job"])
+        self.assertNotIn("summary", app["repair"]["last"])
+        self.assertEqual(app["repair"]["last"]["outcome"], "fixed")
+        self.assertEqual(r.json()["series"], SNAPSHOT["series"])
+        self.assertNotIn("8777", r.text)
+        self.assertIn("url", SNAPSHOT["apps"][0])  # the original is left alone
+
+    def test_only_what_the_page_draws_goes_out(self):
+        snap = {
+            "time": 2.0, "interval": 5, "bucket_seconds": 300, "window_seconds": 86400, "secret_top": 1,
+            "repair": {"enabled": True, "paused": False, "open": 0, "max_jobs": 2, "notes": "x"},
+            "series": {"streamwall": [[0, 1, 0, 0, 5.5, 9.0, "extra"], "junk"]},
+            "apps": [
+                {"id": "streamwall", "name": "StreamWall", "status": "up", "latency_ms": 7, "detail": "Responding",
+                 "error": r"OSError: C:\Users\someone\x", "fault": "unconfigured",
+                 "metrics": {"live": 7, "capacity": 8, "filled": 8, "topics": 1, "secret": 3},
+                 "data": {"auto": True, "slots": [{"title": "what is on the screen"}], "layout": "grid"}},
+                {"id": "marketwall", "name": "MarketWall", "status": "up", "latency_ms": 7, "detail": "Responding",
+                 "metrics": {"priced": 9, "tracked": 9}, "data": {"watchlist": [{"symbol": "SPY"}], "sectors": []}},
+                {"id": "newsmap", "name": "NewsMap", "status": "degraded", "latency_ms": 7,
+                 "detail": r"feed failed reading C:\Users\someone\NewsMap\data",
+                 "metrics": {"events_24h": 5}, "data": {"triage": "claude", "categories": [{"label": "x"}]},
+                 "repair": {"fault": "unhealthy", "streak": 3, "hold": "watching, 3 of 6 checks",
+                            "job": {"id": "r-1", "status": "working", "thread": "t", "service": "newsmap"},
+                            "last": None}},
+                {"id": "custom", "name": "Custom", "status": "weird", "detail": "HTTP 503",
+                 "metrics": {"http": 503}, "data": {"anything": 1}},
+            ],
+        }
+        out = statuspage.clean(snap)
+        text = json.dumps(out)
+        for private in ("secret", "what is on the screen", "SPY", "watchlist", "categories", "someone",
+                        "OSError", "unconfigured", "layout", "extra", "notes", '"t"', "anything", "streak"):
+            self.assertNotIn(private, text)
+        stream, market, news, custom = out["apps"]
+        self.assertEqual(stream["metrics"], {"live": 7, "capacity": 8, "filled": 8, "topics": 1})
+        self.assertEqual(stream["data"], {"auto": True})
+        self.assertEqual(market["data"], {})
+        self.assertEqual(news["data"], {"triage": "claude"})
+        self.assertEqual(news["detail"], statuspage.PROBLEM)
+        self.assertEqual(news["repair"], {"fault": "unhealthy", "hold": "watching, 3 of 6 checks",
+                                          "job": {"id": "r-1", "status": "working"}, "last": None})
+        self.assertEqual((custom["status"], custom["detail"]), ("unknown", "HTTP 503"))
+        self.assertEqual(out["series"], {"streamwall": [[0, 1, 0, 0, 5.5, 9.0]]})
+        self.assertEqual(out["repair"], {"enabled": True, "paused": False, "open": 0, "max_jobs": 2})
+        self.assertEqual({k: out[k] for k in statuspage.TOP_KEYS}, {k: snap[k] for k in statuspage.TOP_KEYS})
+
+    def test_headers_keep_files_fresh_and_out_of_search(self):
+        for path in ("/", "/dashboard.js", "/api/dashboard"):
+            r = self.public.get(path)
+            self.assertIn("no-", r.headers["cache-control"], path)
+            self.assertNotIn("max-age", r.headers["cache-control"], path)
+            self.assertEqual(r.headers["cdn-cache-control"], "no-store", path)
+            self.assertIn("noindex", r.headers["x-robots-tag"], path)
+            self.assertIn("max-age=", r.headers["strict-transport-security"], path)
+
+    def test_nothing_else_reaches_the_app(self):
+        for path in ("/api/status", "/mcp", "/index.html", "/research", "/api/weblogin"):
+            self.assertEqual(self.public.get(path).status_code, 404, path)
+        self.assertEqual(self.public.post("/api/dashboard").status_code, 405)
+        with self.assertRaises(WebSocketDisconnect):
+            with self.public.websocket_connect("/ws") as ws:
+                ws.receive_text()
+
+    def test_wrong_host_is_refused(self):
+        other = TestClient(Scoped(self.status.wrap(FastAPI()), PORT), base_url="https://evil.example")
+        self.assertEqual(other.get("/").status_code, 421)
+
+    def test_other_ports_are_untouched(self):
+        self.assertEqual(self.local.get("/api/status").json(), {"private": True})
+        self.assertIn("url", self.local.get("/api/dashboard").json()["apps"][0])
+
+    def test_off_without_a_hostname(self):
+        off = statuspage.StatusPort({"status_port": PORT}, snapshot)
+        self.assertFalse(off.enabled)
+        self.assertIsNone(off.bind())
+        self.assertFalse(off.remote({"server": ("127.0.0.1", PORT)}))
+
+
+if __name__ == "__main__":
+    unittest.main()
