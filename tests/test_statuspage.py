@@ -68,7 +68,7 @@ class StatusPortTest(unittest.TestCase):
             r = self.public.get(path)
             self.assertEqual(r.status_code, 200, path)
             self.assertIn("frame-ancestors 'none'", r.headers["content-security-policy"])
-        self.assertIn("<title>Sphere Status</title>", self.public.get("/").text)
+        self.assertIn("<title>Status</title>", self.public.get("/").text)
         html = self.public.get("/").text
         self.assertRegex(html, r'href="dashboard\.css\?v=[0-9a-f]{10}"')
         self.assertRegex(html, r'src="dashboard\.js\?v=[0-9a-f]{10}"')

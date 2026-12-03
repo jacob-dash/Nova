@@ -120,9 +120,8 @@ class Gate:
             saved = json.loads(self.file.read_text(encoding="utf-8"))
         except (OSError, ValueError):
             return {}
-        now = time.time()
         return {k: v for k, v in saved.items()
-                if isinstance(v, dict) and isinstance(v.get("expires"), (int, float)) and v["expires"] > now
+                if isinstance(v, dict) and isinstance(v.get("expires"), (int, float)) and self._allowed(v)
                 } if isinstance(saved, dict) else {}
 
     def _save(self):
@@ -150,13 +149,21 @@ class Gate:
 
     def _load_live(self):
         now = time.time()
-        return {k: v for k, v in self.sessions.items() if v["expires"] > now}
+        return {k: v for k, v in self.sessions.items() if v["expires"] > now and self._allowed(v)}
+
+    def _allowed(self, session):
+        """A session counts only if GitHub signed it in as an account still in
+        github_users. Sessions from before GitHub sign-in (the old passwords) carry
+        no such tag, and taking an id out of the list ends its sessions too."""
+        via = str(session.get("via") or "")
+        return (via.startswith("github:") and via[7:].isdigit()
+                and int(via[7:]) in self.github_users and session["expires"] > time.time())
 
     def valid(self, token):
         if not token or len(token) > 200:
             return False
         session = self.sessions.get(_hash(token))
-        return bool(session) and session["expires"] > time.time()
+        return bool(session) and self._allowed(session)
 
     def sign_out(self, token):
         if token and self.sessions.pop(_hash(token), None):

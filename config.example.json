@@ -6,6 +6,7 @@
   "claude_tool_model": "claude-sonnet-5-5",
   "claude_effort": "low",
   "anthropic_key_file": "",
+  "claude_api_fallback": false,
   "ollama_model": "llama3.1:8b",
   "ollama_url": "http://127.0.0.1:11434",
   "num_ctx": 8192,
