@@ -16,8 +16,10 @@ after its usual approval step. No turn in progress, or no approval, means no
 result and nothing run.
 
 CliTurn has the same interface as the turns in llm.py. If the CLI is missing,
-logged out, over its limit or broken, the turn is answered by the API instead
-and the CLI is left alone for a while.
+logged out, over its limit or broken, the turn fails with the reason and the
+next one tries the CLI again: nothing goes to the API key. Only with
+"claude_api_fallback": true in config.json is such a turn answered by the API
+instead, with the CLI left alone for a while.
 """
 import asyncio
 import json
@@ -383,8 +385,25 @@ def enabled(cfg) -> bool:
     return cfg["provider"] == "claude" and cfg.get("backend") == "cli"
 
 
+def api_fallback(cfg) -> bool:
+    """Whether a turn the CLI cannot take may go to the API key. Off unless
+    config.json says "claude_api_fallback": true: the subscription is what is
+    paid for, and a silent switch would bill the key without anyone noticing."""
+    return cfg.get("claude_api_fallback") is True
+
+
 def usable(cfg) -> bool:
-    return enabled(cfg) and bool(_exe(cfg)) and time.time() >= _b.down_until
+    # Without an API to fall back to, a CLI that just failed is tried again at
+    # once rather than left alone: waiting would only refuse every turn meanwhile.
+    rested = time.time() >= _b.down_until or not api_fallback(cfg)
+    return enabled(cfg) and bool(_exe(cfg)) and rested
+
+
+def unavailable(cfg) -> str:
+    """Why the CLI cannot take a turn, for errors and the usage panel."""
+    if not _exe(cfg):
+        return "the Claude CLI is not installed"
+    return _b.down_reason or "unknown"
 
 
 def billing(cfg) -> str:
@@ -393,8 +412,9 @@ def billing(cfg) -> str:
         return "API key"
     if usable(cfg):
         return "Claude subscription, through the CLI"
-    why = _b.down_reason if _exe(cfg) else "the Claude CLI is not installed"
-    return f"API key for now; the CLI is unavailable: {why}"
+    if not api_fallback(cfg):
+        return f"Claude subscription only; the CLI is unavailable: {unavailable(cfg)}"
+    return f"API key for now; the CLI is unavailable: {unavailable(cfg)}"
 
 
 PRIME = (
@@ -544,6 +564,9 @@ class CliTurn:
             return await self._listen(on_delta, allow_tools)
         except CliError as e:
             _b.fail(e)
+            if not api_fallback(self.cfg):
+                raise CliError(f"The Claude CLI could not answer ({_b.down_reason or e}). "
+                               "Nothing was sent to the API: Nova uses your Claude plan only. Say it again to retry.")
             if self.said or self.acted:
                 raise CliError(f"The Claude CLI stopped partway through ({e}). Say it again and the API will answer.")
             print("[cli] this turn goes to the API instead")

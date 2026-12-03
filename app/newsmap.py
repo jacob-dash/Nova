@@ -3,10 +3,7 @@ the map come from its local web server, the anime list from the AniList
 account connected to it, and the user's notes from the same server, which is
 also where a new note is added."""
 import base64
-import hashlib
-import hmac
 import json
-import secrets
 import sys
 import time
 from datetime import datetime
@@ -39,9 +36,6 @@ LABELS = {
 _lists = None   # (fetched at, lists)
 
 
-SESSION_KEYS = ("SESSION_SECRET", "ADMIN_PASSWORD_HASH", "OAUTH_GOOGLE_CLIENT_SECRET", "OAUTH_GITHUB_CLIENT_SECRET")
-
-
 def _env(folder: Path, wanted=("PORT", "BIND_HOST", "PUBLIC_URL")) -> dict:
     """The few settings asked for, and nothing else in the file."""
     found = {}
@@ -58,22 +52,21 @@ def _env(folder: Path, wanted=("PORT", "BIND_HOST", "PUBLIC_URL")) -> dict:
     return found
 
 
-def _session(folder: Path) -> str:
-    """A sign-in for the private routes (the notes), signed the way NewsMap
-    signs its own (see sign() in its server/auth.js). It lasts two minutes and
-    is used for the one request: never stored, logged or shown to the model."""
-    env = _env(folder, SESSION_KEYS)
-    if not any(env.get(k) for k in SESSION_KEYS[1:]):
-        raise RuntimeError("NewsMap has no login set up, so its notes are closed to everyone.")
-    b64 = lambda raw: base64.urlsafe_b64encode(raw).rstrip(b"=").decode()
-    key = hashlib.sha256(
-        "{}|nm-session|{}|{}|{}".format(*(env.get(k, "").strip() for k in SESSION_KEYS)).encode()
-    ).hexdigest()
-    now = int(time.time() * 1000)
-    payload = b64(json.dumps(
-        {"u": "admin", "v": "password", "j": secrets.token_hex(16), "i": now, "e": now + 120_000}
-    ).encode())
-    return f"{payload}.{b64(hmac.new(key.encode(), payload.encode(), hashlib.sha256).digest())}"
+def _notes_key(folder: Path) -> str:
+    """The key NewsMap made for Nova's notes (data/notes-api.key). It opens
+    listing and adding notes from this PC and nothing else, so Nova never needs
+    NewsMap's session secret. Read for each request: never stored, logged or
+    shown to the model."""
+    try:
+        key = (folder / "data" / "notes-api.key").read_text(encoding="utf-8-sig").strip()
+    except OSError:
+        key = ""
+    if len(key) != 64 or any(c not in "0123456789abcdef" for c in key):
+        raise RuntimeError(
+            "NewsMap has not made Nova's notes key yet (data/notes-api.key), so its notes can't be reached. "
+            "Restarting NewsMap makes one, unless NOVA_NOTES=false is set in its .env. Nothing was read or saved."
+        )
+    return key
 
 
 async def _request(cfg: dict, method: str, path: str, params=None, body=None, private=False, what="news"):
@@ -87,7 +80,7 @@ async def _request(cfg: dict, method: str, path: str, params=None, body=None, pr
         host = "127.0.0.1"
     headers = {"Host": urlsplit(env.get("PUBLIC_URL") or f"http://localhost:{port}").netloc}
     if private:
-        headers["Cookie"] = f"nm_auth={_session(folder)}"
+        headers["Authorization"] = f"Bearer {_notes_key(folder)}"
     try:
         async with httpx.AsyncClient(timeout=30) as client:
             reply = await client.request(method, f"http://{host}:{port}{path}", params=params, json=body, headers=headers)
@@ -96,9 +89,10 @@ async def _request(cfg: dict, method: str, path: str, params=None, body=None, pr
             f"NewsMap is not running, so its {what} can't be reached right now. "
             "Nothing was read or saved. It has to be started first."
         )
-    if reply.status_code == 401:
+    if reply.status_code in (401, 403) and private:
         raise RuntimeError(
-            "NewsMap did not accept the sign-in, so nothing was read or saved. Its login settings may have changed."
+            "NewsMap did not accept Nova's notes key, so nothing was read or saved. "
+            "It may have been replaced: restart NewsMap if data/notes-api.key was deleted."
         )
     if reply.status_code not in (200, 201, 204):
         try:

@@ -228,7 +228,7 @@ function renderTitle(apps) {
   const text = counts.down || counts.degraded
     ? [counts.down && `${counts.down} down`, counts.degraded && `${counts.degraded} degraded`].filter(Boolean).join(', ')
     : counts.up === APPS.length ? `All ${APPS.length} up` : `${counts.up} of ${APPS.length} up`;
-  document.title = state.failed ? 'Connection lost · Sphere Status' : worst === 'up' ? 'Sphere Status · All systems up' : `${text} · Sphere Status`;
+  document.title = state.failed ? 'Connection lost' : worst === 'up' ? 'All systems up' : text;
 }
 
 function render() {

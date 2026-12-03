@@ -188,6 +188,15 @@ def _api_key(cfg) -> str:
 
 
 def _client(cfg):
+    """The API client. Every road to the API key passes here, so this is where
+    a Nova set to the subscription (backend: cli) is stopped from using it."""
+    from . import cli  # imported here: cli.py builds on this module
+
+    if cli.enabled(cfg) and not cli.api_fallback(cfg):
+        raise RuntimeError(
+            f"The Claude CLI could not answer ({cli.unavailable(cfg)}). Nothing was sent to the "
+            'API: Nova uses your Claude plan only ("claude_api_fallback" is off in config.json).'
+        )
     global _claude
     if _claude is None:
         from anthropic import AsyncAnthropic
@@ -880,6 +889,8 @@ async def complete_once(cfg, prompt: str) -> str:
             try:
                 return await cli.complete(cfg, prompt)
             except cli.CliError as e:
+                if not cli.api_fallback(cfg):
+                    raise
                 print(f"[cli] summary goes to the API instead: {e}")
         response = await _client(cfg).messages.create(
             model=cfg["claude_model"],

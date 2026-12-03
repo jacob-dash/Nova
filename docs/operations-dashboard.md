@@ -68,8 +68,8 @@ ports, PIDs, check wording, T3 Code thread ids and repair summaries. Set
 `status_hostname` to blank to turn this off; the tunnel route is managed with the
 `publish_subdomain` / `remove_subdomain` tools (`plugins/cloudflare_sites.py`).
 
-The public page is titled **Sphere Status**. The browser tab names what is wrong
-first ("1 down · Sphere Status"). Its logo and icons are in `web/status/`: `logo.svg`
+The browser tab shows the logo and the current state: "All systems up", or what
+is wrong ("1 down", "Connection lost"). Its logo and icons are in `web/status/`: `logo.svg`
 is the source, and the PNGs were rendered from it. The iPhone touch icon has square
 corners because iOS rounds them itself. Phones that add the page to the home screen
 get the "Status" icon from `site.webmanifest`. The page links its CSS, JS and icons
