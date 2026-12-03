@@ -33,10 +33,10 @@ test('monitor shows five tiles, 24h health and response chart, live with no cont
  assert.equal(health.filter(n=>n.tagName==='svg').length,5);
  assert.equal(health.find(n=>n.tagName==='svg').children.length,288);
  assert.equal(elements.get('latency-chart').children[0].tagName,'svg');
- assert.equal(document.title,'1 down · Sphere Status'); // the tab names what is wrong first
+ assert.equal(document.title,'1 down'); // the tab names what is wrong first
  fail=true;await vm.runInContext('refresh()',context);
  assert.equal(elements.get('app-cards').children.every(t=>/Unknown/.test(text(t))),true);
- assert.equal(document.title,'Connection lost · Sphere Status');
+ assert.equal(document.title,'Connection lost');
  assert.equal(requests.every(r=>r.path==='/api/dashboard'&&!r.options.method),true);
  const html=fs.readFileSync(new URL('../web/dashboard.html',import.meta.url),'utf8');
  assert.equal(/<form|<select|<button|refresh/i.test(html),false);

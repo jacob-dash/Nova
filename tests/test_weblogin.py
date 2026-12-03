@@ -254,11 +254,26 @@ class GateTest(unittest.TestCase):
 
     def test_sessions_survive_a_restart_and_lapse(self):
         token = self.signed_in().cookies.get(weblogin.COOKIE)
-        again = weblogin.Gate({"web_hostname": HOST, "web_port": PORT}, self.dir)
+        again = weblogin.Gate({"web_hostname": HOST, "web_port": PORT, "github_user_ids": [OWNER]}, self.dir)
         self.assertTrue(again.valid(token))
         for session in again.sessions.values():
             session["expires"] = time.time() - 1
         self.assertFalse(again.valid(token))
+
+    def test_only_sessions_github_made_for_an_allowed_account_count(self):
+        token = self.signed_in().cookies.get(weblogin.COOKIE)
+        legacy = "left-over-from-the-password-days"
+        self.gate.sessions[weblogin._hash(legacy)] = {"created": time.time(), "expires": time.time() + 3600}
+        self.gate._save()
+        cfg = {"web_hostname": HOST, "web_port": PORT, "github_user_ids": [OWNER]}
+        again = weblogin.Gate(cfg, self.dir)
+        self.assertTrue(again.valid(token))
+        self.assertFalse(again.valid(legacy))
+        self.assertNotIn(weblogin._hash(legacy), again.sessions)       # dropped on load
+        self.gate.sessions[weblogin._hash(legacy)] = {"created": time.time(), "expires": time.time() + 3600}
+        self.assertFalse(self.gate.valid(legacy))                      # and refused while running
+        removed = weblogin.Gate(dict(cfg, github_user_ids=[1]), self.dir)
+        self.assertFalse(removed.valid(token))                         # an id taken out loses its sessions
 
     def test_nobody_gets_in_without_an_allowed_account(self):
         for extra in ({"github_user_ids": []}, {"github_client_id": ""}):
