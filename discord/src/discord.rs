@@ -183,13 +183,10 @@ impl Account {
         Err(anyhow!("Discord kept asking me to slow down"))
     }
 
-    fn message(content: &str, quiet: bool) -> Value {
-        let mut data = json!({ "content": content, "tts": false, "nonce": nonce(), "flags": 0 });
-        // Lookup results can hold any text: nobody is pinged by them.
-        if quiet {
-            data["allowed_mentions"] = json!({ "parse": [] });
-        }
-        data
+    fn message(content: &str, _quiet: bool) -> Value {
+        // Nobody is pinged by anything she posts: lookup results and her own
+        // words can hold any text, @everyone included. A DM still notifies.
+        json!({ "content": content, "tts": false, "nonce": nonce(), "flags": 0, "allowed_mentions": { "parse": [] } })
     }
 
     pub async fn send(&self, channel: &str, content: &str, quiet: bool) -> Result<()> {

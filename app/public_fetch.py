@@ -67,12 +67,10 @@ async def read_body(response, limit):
     declared = response.headers.get("content-length", "")
     if declared.isascii() and declared.isdecimal() and int(declared) > limit:
         raise ValueError("Response exceeded the download size limit.")
-    body = bytearray()
-    async for chunk in response.aiter_bytes(chunk_size=65536):
-        if len(body) + len(chunk) > limit:
-            raise ValueError("Response exceeded the download size limit.")
-        body.extend(chunk)
-    return bytes(body)
+    try:
+        return await web.read_limited(response, limit, strict=True)
+    except web.WebError as e:
+        raise ValueError(str(e)) from None
 
 
 async def _fetch_hop(url, limit, accept_type):

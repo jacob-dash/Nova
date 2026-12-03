@@ -152,6 +152,15 @@ class TeamTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("--provider", cli.await_args.args)
         self.assertEqual(cli.await_args.kwargs["stdin"], "literal $() message")
 
+    async def test_explicit_model_overrides_project_default(self):
+        with patch.object(t3, "_t3", AsyncMock(return_value='{"thread":{"threadId":"id"}}')) as cli:
+            await t3.start_job("repo", "fix it", {"t3_provider": "p", "t3_model": "m"},
+                               provider="claudeAgent", model="claude-opus-5-5")
+        args = cli.await_args.args
+        self.assertEqual(args[args.index("--model") + 1], "claude-opus-5-5")
+        self.assertEqual(args[args.index("--provider") + 1], "claudeAgent")
+        self.assertEqual(cli.await_count, 1)
+
     async def test_submission_and_status_round_trip(self):
         submitted = await plugin.t3_team_start(dict(title="Feature", project="repo", request="Build the feature",
                                                    plan_json=json.dumps(plan()), max_parallel=2), self.ctx)

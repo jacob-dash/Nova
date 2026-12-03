@@ -46,7 +46,7 @@ async def inspect_url(url, inspector, ctx):
         async with asyncio.timeout(SECONDS):
             with tempfile.TemporaryDirectory(prefix="nova-url-metadata-") as folder:
                 target = Path(folder) / "download"
-                async with httpx.AsyncClient(follow_redirects=False, trust_env=False,
+                async with web.public_client(follow_redirects=False,
                                              timeout=httpx.Timeout(12, connect=8), headers=web.HEADERS) as client:
                     for hop in range(web.MAX_REDIRECTS + 1):
                         await web._check_public(url)
@@ -66,7 +66,7 @@ async def inspect_url(url, inspector, ctx):
                                 raise ValueError("File exceeds the 25 MB download limit.")
                             size, head = 0, b""
                             with target.open("wb") as output:
-                                async for chunk in response.aiter_bytes():
+                                async for chunk in web.iter_limited(response, MAX_BYTES):
                                     size += len(chunk)
                                     if size > MAX_BYTES:
                                         raise ValueError("File exceeds the 25 MB download limit.")

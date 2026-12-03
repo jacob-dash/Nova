@@ -18,7 +18,7 @@ const text=n=>[n.textContent,...n.children.map(text)].join(' ');
 
 test('monitor shows five tiles, 24h health and response chart, live with no controls',async()=>{
  const elements=new Map(),requests=[];let fail=false;
- const document={getElementById(id){if(!elements.has(id))elements.set(id,new Element('div'));return elements.get(id);},createElement:t=>new Element(t),createElementNS:(_,t)=>new Element(t)};
+ const document={title:'',addEventListener(){},getElementById(id){if(!elements.has(id))elements.set(id,new Element('div'));return elements.get(id);},createElement:t=>new Element(t),createElementNS:(_,t)=>new Element(t)};
  const context=vm.createContext({document,window:{addEventListener(){},innerWidth:1920,innerHeight:1080},AbortSignal,Date,setInterval(){},setTimeout(){},clearTimeout(){},
   fetch:async(path,options)=>{requests.push({path,options});if(fail)throw Error('offline');return{ok:true,json:async()=>structuredClone(data)};}});
  vm.runInContext(fs.readFileSync(new URL('../web/dashboard.js',import.meta.url),'utf8'),context);
@@ -33,8 +33,10 @@ test('monitor shows five tiles, 24h health and response chart, live with no cont
  assert.equal(health.filter(n=>n.tagName==='svg').length,5);
  assert.equal(health.find(n=>n.tagName==='svg').children.length,288);
  assert.equal(elements.get('latency-chart').children[0].tagName,'svg');
+ assert.equal(document.title,'1 down · Sphere Status'); // the tab names what is wrong first
  fail=true;await vm.runInContext('refresh()',context);
  assert.equal(elements.get('app-cards').children.every(t=>/Unknown/.test(text(t))),true);
+ assert.equal(document.title,'Connection lost · Sphere Status');
  assert.equal(requests.every(r=>r.path==='/api/dashboard'&&!r.options.method),true);
  const html=fs.readFileSync(new URL('../web/dashboard.html',import.meta.url),'utf8');
  assert.equal(/<form|<select|<button|refresh/i.test(html),false);
