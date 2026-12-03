@@ -16,6 +16,7 @@ answer is the plain numbers, at once, and costs nothing.
     lookup.py expand URL                HTTP redirect chain
     lookup.py sherlock USER [SITE,...]   public username profiles
     lookup.py ip [ADDRESS]               IP geolocation / network
+    lookup.py ipgeolocation ADDRESS      one public IP's location, plain text
     lookup.py wifi [nearby]              local Windows Wi-Fi details
     lookup.py webcam                     camera inventory, no recording
     lookup.py metadata PATH              local file properties
@@ -220,6 +221,13 @@ async def ip(args):
     if len(args) > 1:
         return "Use `!ip` or `!ip 8.8.8.8`."
     return readable_result(await plugin("network_info").ip_information({"ip": args[0] if args else ""}, toolkit.ctx))
+
+
+async def ipgeolocation(args):
+    """One literal public address, as plain text under 2000 characters; a
+    private or malformed one is refused without any lookup (app/ipgeo.py)."""
+    from app import ipgeo
+    return await ipgeo.report(args)
 
 
 async def wifi(args):
@@ -936,7 +944,7 @@ async def weblogin(args):
 
 LOOKUPS = {"brief": brief, "weblogin": weblogin, "market": market, "calendar": calendar, "news": news, "anime": anime,
            "subdomains": subdomains, "hosts": hosts, "whois": whois, "expand": expand, "sherlock": sherlock,
-           "ip": ip, "wifi": wifi, "webcam": webcam, "metadata": metadata, "github": github,
+           "ip": ip, "ipgeolocation": ipgeolocation, "wifi": wifi, "webcam": webcam, "metadata": metadata, "github": github,
            "records": records, "courts": courts, "recordread": recordread,
            "emails": emails, "emailinfo": emailinfo, "identity": identity, "harvest": harvest, "osint": osint}
 LOOKUPS.update({kind: research_handler(kind) for kind in

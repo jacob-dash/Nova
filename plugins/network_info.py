@@ -1,11 +1,10 @@
 """IP intelligence and read-only Windows wireless/camera inventory."""
-import asyncio
 import ipaddress
 import json
 import sys
 
 import httpx
-from app import toolkit, web
+from app import ipgeo, toolkit, web
 
 
 @toolkit.tool(
@@ -31,14 +30,7 @@ async def ip_information(args, ctx):
                                    "multicast": address.is_multicast,
                                    "note": "Non-public address; no external lookup or geolocation performed."})
             value = str(address)
-        source = "https://ipwho.is/" + value
-        async with asyncio.timeout(25):
-            status, _, body, final = await web._get(source, "application/json")
-        if status >= 400:
-            raise ValueError(f"Lookup service returned HTTP {status}.")
-        data = json.loads(body)
-        if not isinstance(data, dict) or data.get("success") is not True:
-            raise ValueError("The IP service could not locate this address.")
+        final, data = await ipgeo.fetch(value)   # shared with !ipgeolocation
         fields = ("ip", "type", "continent", "country", "country_code", "region", "city",
                   "latitude", "longitude", "postal", "connection", "timezone")
         return (f"{web.UNTRUSTED}\nSource: {final}\nApproximate network location, not a person's "

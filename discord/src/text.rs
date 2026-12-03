@@ -160,6 +160,7 @@ const COMMANDS: &[(&str, &str)] = &[
     ("courts", "courts"), ("recordsources", "courts"),
     ("recordread", "recordread"), ("readrecord", "recordread"),
     ("ip", "ip"), ("geoip", "ip"),
+    ("ipgeolocation", "ipgeolocation"),
     ("wifi", "wifi"), ("wireless", "wifi"),
     ("webcam", "webcam"),
     ("metadata", "metadata"), ("exif", "metadata"),
@@ -263,6 +264,7 @@ const HELP_GROUPS: &[(&str, &[(&str, &str)])] = &[
         ("expand", "`!expand URL` - follows the redirects through Tor, never from your IP (DM only)"),
         ("sherlock", "`!sherlock USER [GitHub,Reddit]` - public username matches and a text report"),
         ("ip", "`!ip [ADDRESS]` - approximate location, ISP/ASN; omit ADDRESS for your IP (DM only)"),
+        ("ipgeolocation", "`!ipgeolocation ADDRESS` - approximate network location of one public IPv4/IPv6 address: country, region, city, ISP, ASN, timezone"),
         ("github", "`!github URL [--no-commits]` - public email candidates with source links"),
         ("emails", "`!emails DOMAIN` - public email candidates from search snippets with sources"),
         ("emailinfo", "`!emailinfo EMAIL_OR_DOMAIN` - MX, SPF and DMARC; does not verify a mailbox"),
@@ -435,6 +437,14 @@ pub fn lookup_words(name: &str, rest: &str) -> Result<Vec<String>, String> {
         }
         "ip" => {
             if words.len() <= 1 { Ok(words) } else { Err("Use it like `!ip` or `!ip 8.8.8.8`.".into()) }
+        }
+        // One word, as written: lookup.py (app/ipgeo.py) checks it is a public address.
+        "ipgeolocation" => {
+            if words.len() == 1 {
+                Ok(words)
+            } else {
+                Err("Use `!ipgeolocation ADDRESS` with one literal IPv4 or IPv6 address, like `!ipgeolocation 8.8.8.8`.".into())
+            }
         }
         "wifi" => {
             if words.is_empty() || (words.len() == 1 && words[0].eq_ignore_ascii_case("nearby")) {
@@ -761,6 +771,10 @@ mod tests {
         assert_eq!(lookup_words("metadata", "\"C:\\a b.jpg\""), Ok(vec!["C:\\a b.jpg".into()]));
         assert!(lookup_words("webcam", "now").is_err());
         assert!(private_lookup("ip", "") && !private_lookup("ip", "8.8.8.8"));
+        assert_eq!(command_in("!ipgeolocation 192.99.92.129"), Some(("ipgeolocation", "192.99.92.129".to_string())));
+        assert_eq!(lookup_words("ipgeolocation", "2001:4860:4860::8888"), Ok(vec!["2001:4860:4860::8888".into()]));
+        assert!(lookup_words("ipgeolocation", "").is_err() && lookup_words("ipgeolocation", "8.8.8.8 1.1.1.1").is_err());
+        assert!(help_text(false).contains("`!ipgeolocation ADDRESS`"));
     }
 
     #[test]

@@ -121,6 +121,17 @@ test('options are validated rather than silently dropped', () => {
   }
 });
 
+test('!ipgeolocation takes exactly one address and is a public lookup', () => {
+  const plainCommand = (text) => JSON.parse(JSON.stringify(commandIn(text)));
+  assert.deepEqual(plainCommand('!ipgeolocation 192.99.92.129'), { name: 'ipgeolocation', rest: '192.99.92.129' });
+  assert.deepEqual(plainCommand('!IPGeolocation   2001:4860:4860::8888  '), { name: 'ipgeolocation', rest: '2001:4860:4860::8888' });
+  assert.deepEqual(words('ipgeolocation', '192.99.92.129'), ['192.99.92.129']);
+  assert.deepEqual(words('ipgeolocation', '10.0.0.1'), ['10.0.0.1']);      // refused by lookup.py, with no lookup
+  for (const rest of ['', '8.8.8.8 1.1.1.1']) assert.match(lookupWords('ipgeolocation', rest), /^Use `!ipgeolocation ADDRESS`/);
+  assert.equal(privateLookup('ipgeolocation', '8.8.8.8'), false);
+  assert.ok(helpText(false).includes('`!ipgeolocation ADDRESS`'));
+});
+
 test('PC details are restricted to DM and help documents each command', () => {
   for (const name of ['wifi', 'webcam', 'metadata']) assert.equal(privateLookup(name, 'anything'), true);
   assert.equal(privateLookup('ip', ''), true);

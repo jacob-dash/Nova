@@ -372,6 +372,7 @@ lists them:
 
 | Command | Result |
 | --- | --- |
+| `!ipgeolocation 8.8.8.8` | Approximate network location of one literal public IPv4/IPv6 address as plain text: country, region, city, latitude/longitude, postal code, ISP/organization, ASN and timezone (ipwho.is). Private, loopback and malformed addresses are refused without any lookup. Also works typed to Nova on her page. It is where the network is, not a person; a VPN or proxy changes it |
 | `!ip 8.8.8.8` (alias `!geoip`) | Approximate IP location, ISP and ASN; IPv6 works too. `!ip` without an address checks Nova's public IP, in DMs only |
 | `!wifi` / `!wifi nearby` (alias `!wireless`) | Nova's Windows Wi-Fi interface / nearby network details; DM only |
 | `!webcam` | Windows camera and driver inventory without recording; DM only |
