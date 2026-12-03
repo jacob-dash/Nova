@@ -909,6 +909,27 @@ function setBusy(next) {
 
 // Whatever pictures are waiting in the tray go along with the message, typed or
 // spoken. screen: true asks the server to screenshot every monitor instead.
+/** What was written after !ipgeolocation ('' when nothing), or null when the
+ *  text is not that command and is hers to answer. */
+function ipGeolocationCommand(text) {
+  const m = /^!ipgeolocation(?:\s+([\s\S]*))?$/i.exec(text.trim());
+  return m ? (m[1] || '').trim() : null;
+}
+
+/** !ipgeolocation ADDRESS: the approximate network location of one public IP
+ *  address, as a note. The server checks the address and looks it up. */
+async function showIpGeolocation(rest) {
+  let text;
+  try {
+    const reply = await fetch(`/api/ipgeolocation?ip=${encodeURIComponent(rest.slice(0, 200))}`);
+    text = reply.ok ? String((await reply.json()).text || '') : `The IP lookup failed (HTTP ${reply.status}).`;
+  } catch {
+    text = 'The IP lookup failed: Nova did not answer.';
+  }
+  // The usage line marks commands with backticks for Discord; here they are plain text.
+  addNote(text.replaceAll('`', ''), 'notice', 60000).style.whiteSpace = 'pre-line';
+}
+
 function sendUser(text, screen = false, delivery = null) {
   text = text.trim();
   const images = screen ? [] : attached.map((a) => ({ data: a.data }));
@@ -1221,6 +1242,14 @@ async function init() {
     if (/^!brief\s*$/i.test(input.value.trim())) {
       // The morning brief page, gathered fresh, in the same tab each time. No model call.
       window.open('/brief?fresh=1', 'nova-brief');
+      input.value = '';
+      input.style.height = 'auto';
+      return;
+    }
+    const geo = ipGeolocationCommand(input.value);
+    if (geo !== null) {
+      // Answered by the server (app/ipgeo.py) and shown as a note. No model call.
+      showIpGeolocation(geo);
       input.value = '';
       input.style.height = 'auto';
       return;
