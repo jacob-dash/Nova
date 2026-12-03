@@ -3,53 +3,67 @@
 Her ordinary port trusts whatever reaches it, which is right for 127.0.0.1 and
 wrong for the internet. So the server listens on a second loopback port
 (web_port) and the Cloudflare Tunnel is pointed at that one only. Everything
-arriving there is treated as a stranger until it carries a session cookie:
+arriving there is treated as a stranger until it carries a session cookie, and
+the only way to get one is signing in with GitHub:
 
-  1. The owner writes !weblogin in the Discord DM. The bridge asks the local
-     port for a one-time password (POST /api/weblogin) and posts it in the DM.
-  2. The password is typed at https://<web_hostname>/login within ten minutes.
-     It works once and buys a session cookie for web_session_days.
-  3. !weblogin off signs every browser out and cancels a waiting password.
+  1. https://<web_hostname>/login has one button, to /auth/github, which sends
+     the browser to GitHub with a random state (kept here and in a short-lived
+     cookie, so the way back is tied to a sign-in this browser started).
+  2. GitHub sends it back to /auth/github/callback with a code. The code is
+     traded for a token (with the client secret, from github_key_file), the
+     token is used once to ask GitHub who this is, and is not kept.
+  3. Only a numeric account id in github_user_ids gets a session cookie, for
+     web_session_days. Ids, not logins: a GitHub username can be renamed and
+     then taken by someone else.
+
+!weblogin off in the Discord DM signs every browser out (POST /api/weblogin,
+answered on the local port only); plain !weblogin answers with the link.
 
 Which port a request came in on is a fact about the socket, not a header, so
 nothing a visitor sends can make a tunnel request look local. Only hashes of
-passwords and session tokens are kept; sessions survive a restart in
-data/web-sessions.json.
+session tokens are kept; sessions survive a restart in data/web-sessions.json.
 
 config.json: web_hostname (blank: all of this is off), web_port (8778),
-web_session_days (30).
+web_session_days (30), github_client_id (blank: nobody can sign in),
+github_user_ids (the accounts let in; empty lets nobody in), github_key_file
+(default %LOCALAPPDATA%\\waifu\\github-oauth.key).
 """
 import hashlib
 import hmac
+import html
 import json
+import os
 import secrets
 import time
 from collections import deque
 from pathlib import Path
+from urllib.parse import urlencode
 
+import httpx
 from fastapi import Request
-from fastapi.responses import FileResponse, JSONResponse, RedirectResponse
+from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse
 
-ALPHABET = "abcdefghjkmnpqrstuvwxyz23456789"  # nothing that reads two ways (no i, l, o, 0, 1)
-GROUPS, GROUP = 4, 4          # xxxx-xxxx-xxxx-xxxx, about 79 bits
-PASSWORD_MINUTES = 10
 COOKIE = "__Host-nova"        # the prefix makes browsers insist on Secure, Path=/ and no Domain
-WINDOW = 600                  # seconds over which wrong passwords are counted
+WINDOW = 600                  # seconds over which failed sign-ins are counted
 PER_ADDRESS = 5
-# Wrong passwords are counted per address only. A limit for everyone together
-# would let any stranger lock the owner out by guessing wrong 100 times, and
-# guessing gains nothing: 79 bits, one password at a time, for ten minutes.
-# The record is capped so a flood of guesses cannot grow it without end.
+# Failed sign-ins are counted per address only: a limit for everyone together
+# would let any stranger lock the owner out by failing on purpose. The record is
+# capped so a flood cannot grow it without end.
 WRONG_KEPT = 5000
-MAX_BODY = 2000               # bytes; a sign-in is one short JSON object
 MAX_SESSIONS = 20
+GITHUB_AUTHORIZE = "https://github.com/login/oauth/authorize"
+GITHUB_TOKEN = "https://github.com/login/oauth/access_token"
+GITHUB_USER = "https://api.github.com/user"
+GITHUB_COOKIE = "__Host-nova-github"   # the state of a sign-in this browser started
+GITHUB_MINUTES = 10
+GITHUB_PENDING = 20                    # sign-ins started and not yet back, at most
 # Never served through the tunnel, signed in or not: the CLI's tool channel and
-# the door that hands out passwords.
+# the door that signs every browser out.
 LOCAL_ONLY_PATHS = ("/mcp", "/api/weblogin")
 # Served to anyone: her icon and the home-screen manifest. A phone fetches these
 # without the cookie when the page is saved to its home screen.
 PUBLIC_PATHS = ("/manifest.json", "/icons/icon-192.png", "/icons/icon-512.png",
-                "/icons/apple-touch-icon.png", "/icons/favicon-32.png", "/login.js")
+                "/icons/apple-touch-icon.png", "/icons/favicon-32.png")
 # Scripts only from her own files: an injected <script> or inline handler does not
 # run. PixiJS 6 compiles shaders with new Function and the Cubism core uses
 # WebAssembly, hence the two eval allowances; nothing else needs them.
@@ -58,7 +72,7 @@ PAGE_CSP = SCRIPTS + "; frame-ancestors 'self'"          # her page (app/server.
 HSTS = "max-age=31536000"
 HEADERS = {
     "Cache-Control": "no-store",
-    "Content-Security-Policy": SCRIPTS + "; form-action 'self'; frame-ancestors 'none'",
+    "Content-Security-Policy": SCRIPTS + "; form-action 'none'; frame-ancestors 'none'",
     "Strict-Transport-Security": HSTS,
     "X-Robots-Tag": "noindex, nofollow",
     "X-Content-Type-Options": "nosniff",
@@ -70,10 +84,6 @@ def _hash(text):
     return hashlib.sha256(text.encode("utf-8")).hexdigest()
 
 
-def _clean(password):
-    return "".join(c for c in str(password or "").lower() if c.isalnum())
-
-
 class Gate:
     def __init__(self, cfg, data_dir, page=None):
         self.hostname = str(cfg.get("web_hostname") or "").strip().lower().strip(".")
@@ -82,11 +92,18 @@ class Gate:
             self.days = min(max(float(cfg.get("web_session_days") or 30), 0.01), 365)
         except (TypeError, ValueError):
             self.port, self.days = 8778, 30
+        self.github_id = str(cfg.get("github_client_id") or "").strip()
+        ids = cfg.get("github_user_ids") or []
+        self.github_users = {int(i) for i in (ids if isinstance(ids, list) else [ids])
+                             if str(i).strip().isdigit()}
+        self.github_key = Path(os.path.expandvars(os.path.expanduser(str(
+            cfg.get("github_key_file") or Path(os.environ.get("LOCALAPPDATA", "")) / "waifu" / "github-oauth.key"))))
+        self.github_states = {}  # hash of a state -> when it lapses
+        self.github_http = None  # for tests: an httpx transport standing in for GitHub
         self.file = Path(data_dir) / "web-sessions.json"
         self.page = Path(page) if page else Path(__file__).resolve().parent.parent / "web" / "login.html"
         self.listening = False   # set once the second port is really open (see server.main)
-        self.pending = None      # (hash of the waiting password, when it lapses)
-        self.wrong = deque(maxlen=WRONG_KEPT)   # (time, address) of wrong passwords
+        self.wrong = deque(maxlen=WRONG_KEPT)   # (time, address) of failed sign-ins
         self.sessions = self._load()
 
     # ------------------------------------------------------------ state ----
@@ -114,34 +131,19 @@ class Gate:
         tmp.write_text(json.dumps(self.sessions, indent=1), encoding="utf-8")
         tmp.replace(self.file)
 
-    # -------------------------------------------------------- passwords ----
-    def new_password(self):
-        """A fresh one-time password; one asked for earlier stops working."""
-        password = "-".join("".join(secrets.choice(ALPHABET) for _ in range(GROUP)) for _ in range(GROUPS))
-        self.pending = (_hash(_clean(password)), time.time() + PASSWORD_MINUTES * 60)
-        return password
-
+    # --------------------------------------------------------- sessions ----
     def throttled(self, address):
         now = time.time()
         while self.wrong and now - self.wrong[0][0] >= WINDOW:
             self.wrong.popleft()
         return sum(a == address for _, a in self.wrong) >= PER_ADDRESS
 
-    def sign_in(self, password, address="", agent=""):
-        """The session token for a right password, else None. A password works once."""
-        pending, self.pending = self.pending, None
-        given = _hash(_clean(password))
-        if not pending or time.time() > pending[1]:
-            self.wrong.append((time.time(), address))
-            return None
-        if not hmac.compare_digest(given, pending[0]):
-            self.pending = pending              # a wrong guess does not spend it
-            self.wrong.append((time.time(), address))
-            return None
+    def _new_session(self, address, agent, via):
+        """A new session token; only its hash is kept. The oldest go past MAX_SESSIONS."""
         token = secrets.token_urlsafe(32)
         now = time.time()
         self.sessions = dict(sorted(self._load_live().items(), key=lambda kv: kv[1].get("created", 0))[-(MAX_SESSIONS - 1):])
-        self.sessions[_hash(token)] = {"created": now, "expires": now + self.days * 86400,
+        self.sessions[_hash(token)] = {"created": now, "expires": now + self.days * 86400, "via": via,
                                       "address": str(address)[:60], "agent": str(agent)[:200]}
         self._save()
         return token
@@ -161,8 +163,8 @@ class Gate:
             self._save()
 
     def sign_out_all(self):
-        """Every browser is signed out and a waiting password cancelled. Returns how many."""
-        count, self.sessions, self.pending = len(self._load_live()), {}, None
+        """Every browser is signed out and sign-ins on their way back cancelled. Returns how many."""
+        count, self.sessions, self.github_states = len(self._load_live()), {}, {}
         self._save()
         return count
 
@@ -185,8 +187,8 @@ class Gate:
         return response
 
     async def guard(self, request: Request):
-        """What a tunnel request gets instead of the page: the sign-in page, the
-        answer to a sign-in, or a refusal. None when it is signed in and may pass."""
+        """What a tunnel request gets instead of the page: the sign-in page, a step
+        of signing in with GitHub, or a refusal. None when it is signed in and may pass."""
         origin = request.headers.get("origin")
         if request.headers.get("host", "").lower() != self.hostname or (origin is not None and origin != self.origin):
             return JSONResponse({"error": "forbidden"}, status_code=403, headers=HEADERS)
@@ -195,9 +197,11 @@ class Gate:
         if path == "/login" and method in ("GET", "HEAD"):
             if signed_in:
                 return RedirectResponse("/", status_code=303, headers=HEADERS)
-            return FileResponse(self.page, headers=HEADERS)
-        if path == "/auth/login" and method == "POST":
-            return await self._answer_sign_in(request)
+            return HTMLResponse(self.login_page(), headers=HEADERS)
+        if path == "/auth/github" and method == "GET" and self.github_ready:
+            return self._github_start(request)
+        if path == "/auth/github/callback" and method == "GET" and self.github_ready:
+            return await self._github_callback(request)
         if path == "/auth/logout" and method == "POST":
             self.sign_out(request.cookies.get(COOKIE))
             return self._cookie(JSONResponse({"ok": True}, headers=HEADERS), "", 0)
@@ -209,34 +213,113 @@ class Gate:
             return RedirectResponse("/login", status_code=303, headers=HEADERS)
         return JSONResponse({"error": "sign in first", "login": "/login"}, status_code=401, headers=HEADERS)
 
-    async def _answer_sign_in(self, request):
-        address = request.headers.get("cf-connecting-ip") or (request.client.host if request.client else "")
-        if self.throttled(address):
-            return JSONResponse({"error": "Too many wrong passwords. Wait ten minutes, then ask for a new one with !weblogin."},
-                                status_code=429, headers=HEADERS)
-        try:
-            body = json.loads(await self._small_body(request))
-            password = body.get("password") if isinstance(body, dict) else None
-        except ValueError:      # too long, not JSON, or not text
-            password = None
-        token = self.sign_in(password, address, request.headers.get("user-agent", "")) if isinstance(password, str) else None
-        stamp = time.strftime("%H:%M:%S")
-        if not token:
-            print(stamp, f"[weblogin] wrong or expired password from {address}", flush=True)
-            return JSONResponse({"error": "That password is wrong or has expired. Send !weblogin in the Discord DM for a new one."},
-                                status_code=401, headers=HEADERS)
-        print(stamp, f"[weblogin] signed in from {address}", flush=True)
-        return self._cookie(JSONResponse({"ok": True}, headers=HEADERS), token, int(self.days * 86400))
+    # ----------------------------------------------------------- GitHub ----
+    @property
+    def github_ready(self):
+        """Sign-in works only when there is an app to ask and an account to let in."""
+        return bool(self.github_id) and bool(self.github_users)
 
-    @staticmethod
-    async def _small_body(request):
-        """The request body, read no further than MAX_BODY bytes. Content-Length
-        alone is not enough: a chunked request has none and could send anything."""
-        if int(request.headers.get("content-length") or 0) > MAX_BODY:
-            raise ValueError("too long")
-        body = b""
-        async for chunk in request.stream():
-            body += chunk
-            if len(body) > MAX_BODY:
-                raise ValueError("too long")
-        return body
+    @property
+    def github_callback(self):
+        return self.origin + "/auth/github/callback"
+
+    def login_page(self):
+        """login.html with the GitHub button, or with the note that sign-in is not set up."""
+        page = self.page.read_text(encoding="utf-8")
+        for block, keep in (("github", self.github_ready), ("off", not self.github_ready)):
+            if not keep:
+                start, end = page.find(f"<!-- {block} -->"), page.find(f"<!-- /{block} -->")
+                if start >= 0 and end > start:
+                    page = page[:start] + page[end + len(f"<!-- /{block} -->"):]
+        return page
+
+    def _address(self, request):
+        return request.headers.get("cf-connecting-ip") or (request.client.host if request.client else "")
+
+    def _github_start(self, request):
+        """Off to GitHub, with a fresh state kept here and in this browser."""
+        if self.throttled(self._address(request)):
+            return self._github_problem("Too many failed sign-ins from here. Wait ten minutes.", status=429)
+        now = time.time()
+        self.github_states = {k: v for k, v in self.github_states.items() if v > now}
+        while len(self.github_states) >= GITHUB_PENDING:
+            self.github_states.pop(min(self.github_states, key=self.github_states.get))
+        state = secrets.token_urlsafe(32)
+        self.github_states[_hash(state)] = now + GITHUB_MINUTES * 60
+        query = urlencode({"client_id": self.github_id, "redirect_uri": self.github_callback,
+                           "state": state, "allow_signup": "false"})
+        response = RedirectResponse(f"{GITHUB_AUTHORIZE}?{query}", status_code=303, headers=HEADERS)
+        # Lax, not Strict: the way back is a navigation from github.com, which must carry it.
+        response.set_cookie(GITHUB_COOKIE, state, max_age=GITHUB_MINUTES * 60, path="/",
+                            secure=True, httponly=True, samesite="lax")
+        return response
+
+    async def _github_callback(self, request):
+        address, query = self._address(request), request.query_params
+        if self.throttled(address):
+            return self._github_problem("Too many failed sign-ins from here. Wait ten minutes.", status=429)
+        state, cookie = query.get("state") or "", request.cookies.get(GITHUB_COOKIE) or ""
+        lapses = self.github_states.pop(_hash(state), None) if state else None   # a state works once
+        stamp = time.strftime("%H:%M:%S")
+        if not (state and cookie and hmac.compare_digest(state, cookie) and lapses and lapses > time.time()):
+            self.wrong.append((time.time(), address))
+            print(stamp, f"[weblogin] GitHub sign-in with an unknown or lapsed state from {address}", flush=True)
+            return self._github_problem("This sign-in was not started in this browser, or took longer than ten minutes.")
+        code = query.get("code") or ""
+        if query.get("error") or not code or len(code) > 200:
+            return self._github_problem("GitHub did not sign you in (it was cancelled or refused).")
+        try:
+            user_id, login = await self._github_who(code)
+        except Exception as e:     # never the secret: it is only ever in a request body
+            print(stamp, f"[weblogin] GitHub sign-in failed: {type(e).__name__}: {str(e)[:160]}", flush=True)
+            return self._github_problem("Could not finish signing in with GitHub. Try again.", status=502)
+        if user_id not in self.github_users:
+            self.wrong.append((time.time(), address))
+            print(stamp, f"[weblogin] GitHub account {login} ({user_id}) is not allowed, from {address}", flush=True)
+            return self._github_problem("That GitHub account is not allowed here.")
+        token = self._new_session(address, request.headers.get("user-agent", ""), f"github:{user_id}")
+        print(stamp, f"[weblogin] signed in with GitHub as {login} from {address}", flush=True)
+        # A page, not a redirect: a redirect would still count as the navigation that
+        # came from github.com, and the browser would hold back the Strict cookie on
+        # it. A page of our own that moves on is a same-site navigation.
+        response = self._github_page("Signed in", "Signed in. Opening Nova...", refresh=True)
+        response.delete_cookie(GITHUB_COOKIE, path="/", secure=True, httponly=True, samesite="lax")
+        return self._cookie(response, token, int(self.days * 86400))
+
+    async def _github_who(self, code):
+        """(account id, login) for a code GitHub handed back. The token is used for
+        this one question and not kept."""
+        secret = self.github_key.read_text(encoding="utf-8-sig").strip()
+        if not secret:
+            raise RuntimeError(f"no client secret in {self.github_key}")
+        async with httpx.AsyncClient(timeout=10, trust_env=False, follow_redirects=False,
+                                     transport=self.github_http) as client:
+            r = await client.post(GITHUB_TOKEN, headers={"Accept": "application/json"}, data={
+                "client_id": self.github_id, "client_secret": secret,
+                "code": code, "redirect_uri": self.github_callback})
+            body = r.json() if r.headers.get("content-type", "").startswith("application/json") else {}
+            token = body.get("access_token") if isinstance(body, dict) else None
+            if not token:
+                raise RuntimeError(f"no token from GitHub ({body.get('error') if isinstance(body, dict) else r.status_code})")
+            r = await client.get(GITHUB_USER, headers={
+                "Authorization": f"Bearer {token}", "Accept": "application/vnd.github+json",
+                "X-GitHub-Api-Version": "2022-11-28", "User-Agent": "nova-weblogin"})
+            r.raise_for_status()
+            user = r.json()
+            return int(user["id"]), str(user.get("login") or "?")[:40]
+
+    def _github_problem(self, text, status=403):
+        response = self._github_page("Not signed in", text, status=status)
+        response.delete_cookie(GITHUB_COOKIE, path="/", secure=True, httponly=True, samesite="lax")
+        return response
+
+    def _github_page(self, title, text, status=200, refresh=False):
+        meta = '<meta http-equiv="refresh" content="0;url=/">' if refresh else ""
+        link = '<a href="/">Open Nova</a>' if refresh else '<a href="/login">Back to sign-in</a>'
+        page = (f'<!doctype html><html lang="en"><head><meta charset="utf-8">'
+                f'<meta name="viewport" content="width=device-width, initial-scale=1">{meta}'
+                f'<meta name="robots" content="noindex, nofollow"><title>Nova - {html.escape(title)}</title>'
+                '<style>body{margin:0;min-height:100vh;display:grid;place-items:center;padding:16px;background:#12131a;'
+                'color:#e8e8f0;font:16px/1.5 system-ui,sans-serif}a{color:#f0b95a}</style></head>'
+                f'<body><main><p>{html.escape(text)}</p><p>{link}</p></main></body></html>')
+        return HTMLResponse(page, status_code=status, headers=HEADERS)

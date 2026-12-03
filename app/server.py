@@ -770,8 +770,8 @@ async def status():
 
 @app.post("/api/weblogin")
 async def web_login(request: Request):
-    """A one-time password for signing in to her page over the internet, for the
-    Discord bridge's !weblogin. {"action": "off"} signs every browser out instead.
+    """For the Discord bridge's !weblogin: where to sign in to her page over the
+    internet (with GitHub), or with {"action": "off"} every browser signed out.
     Only ever answered on the local port (weblogin.LOCAL_ONLY_PATHS)."""
     try:
         body = await request.json()
@@ -787,7 +787,7 @@ async def web_login(request: Request):
             except Exception:
                 pass  # already gone
         return {"signed_out": count}
-    return {"password": GATE.new_password(), "url": GATE.origin + "/login", "minutes": weblogin.PASSWORD_MINUTES}
+    return {"url": GATE.origin + "/login", "github": GATE.github_ready}
 
 
 def ui_choices():
@@ -1103,7 +1103,7 @@ def main():
             door.set_inheritable(True)
             listen.append(door)
             GATE.listening = True
-            print(f"Her page on the internet: {GATE.origin} (port {GATE.port}, sign in with !weblogin)")
+            print(f"Her page on the internet: {GATE.origin} (port {GATE.port}, sign in with GitHub)")
         except OSError as e:
             door.close()
             print(f"[weblogin] port {GATE.port} could not be opened ({e}); the web page is off.")
