@@ -22,7 +22,7 @@ from fastapi.staticfiles import StaticFiles
 from .llm import LLMError, Refused, check, complete_once, make_turn, model_label, on_usage
 from .memory import Memory
 from .companion import Companion, quiet_status
-from . import cli, ipgeo, models, statuspage, toolkit, vision, weblogin
+from . import cli, ipgeo, lookups, mcp_lookups, models, statuspage, toolkit, vision, weblogin, whois
 from .tools import DESKTOP, HOME, IMAGE_TOOLS, NO_WINDOW, approval_level, builtin_risk, catalog, run_tool, validate_args
 from .voice import FISH_RATE, SOUNDS, Voice
 from .hearing import wav_delivery, delivery_context
@@ -150,6 +150,17 @@ def system_prompt():
         "their anime list or what they are watching, use newsmap_anime_list. Tell "
         "them the gist in your own words, a few items at most, never the whole list. "
         "Say so when a report is unconfirmed, and add nothing the tool did not return. "
+        "You can change the anime list too. When they ask you to add a show, put it "
+        "on their plan to watch, or mark one as watching, completed, paused, dropped "
+        "or rewatching, use newsmap_anime_add with the title and the status "
+        "(planning when they name none). If it comes back with several possible "
+        "matches, nothing was saved: ask which one they mean and call again with "
+        "that media_id. Always tell them which entry was matched. When they ask "
+        "you to take a show off the list, call newsmap_anime_remove with the title "
+        "first, tell them the exact entry it found and that its progress and score "
+        "go with it, and call again with the media_id only after they say yes. "
+        "Never guess an AniList id, and if either tool reports a problem, such as "
+        "the AniList sign-in having expired, say so and that nothing was changed. "
         "NewsMap also keeps the user's notes. Whenever they ask you to add, write "
         "down, save or jot a note, or to read or find one, use newsmap_notes "
         "yourself, straight away: 'add' with a short title and their words as the "
@@ -716,6 +727,16 @@ async def websocket(ws: WebSocket):
 @app.middleware("http")
 async def local_only(request: Request, call_next):
     if GATE.remote(request.scope):
+        if (request.url.path == mcp_lookups.PATH and request.method == "POST"
+                and request.headers.get("host", "").lower() == GATE.hostname
+                and mcp_lookups.authorized(CFG, request.headers.get("authorization"))):
+            # The lookups MCP server: a bearer token instead of the GitHub
+            # session, for this one path only (app/mcp_lookups.py).
+            response = await call_next(request)
+            response.headers["Cache-Control"] = "no-store"
+            response.headers["CDN-Cache-Control"] = "no-store"
+            response.headers.setdefault("X-Content-Type-Options", "nosniff")
+            return response
         # From the internet, through the tunnel: nothing without a session.
         refused = await GATE.guard(request)
         if refused is not None:
@@ -796,6 +817,60 @@ async def ip_geolocation(ip: str = ""):
     bridge posts (app/ipgeo.py), with no model call. A private or malformed
     address is refused there without any lookup."""
     return {"text": await ipgeo.report(ip[:200].split())}
+
+
+@app.get("/api/whois")
+async def whois_record(domain: str = ""):
+    """!whois DOMAIN typed on her page: the same plain text the Discord bridge
+    posts (app/whois.py), with no model call."""
+    return {"text": await whois.report(domain[:400].split())}
+
+
+@app.get("/api/lookups")
+async def lookup_names():
+    """Every app/lookups command and alias, so her page knows which !words
+    to answer itself."""
+    return {"aliases": lookups.ALIASES}
+
+
+@app.get("/api/lookup/{name}")
+async def lookup_text(name: str, q: str = ""):
+    """!vin, !wallet, !oracle and the rest typed on her page: the same plain
+    text the Discord bridge posts (app/lookups), with no model call."""
+    if lookups.find(name) is None:
+        return JSONResponse({"error": "unknown lookup"}, status_code=404)
+    return {"text": await lookups.run(name, q[:4000], toolkit.ctx)}
+
+
+@app.post(mcp_lookups.PATH)
+async def mcp_lookup_server(request: Request):
+    """The OSINT lookups for other AI clients (app/mcp_lookups.py): off unless
+    mcp_lookups is true in config.json, and only with the bearer token."""
+    if not mcp_lookups.authorized(CFG, request.headers.get("authorization")):
+        return JSONResponse({"error": "forbidden"}, status_code=403)
+    try:
+        body = await request.json()
+    except ValueError:
+        return JSONResponse({"error": "not JSON"}, status_code=400)
+    return await mcp_lookups.respond(body, toolkit.ctx)
+
+
+if mcp_lookups.enabled(CFG):
+    mcp_lookups.token(create=True)   # the bearer token, made once, kept in %LOCALAPPDATA%\waifu
+
+
+@app.get("/reports/{name}")
+async def case_report(name: str):
+    """A case report made by !report (app/lookups/report.py): the page, or its
+    PDF. On the web port it needs a GitHub session like everything else."""
+    from .lookups.report import CSP
+    m = re.fullmatch(r"([a-f0-9]{16})(\.pdf)?", name)
+    path = ROOT / "data" / "reports" / (m[1] + (".pdf" if m[2] else ".html")) if m else None
+    if path is None or not path.is_file():
+        return JSONResponse({"error": "not found"}, status_code=404)
+    return FileResponse(path, media_type="application/pdf" if m[2] else "text/html; charset=utf-8",
+                        headers={"Content-Security-Policy": CSP, "Cache-Control": "private, no-store",
+                                 "X-Content-Type-Options": "nosniff"})
 
 
 def ui_choices():

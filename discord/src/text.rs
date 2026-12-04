@@ -148,10 +148,11 @@ const COMMANDS: &[(&str, &str)] = &[
     ("calendar", "calendar"), ("cal", "calendar"), ("today", "calendar"),
     ("news", "news"),
     ("anime", "anime"), ("episodes", "anime"),
+    ("animeadd", "animeadd"), ("animedel", "animedel"), ("animeremove", "animedel"),
     ("subdomains", "subdomains"), ("subdomain", "subdomains"), ("hosts", "hosts"), ("hostmap", "hosts"),
     ("whois", "whois"), ("rdap", "whois"),
     ("expand", "expand"), ("unshorten", "expand"),
-    ("sherlock", "sherlock"),
+    ("sherlock", "sherlock"), ("maigret", "maigret"),
     ("people", "people"), ("peoplesearch", "people"),
     ("idcrawl", "idcrawl"), ("registryfinder", "registryfinder"), ("findmypast", "findmypast"),
     ("peoplesources", "peoplesources"),
@@ -175,6 +176,21 @@ const COMMANDS: &[(&str, &str)] = &[
     ("privateurl", "privateurl"), ("expandproxy", "expandproxy"), ("dnssec", "dnssec"), ("dorks", "dorks"),
     ("discordsearch", "discordsearch"), ("discordarchive", "discordarchive"), ("risks", "risks"), ("kev", "kev"),
     ("signals", "signals"), ("canaries", "canaries"), ("workbench", "workbench"), ("ops", "ops"),
+    // app/lookups (the registry in app/lookups/__init__.py lists these too)
+    ("oracle", "oracle"), ("guided", "oracle"),
+    ("accounts", "accounts"), ("emailaccounts", "accounts"), ("holehe", "accounts"),
+    ("gravatar", "gravatar"),
+    ("infostealer", "infostealer"), ("stealer", "infostealer"),
+    ("discorduser", "discorduser"), ("duser", "discorduser"), ("snowflake", "discorduser"),
+    ("steam", "steam"), ("steamid", "steam"),
+    ("wallet", "wallet"), ("crypto", "wallet"), ("btc", "wallet"), ("eth", "wallet"),
+    ("vin", "vin"),
+    ("techstack", "techstack"), ("tech", "techstack"), ("site", "techstack"), ("fingerprint", "techstack"),
+    ("mstenant", "mstenant"), ("tenant", "mstenant"), ("m365", "mstenant"),
+    ("ipreputation", "ipreputation"), ("iprep", "ipreputation"), ("abuse", "ipreputation"),
+    ("urlsafety", "urlsafety"), ("urlcheck", "urlsafety"), ("phishing", "urlsafety"),
+    ("transcript", "transcript"), ("yt", "transcript"), ("captions", "transcript"),
+    ("report", "report"), ("casereport", "report"),
     ("remind", "remind"), ("remindme", "remind"), ("reminder", "remind"),
     ("reminders", "reminders"),
     ("unremind", "unremind"),
@@ -191,6 +207,13 @@ fn canonical(word: &str) -> Option<&'static str> {
 }
 
 pub const SOURCE_LOOKUPS: &[&str] = &["wayback", "pagecapture", "pagewatch", "company", "reverse"];
+/// app/lookups: lookup.py gets everything written as one argument and checks it.
+pub const REGISTRY_LOOKUPS: &[&str] = &[
+    "oracle", "accounts", "gravatar", "infostealer", "discorduser", "steam", "wallet", "vin", "techstack", "mstenant",
+    "ipreputation", "urlsafety", "transcript", "report",
+];
+/// Of those, the ones about a person or a case: DM only, arguments not logged.
+const REGISTRY_PRIVATE: &[&str] = &["oracle", "accounts", "gravatar", "infostealer", "report"];
 const OPERATIONS: &[&str] = &[
     "privateurl", "expandproxy", "dnssec", "dorks", "discordsearch", "discordarchive", "risks", "kev", "signals",
     "canaries", "workbench", "ops",
@@ -257,12 +280,15 @@ const HELP_GROUPS: &[(&str, &[(&str, &str)])] = &[
         ("calendar", "`!calendar [tomorrow|week|DAYS]` - your calendar, today unless you say"),
         ("news", "`!news [WORDS]` - the biggest stories on NewsMap, or the ones that mention WORDS"),
         ("anime", "`!anime [TITLE]` - next episodes of what you're watching, or of one title"),
+        ("animeadd", "`!animeadd TITLE [STATUS]` - put a show on your AniList list (Planning unless you say watching, completed, paused, dropped or rewatching)"),
+        ("animedel", "`!animedel TITLE` (alias `!animeremove`) - find a show on your list; `!animedel #ID` then removes it"),
         ("weather", "`!weather [CITY]` - the weather now and the next few days"),
         ("subdomains", "`!subdomains DOMAIN` - known subdomains from public records (historical, incomplete)"),
         ("hosts", "`!hosts DOMAIN` - which known subdomains resolve, grouped by IP, with exposure and dangling CNAMEs"),
         ("whois", "`!whois DOMAIN` - public domain registration details (RDAP)"),
         ("expand", "`!expand URL` - follows the redirects through Tor, never from your IP (DM only)"),
         ("sherlock", "`!sherlock USER [GitHub,Reddit]` - public username matches and a text report"),
+        ("maigret", "`!maigret USER [GitHub,Reddit]` - the same username search with maigret (top 1500 of about 3000 sites) and a text report"),
         ("ip", "`!ip [ADDRESS]` - approximate location, ISP/ASN; omit ADDRESS for your IP (DM only)"),
         ("ipgeolocation", "`!ipgeolocation ADDRESS` - approximate network location of one public IPv4/IPv6 address: country, region, city, ISP, ASN, timezone"),
         ("github", "`!github URL [--no-commits]` - public email candidates with source links"),
@@ -271,6 +297,22 @@ const HELP_GROUPS: &[(&str, &[(&str, &str)])] = &[
         ("identity", "`!identity GITHUB_USER` - public linked accounts and GPG key identities"),
         ("harvest", "`!harvest DOMAIN [crtsh,certspotter]` - optional local theHarvester; passive sources only"),
         ("osint", "`!osint TYPE QUERY` - OSINT Industries API (paid credits, key required, DM only); TYPE: email, phone, username, name, wallet"),
+    ]),
+    ("OSINT lookups", &[
+        ("oracle", "`!oracle TEXT` - paste notes or several clues; I pick out every identifier, run the lookups that fit and give one sourced brief (DM only)"),
+        ("accounts", "`!accounts EMAIL` - which sites have an account registered to EMAIL (holehe; asks each site's sign-up or reset check, DM only)"),
+        ("gravatar", "`!gravatar EMAIL` - the public Gravatar profile tied to EMAIL: name, avatar, bio, linked accounts (DM only)"),
+        ("infostealer", "`!infostealer EMAIL|DOMAIN|USERNAME` - is it in infostealer logs: counts and dates, never credentials (Hudson Rock, DM only)"),
+        ("discorduser", "`!discorduser ID` - a Discord account from its numeric ID: creation date, name, avatar, banner, badges, bot or not"),
+        ("steam", "`!steam ID|NAME|URL` - a public Steam profile: name, level, created, games, bans"),
+        ("wallet", "`!wallet ADDRESS` - a public Bitcoin or Ethereum address: balance, transactions, first and last activity"),
+        ("vin", "`!vin VIN` - decode a 17-character vehicle number: make, model, year, plant, specs, open recalls (NHTSA)"),
+        ("techstack", "`!techstack DOMAIN|URL` - TLS certificate, security headers, server and framework hints, robots.txt and sitemap paths"),
+        ("mstenant", "`!mstenant DOMAIN` - does the domain use Microsoft 365 / Entra: tenant ID, region, managed or federated sign-in"),
+        ("ipreputation", "`!ipreputation ADDRESS` - abuse reports and scanner tags for one public IP (GreyNoise, InternetDB, AbuseIPDB with a key)"),
+        ("urlsafety", "`!urlsafety URL` - is it on malware or phishing blocklists (URLhaus, OpenPhish, Safe Browsing with a key); never visits it"),
+        ("transcript", "`!transcript URL [LANG]` - the text of a public YouTube video's captions"),
+        ("report", "`!report INVESTIGATION_ID` - one investigation as a clean shareable HTML page (and PDF when Edge is there); `!report` lists them (DM only)"),
     ]),
     ("PC information (DM only)", &[
         ("wifi", "`!wifi [nearby]` - Wi-Fi status or nearby networks on Nova's PC"),
@@ -329,6 +371,7 @@ pub fn private_lookup(name: &str, rest: &str) -> bool {
     SOURCE_LOOKUPS.contains(&name)
         || name == "expand"
         || OPERATIONS.contains(&name)
+        || REGISTRY_PRIVATE.contains(&name)
         || ["wifi", "webcam", "metadata", "osint", "breaches", "investigations", "research", "researchjob", "briefing", "brief", "weblogin"].contains(&name)
         || (name == "ip" && rest.trim().is_empty())
 }
@@ -336,15 +379,18 @@ pub fn private_lookup(name: &str, rest: &str) -> bool {
 /// Commands whose arguments are left out of the log.
 pub fn quiet_in_log(name: &str) -> bool {
     ["osint", "breaches", "research", "ops", "privateurl", "expandproxy", "discordsearch", "discordarchive", "workbench", "canaries", "wayback", "pagecapture", "pagewatch", "company", "reverse"].contains(&name)
+        || REGISTRY_PRIVATE.contains(&name)
 }
 
 /// How long lookup.py may take for one command, in seconds.
 pub fn lookup_seconds(what: &str) -> u64 {
     match what {
-        "sherlock" => 200,
+        "sherlock" | "maigret" => 200,
         "harvest" => 175,
         "hosts" => 110,
-        "osint" => 90,
+        "osint" | "report" => 90,
+        "oracle" => 170,
+        "accounts" => 150,
         "records" | "wayback" | "reverse" => 75,
         _ => 60,
     }
@@ -368,6 +414,9 @@ pub fn lookup_words(name: &str, rest: &str) -> Result<Vec<String>, String> {
     }
     if OPERATIONS.contains(&name) {
         return if u16len(rest) <= 24000 { one(rest) } else { Err("Use a smaller operations request.".into()) };
+    }
+    if REGISTRY_LOOKUPS.contains(&name) {
+        return if u16len(rest) <= 4000 { one(rest) } else { Err(format!("That is too long for `!{name}`.")) };
     }
     if ["vt", "urlscan", "exposure", "breaches"].contains(&name) {
         return if !rest.is_empty() && u16len(rest) <= 2048 && !rest.chars().any(char::is_whitespace) {
@@ -438,6 +487,16 @@ pub fn lookup_words(name: &str, rest: &str) -> Result<Vec<String>, String> {
         "ip" => {
             if words.len() <= 1 { Ok(words) } else { Err("Use it like `!ip` or `!ip 8.8.8.8`.".into()) }
         }
+        // The title and status, as written: lookup.py reads them (a trailing status word, #ID for an exact show).
+        "animeadd" | "animedel" => {
+            if !words.is_empty() && u16len(rest) <= 300 {
+                Ok(words)
+            } else if name == "animeadd" {
+                Err("Use it like `!animeadd Frieren` (adds to Planning) or `!animeadd Frieren watching`. `!animeadd #ID [status]` picks an exact AniList id.".into())
+            } else {
+                Err("Use `!animedel TITLE` to find the entry on your list, then `!animedel #ID` to remove it.".into())
+            }
+        }
         // One word, as written: lookup.py (app/ipgeo.py) checks it is a public address.
         "ipgeolocation" => {
             if words.len() == 1 {
@@ -464,9 +523,9 @@ pub fn lookup_words(name: &str, rest: &str) -> Result<Vec<String>, String> {
             out.extend(words[1..].iter().cloned());
             Ok(out)
         }
-        "sherlock" => {
+        "sherlock" | "maigret" => {
             if words.is_empty() || words.len() > 41 {
-                return Err("Use it like `!sherlock USERNAME` or `!sherlock USERNAME GitHub,Reddit`.".into());
+                return Err(format!("Use it like `!{name} USERNAME` or `!{name} USERNAME GitHub,Reddit`."));
             }
             Ok(vec![words[0].clone(), words[1..].join(" ")])
         }
@@ -775,6 +834,20 @@ mod tests {
         assert_eq!(lookup_words("ipgeolocation", "2001:4860:4860::8888"), Ok(vec!["2001:4860:4860::8888".into()]));
         assert!(lookup_words("ipgeolocation", "").is_err() && lookup_words("ipgeolocation", "8.8.8.8 1.1.1.1").is_err());
         assert!(help_text(false).contains("`!ipgeolocation ADDRESS`"));
+        // app/lookups: aliases, one literal argument, privacy and timeouts
+        assert_eq!(command_in("!btc bc1qexample"), Some(("wallet", "bc1qexample".to_string())));
+        assert_eq!(command_in("!holehe a@b.example"), Some(("accounts", "a@b.example".to_string())));
+        assert_eq!(lookup_words("oracle", "mail a@b.example and 8.8.8.8"), Ok(vec!["mail a@b.example and 8.8.8.8".into()]));
+        assert_eq!(lookup_words("report", ""), Ok(vec!["".into()]));
+        assert!(lookup_words("vin", &"x".repeat(4001)).is_err());
+        assert!(private_lookup("oracle", "x") && quiet_in_log("infostealer") && !private_lookup("vin", "x"));
+        assert_eq!(lookup_seconds("oracle"), 170);
+        assert!(help_text(false).contains("`!vin VIN`") && help_text(false).contains("OSINT lookups"));
+        assert_eq!(command_in("!animeremove #179966"), Some(("animedel", "#179966".to_string())));
+        assert_eq!(lookup_words("animeadd", "Secrets of the Silent Witch planning").map(|w| w.len()), Ok(6));
+        assert!(lookup_words("animeadd", "").unwrap_err().starts_with("Use it like `!animeadd"));
+        assert!(lookup_words("animedel", "").unwrap_err().starts_with("Use `!animedel TITLE`"));
+        assert!(!private_lookup("animeadd", "Frieren") && help_text(false).contains("`!animedel TITLE`"));
     }
 
     #[test]

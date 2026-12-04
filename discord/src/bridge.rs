@@ -107,7 +107,7 @@ struct State {
     turn: Option<Rc<Turn>>,
     picture_to: Option<Channel>, // where a picture she makes is posted
     drawing: HashSet<String>,    // her generate_image calls under way, by id
-    sherlock_waiting: VecDeque<(Vec<String>, Channel)>,
+    sherlock_waiting: VecDeque<(&'static str, Vec<String>, Channel)>, // engine: sherlock or maigret
     sherlock_running: bool,
     record_search_running: bool,
     discovery_running: bool,
@@ -398,12 +398,12 @@ impl App {
         self.st.borrow_mut().sherlock_running = true;
         loop {
             let next = self.st.borrow_mut().sherlock_waiting.pop_front();
-            let Some((words, channel)) = next else { break };
+            let Some((engine, words, channel)) = next else { break };
             let typed = self.show_typing(&channel, false);
-            let found = self.lookup("sherlock", &words).await;
+            let found = self.lookup(engine, &words).await;
             let answer = self.send_sherlock_report(&channel, &found).await;
             match self.post(&channel, &answer, true).await {
-                Ok(()) => log!("  sherlock lookup for {} posted, {} still waiting", words[0], self.st.borrow().sherlock_waiting.len()),
+                Ok(()) => log!("  {engine} lookup for {} posted, {} still waiting", words[0], self.st.borrow().sherlock_waiting.len()),
                 Err(e) => log!("could not post a Sherlock result: {e}"), // the next one still runs
             }
             drop(typed);
@@ -905,18 +905,20 @@ impl App {
         } else {
             match text::lookup_words(name, rest) {
                 Err(usage) => answer = usage,
-                Ok(words) if name == "sherlock" => {
+                Ok(words) if name == "sherlock" || name == "maigret" => {
                     // Queued, never refused or cut short: the queue posts each result itself.
+                    let engine = if name == "maigret" { "maigret" } else { "sherlock" };
                     let ahead = {
                         let mut st = self.st.borrow_mut();
                         let ahead = st.sherlock_waiting.len() + usize::from(st.sherlock_running);
-                        st.sherlock_waiting.push_back((words.clone(), channel.clone()));
+                        st.sherlock_waiting.push_back((engine, words.clone(), channel.clone()));
                         ahead
                     };
                     if !self.st.borrow().sherlock_running {
                         return self.run_sherlock_queue().await;
                     }
-                    answer = format!("Queued the Sherlock lookup for `{}`, with {ahead} ahead of it. I will post the result here when it is done.", words[0]);
+                    let label = if engine == "maigret" { "Maigret" } else { "Sherlock" };
+                    answer = format!("Queued the {label} lookup for `{}`, with {ahead} ahead of it. I will post the result here when it is done.", words[0]);
                 }
                 Ok(_) if name == "records" && self.st.borrow().record_search_running => {
                     answer = "A public-record search is already running. Please wait for it to finish.".to_string();

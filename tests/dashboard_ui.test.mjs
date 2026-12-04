@@ -12,7 +12,7 @@ class Element {
 const ids=['newsmap','marketwall','nova','streamwall','hytale'];
 const T=1_000_000_200;
 const data={time:T,interval:5,bucket_seconds:300,window_seconds:86400,
- apps:ids.map((id,i)=>({id,name:id,status:i===1?'down':'up',latency_ms:i===1?null:12,metrics:id==='newsmap'?{events_24h:40,queued:3}:id==='nova'?{calls_today:10,tokens_today:1300,uptime_seconds:4000}:id==='streamwall'?{filled:1,capacity:2,live:1,topics:3}:id==='hytale'?{mode:'headless',online:7,connected_seconds:4000}:{},data:id==='newsmap'?{triage:'<b>claude</b>'}:{}})),
+ apps:ids.map((id,i)=>({id,name:id,status:i===1?'down':'up',latency_ms:i===1?null:12,metrics:id==='newsmap'?{events_24h:40,queued:3}:id==='nova'?{calls_today:10,tokens_today:1300,uptime_seconds:4000}:id==='streamwall'?{filled:1,capacity:2,live:1,topics:3}:id==='hytale'?{mode:'headless',tps:19.84,online:7,connected_seconds:4000}:{},data:id==='newsmap'?{triage:'<b>claude</b>'}:{}})),
  series:{nova:[[T-T%300-300,60,0,0,4.5,9],[T-T%300,20,0,0,5,6]],marketwall:[[T-T%300,0,0,20,null,null]]}};
 const text=n=>[n.textContent,...n.children.map(text)].join(' ');
 
@@ -27,7 +27,7 @@ test('monitor shows five tiles, 24h health and response chart, live with no cont
  assert.equal(tiles.length,5);
  assert.match(text(tiles[2]),/100%/);
  assert.match(text(tiles[1]),/Down/);
- assert.match(text(tiles[4]),/headless.*7.*1h 6m/);
+ assert.match(text(tiles[4]),/19.8 TPS.*7.*1h 6m/);
  assert.match(text(tiles[0]),/<b>claude<\/b>/); // untrusted text stays text
  const health=elements.get('health-chart').children;
  assert.equal(health.filter(n=>n.tagName==='svg').length,5);
