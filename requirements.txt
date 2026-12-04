@@ -20,3 +20,4 @@ psutil                 # plugins/_win.py: which program a window belongs to
 pypdf                  # plugins/file_metadata.py: local PDF properties
 defusedxml             # plugins/file_metadata.py: safely parse document metadata
 phonenumbers           # plugins/people_search.py: local phone validation and numbering metadata
+youtube-transcript-api   # app/lookups/transcript.py: !transcript captions

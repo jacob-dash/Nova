@@ -17,8 +17,8 @@ MAX_CHARS = 3800          # under the tool output limit, so nothing is cut mid-l
 LIST_TTL = 600            # NewsMap caches the list for ten minutes as well
 LIST_QUERY = """query ($userId: Int) {
   MediaListCollection(userId: $userId, type: ANIME) {
-    lists { name status entries { status progress score(format: POINT_10) updatedAt
-      media { title { romaji english native } format episodes status
+    lists { name status entries { id status progress score(format: POINT_10) updatedAt
+      media { id title { romaji english native } format episodes status
               nextAiringEpisode { episode airingAt } } } }
   }
 }"""
@@ -31,6 +31,30 @@ STATUSES = {
 LABELS = {
     "CURRENT": "Watching", "PLANNING": "Planning", "COMPLETED": "Completed",
     "PAUSED": "Paused", "DROPPED": "Dropped", "REPEATING": "Rewatching",
+}
+
+MEDIA_FIELDS = """id title { romaji english native } synonyms format seasonYear episodes status
+  mediaListEntry { id status progress score(format: POINT_10) }"""
+SEARCH_QUERY = "query ($search: String) { Page(perPage: 6) { media(search: $search, type: ANIME, sort: SEARCH_MATCH) { %s } } }" % MEDIA_FIELDS
+MEDIA_QUERY = "query ($id: Int) { Media(id: $id, type: ANIME) { %s } }" % MEDIA_FIELDS
+SAVE_MUTATION = """mutation ($mediaId: Int, $status: MediaListStatus) {
+  SaveMediaListEntry(mediaId: $mediaId, status: $status) { id status progress }
+}"""
+DELETE_MUTATION = "mutation ($id: Int) { DeleteMediaListEntry(id: $id) { deleted } }"
+STATUS_HELP = "watching, planning, completed, paused, dropped, rewatching"
+# What to do next, said to whoever asked: the model through its tools, or the
+# owner typing ! commands in the Discord DM (discord/lookup.py).
+NEXT = {
+    "model": {
+        "pick": "Ask the user which one they mean, then call again with its media_id:",
+        "move": "If the user wants it moved to {label}, call again with media_id {id}.",
+        "remove": "Tell the user exactly which entry this is, and once they confirm, call again with its media_id:",
+    },
+    "discord": {
+        "pick": "Pick one with `!animeadd #ID{word}`, using its AniList id:",
+        "move": "To move it to {label}, use `!animeadd #{id} {status}`.",
+        "remove": "Check it is the right one, then remove it with `!animedel #ID`, using its AniList id:",
+    },
 }
 
 _lists = None   # (fetched at, lists)
@@ -242,25 +266,49 @@ def _account(cfg: dict) -> dict:
     return saved
 
 
-async def _anime_lists(cfg: dict) -> list[dict]:
-    global _lists
-    if _lists and time.time() - _lists[0] < LIST_TTL:
-        return _lists[1]
+async def _anilist(cfg: dict, query: str, variables: dict, missing_ok: bool = False) -> dict:
+    """One signed request to AniList as the account connected in NewsMap.
+    Returns the reply's data. missing_ok turns AniList's 'Not Found' into an
+    empty answer instead of an error, for looking one show up by id."""
     account = _account(cfg)
     try:
         async with httpx.AsyncClient(timeout=30) as client:
             reply = await client.post(
                 ANILIST,
-                json={"query": LIST_QUERY, "variables": {"userId": account["user"]["id"]}},
+                json={"query": query, "variables": variables},
                 headers={"Authorization": f"Bearer {account['accessToken']}", "Accept": "application/json"},
             )
     except httpx.TransportError:
         raise RuntimeError("AniList could not be reached (check the internet connection).")
-    body = reply.json() if "json" in reply.headers.get("content-type", "") else {}
-    if reply.status_code != 200 or body.get("errors"):
-        detail = "; ".join(e.get("message", "") for e in body.get("errors") or []) or f"HTTP {reply.status_code}"
+    try:
+        body = reply.json() if "json" in reply.headers.get("content-type", "") else {}
+    except ValueError:
+        body = {}
+    if not isinstance(body, dict):
+        body = {}
+    errors = body.get("errors") or []
+    if missing_ok and errors and all(e.get("status") == 404 for e in errors):
+        return {}
+    if reply.status_code == 429:
+        raise RuntimeError("AniList is rate limiting requests right now. Try again in a minute.")
+    if reply.status_code == 401 or any(e.get("status") == 401 or "token" in str(e.get("message", "")).lower() for e in errors):
+        raise RuntimeError(
+            "AniList did not accept NewsMap's sign-in (it may have expired or been revoked). "
+            "Reconnect the account from NewsMap's anime calendar."
+        )
+    if reply.status_code != 200 or errors:
+        detail = "; ".join(e.get("message", "") for e in errors) or f"HTTP {reply.status_code}"
         raise RuntimeError(f"AniList refused the request: {detail}")
-    lists = (body["data"]["MediaListCollection"] or {}).get("lists") or []
+    return body.get("data") or {}
+
+
+async def _anime_lists(cfg: dict, fresh: bool = False) -> list[dict]:
+    global _lists
+    if not fresh and _lists and time.time() - _lists[0] < LIST_TTL:
+        return _lists[1]
+    account = _account(cfg)
+    data = await _anilist(cfg, LIST_QUERY, {"userId": account["user"]["id"]})
+    lists = (data.get("MediaListCollection") or {}).get("lists") or []
     _lists = (time.time(), lists)
     return lists
 
@@ -312,6 +360,153 @@ async def anime_list(cfg: dict, status: str = "", query: str = "") -> str:
     chosen = [e for e in entries if e.get("status") == wanted]
     header = f"Anime list: {counts}. {LABELS[wanted]} ({len(chosen)}), most recently updated first:"
     return _fit(header, [_entry_line(e) for e in chosen] or ["(none)"], len(chosen))
+
+
+# ---- Changing the anime list ----
+def _status(word: str):
+    """AniList's name for a status the user or the model said, or None."""
+    word = str(word or "").strip().lower()
+    return next((v for k, v in STATUSES.items() if word and (word.startswith(k) or k.startswith(word))), None)
+
+
+def _names(media: dict) -> list[str]:
+    title = media.get("title") or {}
+    return [n for n in (title.get("english"), title.get("romaji"), title.get("native"), *(media.get("synonyms") or [])) if n]
+
+
+def _plain(text: str) -> str:
+    return " ".join("".join(c if c.isalnum() else " " for c in str(text).lower()).split())
+
+
+def _title(media: dict) -> str:
+    title = media.get("title") or {}
+    return title.get("english") or title.get("romaji") or title.get("native") or "?"
+
+
+def _media_line(media: dict) -> str:
+    """One show from AniList's catalogue, with the id that picks it."""
+    title = media.get("title") or {}
+    name = _title(media)
+    other = title.get("romaji") if title.get("romaji") and title.get("romaji") != name else ""
+    parts = [str(x) for x in (media.get("format"), media.get("seasonYear")) if x]
+    if media.get("episodes"):
+        parts.append(f"{media['episodes']} episodes")
+    if media.get("status") == "NOT_YET_RELEASED":
+        parts.append("not out yet")
+    entry = media.get("mediaListEntry")
+    parts.append(f"on the list as {LABELS.get(entry.get('status'), entry.get('status'))}" if entry else "not on the list")
+    return f"- {name}{' / ' + other if other else ''} (AniList id {media.get('id')}; {', '.join(parts)})"
+
+
+def _where(entry: dict, media: dict) -> str:
+    text = f"{LABELS.get(entry.get('status'), entry.get('status') or '?')}, episode {entry.get('progress') or 0} of {media.get('episodes') or '?'}"
+    return text + (f", scored {entry['score']:g}/10" if entry.get("score") else "")
+
+
+def _media_id(value):
+    try:
+        number = int(value)
+    except (TypeError, ValueError):
+        return None
+    return number if number > 0 else None
+
+
+async def anime_add(cfg: dict, title: str = "", status: str = "", media_id=None, voice: str = "model") -> str:
+    """Put a show on the user's AniList list under a status, or move one that
+    is already there. A title is searched for first; it is only saved straight
+    away when the match is not in doubt, otherwise the matches come back with
+    their ids and nothing is saved."""
+    global _lists
+    nxt = NEXT.get(voice, NEXT["model"])
+    title = str(title or "").strip()
+    wanted = _status(status or "planning")
+    if not wanted:
+        return f"Unknown status '{status}'. Use one of: {STATUS_HELP}. Nothing was saved."
+    chosen = _media_id(media_id)
+    if media_id not in (None, "", 0) and not chosen:
+        return f"'{media_id}' is not an AniList id. Nothing was saved."
+    if not chosen and not title:
+        return "Nothing to add: give a title to search for, or an AniList id. Nothing was saved."
+
+    if chosen:
+        media = (await _anilist(cfg, MEDIA_QUERY, {"id": chosen}, missing_ok=True)).get("Media")
+        if not media:
+            return f"AniList has no anime with id {chosen}. Nothing was saved."
+    else:
+        found = ((await _anilist(cfg, SEARCH_QUERY, {"search": title})).get("Page") or {}).get("media") or []
+        if not found:
+            return f"AniList has no anime matching '{title}'. Nothing was saved."
+        exact = [m for m in found if _plain(title) in {_plain(n) for n in _names(m)}]
+        sure = found[0] if len(found) == 1 else exact[0] if len(exact) == 1 else None
+        if not sure:
+            return "\n".join([
+                f"AniList has {len(found)} possible matches for '{title}', and nothing was saved yet. "
+                + nxt["pick"].format(word="" if wanted == "PLANNING" else " " + LABELS[wanted].lower()),
+                *[_media_line(m) for m in found],
+            ])
+        media = sure
+        entry = media.get("mediaListEntry")
+        if entry and entry.get("status") != wanted:
+            return (
+                f"Matched {_media_line(media)[2:]}. It is already on the list ({_where(entry, media)}), so nothing "
+                "was changed. " + nxt["move"].format(label=LABELS[wanted], id=media["id"], status=LABELS[wanted].lower())
+            )
+
+    name = _media_line(media)[2:]
+    entry = media.get("mediaListEntry")
+    if entry and entry.get("status") == wanted:
+        return f"Matched {name}. It is already under {LABELS[wanted]}, so nothing was changed."
+    saved = (await _anilist(cfg, SAVE_MUTATION, {"mediaId": media["id"], "status": wanted})).get("SaveMediaListEntry")
+    _lists = None   # the next read shows the change
+    if not saved or saved.get("status") != wanted:
+        return f"AniList answered, but did not confirm that {name} was saved under {LABELS[wanted]}. Check the list."
+    title_only = _title(media)
+    if entry:
+        return f"Moved {title_only} (AniList id {media['id']}) from {LABELS.get(entry.get('status'), '?')} to {LABELS[wanted]}."
+    return f"Added {title_only} (AniList id {media['id']}) to the anime list under {LABELS[wanted]}. Matched entry: {name}."
+
+
+async def anime_remove(cfg: dict, title: str = "", media_id=None, voice: str = "model") -> str:
+    """Take a show off the user's AniList list. A title only finds the entry
+    and removes nothing; the removal needs the show's id, so it is always of
+    one exact entry."""
+    global _lists
+    title = str(title or "").strip()
+    chosen = _media_id(media_id)
+    if media_id not in (None, "", 0) and not chosen:
+        return f"'{media_id}' is not an AniList id. Nothing was removed."
+
+    if not chosen:
+        terms = [t for t in title.lower().split() if t]
+        if not terms:
+            return "Nothing to remove: give part of a title to find the entry. Nothing was removed."
+        lists = await _anime_lists(cfg, fresh=True)
+        entries = [e for l in lists for e in l.get("entries") or [] if e.get("media")]
+        hits = [e for e in entries if all(t in " ".join(_names(e["media"])).lower() for t in terms)]
+        hits = list({e["media"]["id"]: e for e in hits}.values())   # a show can sit in a custom list too
+        if not hits:
+            return f"Nothing on the anime list matches '{title}'. Nothing was removed."
+        lines = []
+        for e in hits:
+            lines.append(f"- {_title(e['media'])} (AniList id {e['media']['id']}; {_where(e, e['media'])})")
+        header = (
+            f"Found on the anime list for '{title}', and nothing was removed yet. Removing an entry also "
+            "deletes its progress and score. " + NEXT.get(voice, NEXT["model"])["remove"]
+        )
+        return _fit(header, lines, len(lines))
+
+    media = (await _anilist(cfg, MEDIA_QUERY, {"id": chosen}, missing_ok=True)).get("Media")
+    if not media:
+        return f"AniList has no anime with id {chosen}. Nothing was removed."
+    name = _title(media)
+    entry = media.get("mediaListEntry")
+    if not entry:
+        return f"{name} (AniList id {chosen}) is not on the anime list, so there was nothing to remove."
+    done = (await _anilist(cfg, DELETE_MUTATION, {"id": entry["id"]})).get("DeleteMediaListEntry") or {}
+    _lists = None
+    if not done.get("deleted"):
+        return f"AniList answered, but did not confirm that {name} was removed. Check the list."
+    return f"Removed {name} (AniList id {chosen}) from the anime list. It was under {_where(entry, media)}."
 
 
 # ---- Notes ----

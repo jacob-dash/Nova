@@ -78,12 +78,26 @@ and quick start, see the [README](../README.md).
   See [team tools and examples](bot-teams.md).
 - **NewsMap**: she can read the news map and your anime list: "what's going
   on in the world?", "anything new about Taiwan?", "what am I watching?",
-  "when does the next episode of Frieren air?". It is read-only. News comes
+  "when does the next episode of Frieren air?". News comes
   from the NewsMap server on this PC, so it has to be running. The anime list
   is fetched from AniList with the account connected in NewsMap (its sealed
   sign-in in `data/anilist.json` is opened in memory, never copied), so it
   works without being logged in to NewsMap. `newsmap_dir` in `config.json`
-  says where NewsMap lives.
+  says where NewsMap lives. She can change the anime list as well: "add
+  Frieren to my plan to watch", "mark it as completed", "take it off my
+  list". Adding searches AniList by title and saves only a match that is not
+  in doubt; otherwise she gets the candidates with their AniList ids and asks
+  you which one. Removing always takes two steps: she finds the entry, tells
+  you which it is, and removes it once you confirm (its progress and score
+  go with it). Both go straight to AniList with the same sign-in, so NewsMap
+  shows the change the next time it refreshes its list (within ten minutes).
+  In Discord the same works with no model call: `!animeadd TITLE [STATUS]`
+  (Planning unless the last word is watching, completed, paused, dropped or
+  rewatching; `!animeadd #ID [STATUS]` picks an exact AniList id when the
+  title matched several), and `!animedel TITLE` (alias `!animeremove`), which
+  only shows the matching entries with their ids, then `!animedel #ID` to
+  remove one. A number on its own is read as a title, since some shows are
+  called that (86); an id is always written `#ID`.
 - **Pictures**: show her things. Drop a picture anywhere on her window, paste
   one, or use the picture button; it waits above the text box and goes with
   your next message, typed or spoken. The monitor button (or saying "look at
@@ -372,6 +386,7 @@ lists them:
 
 | Command | Result |
 | --- | --- |
+| `!whois example.com` (alias `!rdap`) | Public registration record of one registered domain as plain text (RDAP, the lookup `whois_lookup` uses): the expiry date first with the days left (or that it already expired), then registrar, registration and last-changed dates, status, nameservers and any published contacts. A scheme, path, port or leading `www` is stripped; a subdomain is refused with the registered domain named; malformed names are refused without any lookup. Also works typed to Nova on her page. Contacts are usually redacted, some registries publish no expiry date or have no RDAP at all, and a missing record is not proof the domain is available |
 | `!ipgeolocation 8.8.8.8` | Approximate network location of one literal public IPv4/IPv6 address as plain text: country, region, city, latitude/longitude, postal code, ISP/organization, ASN and timezone (ipwho.is). Private, loopback and malformed addresses are refused without any lookup. Also works typed to Nova on her page. It is where the network is, not a person; a VPN or proxy changes it |
 | `!ip 8.8.8.8` (alias `!geoip`) | Approximate IP location, ISP and ASN; IPv6 works too. `!ip` without an address checks Nova's public IP, in DMs only |
 | `!wifi` / `!wifi nearby` (alias `!wireless`) | Nova's Windows Wi-Fi interface / nearby network details; DM only |
@@ -497,6 +512,58 @@ needs a package, install it into her environment
 (`%LOCALAPPDATA%\waifu\venv\Scripts\pip install …`) and add it to
 `requirements.txt`. The easiest way to get a new one is to ask her: "put this
 in T3 Code: add a Nova plugin that…".
+
+### OSINT lookups (`app/lookups`, `plugins/osint_lookups.py`)
+
+Fourteen plain-text lookups that answer the same way in three places: as a `!`
+command in Discord, typed as `!command` on her page (answered by the server,
+no model call), and as one of her tools (one `query` argument). The list lives
+in `app/lookups/__init__.py`; `tests/test_lookups_registry.py` fails if the
+Rust and Node bridge tables drift from it. Everything is public-source and
+read-only; answers that come from other people's data are marked as untrusted
+in her tool results. Commands marked DM only refuse in shared channels and keep
+their arguments out of `bridge.log`.
+
+| Command (aliases) | Tool | Result |
+| --- | --- | --- |
+| `!oracle TEXT` (`!guided`) | `oracle_research` | Pulls every identifier out of pasted notes (emails, domains, URLs, IPs, phone numbers with +country code, BTC/ETH wallets, VINs, Discord and Steam IDs, @usernames), runs the lookups that fit each at the same time (whois, techstack, mstenant, infostealer, gravatar, urlsafety, ipgeolocation, ipreputation, wallet, vin, discorduser, steam, phone numbering data) and posts one brief with next steps. `--deep` adds holehe for emails. `save to INVESTIGATION_ID` keeps the brief as evidence. Up to 18 lookups, 6 at once; DM only |
+| `!accounts EMAIL` (`!emailaccounts`, `!holehe`) | `email_account_check` | Which sites report an account for the email (holehe, about 117 sites, its own venv `%LOCALAPPDATA%\waifu\holehe-venv`). Password-recovery checks are skipped; partial recovery emails and phone numbers holehe can return are dropped. Many sites rate-limit it and a "registered" answer can be wrong; DM only |
+| `!gravatar EMAIL` | `gravatar_profile` | Public Gravatar profile (sent as a SHA-256 hash, never the address): name, avatar, location, bio, links, verified accounts; DM only |
+| `!infostealer EMAIL`, `DOMAIN` or `username NAME` (`!stealer`) | `infostealer_exposure` | Hudson Rock's free index: number of infected machines, dates, antivirus, malware family. Credential, login, cookie and IP fields are dropped before anything is shown; DM only |
+| `!discorduser ID` (`!duser`, `!snowflake`) | `discord_user_lookup` | Account creation time from the ID itself; with `DISCORD_BOT_TOKEN` in `discord.env` also name, avatar, banner, badges and bot flag. The call account's token is never used |
+| `!steam ID|NAME|URL` (`!steamid`) | `steam_profile` | Public Steam profile, level, creation date, games, bans. Optional `steam.key` (Steam Web API); without it the public profile XML |
+| `!wallet ADDRESS` (`!crypto`, `!btc`, `!eth`) | `crypto_wallet_lookup` | Bitcoin (mempool.space, checksum checked) or Ethereum (Blockscout): balance, totals, transaction count, first and last activity, latest transactions. Keyless |
+| `!vin VIN` | `vin_lookup` | NHTSA vPIC decode (make, model, year, engine, plant) and recalls for that make, model and year. Keyless |
+| `!techstack DOMAIN|URL` (`!tech`, `!site`, `!fingerprint`) | `site_fingerprint` | One normal visit: TLS certificate, security headers present and missing, server and CDN hints, cookie names with flags (never values), technology hints, robots.txt and sitemap |
+| `!mstenant DOMAIN` (`!tenant`, `!m365`) | `microsoft_tenant_lookup` | Microsoft 365 / Entra tenant ID, region, managed or federated sign-in, from Microsoft's public discovery endpoints |
+| `!ipreputation ADDRESS` (`!iprep`, `!abuse`) | `ip_reputation` | GreyNoise community, Shodan InternetDB, and AbuseIPDB with `abuseipdb.key`. "No reports" is not proof it is clean |
+| `!urlsafety URL` (`!urlcheck`, `!phishing`) | `url_safety_check` | OpenPhish (cached an hour), URLhaus with `urlhaus.key` (a free abuse.ch Auth-Key; abuse.ch stopped keyless downloads in October 2026), Google Safe Browsing with `safebrowsing.key`. Never visits the URL |
+| `!transcript URL [LANG]` (`!yt`, `!captions`) | `youtube_transcript` | Public captions of a YouTube video with a timestamp about every minute (youtube-transcript-api) |
+| `!report [INVESTIGATION_ID]` (`!casereport`) | `case_report` | Lists investigations, or exports one as a self-contained HTML page and a PDF (headless Microsoft Edge) in `data\reports\`, served at `/reports/ID` and `/reports/ID.pdf` (behind GitHub sign-in on the web address); DM only |
+
+`!maigret USER [Site,Site]` is a second engine for the Sherlock queue: the
+same report format from maigret's top 1500 sites (of about 3000), in its own
+venv `%LOCALAPPDATA%\waifu\maigret-venv`. It shares the one queue with
+`!sherlock`, so only one heavy username search runs at a time. Her
+`sherlock_search` tool takes `engine: "maigret"` too.
+
+Optional keys are read the same way for every lookup: `NAME_API_KEY` in the
+environment, `NAME_api_key` or `NAME_key_file` in `config.json`, or the file
+`%LOCALAPPDATA%\waifu\NAME.key`. Names: `steam`, `gravatar`, `abuseipdb`,
+`greynoise`, `urlhaus`, `safebrowsing`. None is needed for a useful answer.
+
+**For other AI clients (MCP).** With `"mcp_lookups": true` in `config.json`
+her server offers these lookups (all but `report`) as an MCP server at
+`POST /mcp/lookups`, Streamable HTTP. The first start writes a bearer token to
+`%LOCALAPPDATA%\waifu\mcp-lookups.key`; every request needs
+`Authorization: Bearer TOKEN`. Through the tunnel
+(`https://<web_hostname>/mcp/lookups`) that path is the only one that takes the
+token instead of the GitHub session, and it reaches nothing but the lookups:
+no other tools, memory or files. At most 30 calls a minute. Results stream with
+a keep-alive so slow lookups outlive Cloudflare's 100 second limit. Approval
+prompts are skipped there, so treat the token like a password; delete the file
+and restart her to make a new one. Example for Claude Code:
+`claude mcp add --transport http nova-osint https://<web_hostname>/mcp/lookups --header "Authorization: Bearer TOKEN"`.
 
 ## Her brain (`provider` in `config.json`)
 

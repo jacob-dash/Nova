@@ -21,6 +21,7 @@ MAX_OUTPUT = 4000
 # Tools that change the machine and therefore need the user's OK first.
 NEEDS_APPROVAL = {
     "run_powershell", "write_file", "t3_create_project", "t3_start", "t3_send", "t3_archive", "look_at_screen",
+    "newsmap_anime_add", "newsmap_anime_remove",   # they change the user's AniList account
 }
 # Tools whose result includes pictures. The server runs these itself (see
 # Session._run_tools in server.py), since run_tool only returns text.
@@ -204,6 +205,36 @@ TOOLS = [
         {
             "status": ("string", "Optional. One of: watching, planning, completed, paused, dropped, rewatching"),
             "query": ("string", "Optional. Part of a title, to look up one show anywhere on the list"),
+        },
+        [],
+    ),
+    _fn(
+        "newsmap_anime_add",
+        "Add a show to the user's anime list (their AniList account, through "
+        "NewsMap) under a status, or move a show already on the list to another "
+        "status. Give a title: AniList is searched, and the show is saved only "
+        "when the match is not in doubt. When several shows could be meant, "
+        "nothing is saved and the candidates come back with their AniList ids; "
+        "ask the user which one, then call again with that media_id. The result "
+        "always names the entry that was matched.",
+        {
+            "title": ("string", "The show's title to search AniList for, in English or romaji"),
+            "status": ("string", "One of: planning, watching, completed, paused, dropped, rewatching. Planning when left out"),
+            "media_id": ("integer", "Optional. The AniList id of the exact show, from an earlier result, instead of searching by title"),
+        },
+        [],
+    ),
+    _fn(
+        "newsmap_anime_remove",
+        "Remove a show from the user's anime list (their AniList account), which "
+        "also deletes its progress and score there. It takes two calls. First "
+        "give a title: the matching entries on the list come back with their "
+        "AniList ids and nothing is removed. Tell the user exactly which entry "
+        "it is, and only after they confirm, call again with that media_id to "
+        "remove it.",
+        {
+            "title": ("string", "Part of the title, to find the entry on the list. Removes nothing"),
+            "media_id": ("integer", "The AniList id of the exact entry to remove, from the first call, once the user has confirmed"),
         },
         [],
     ),
@@ -582,6 +613,12 @@ async def run_tool(name: str, args: dict, memory, cfg) -> str:
             return _clip(await newsmap.news(cfg, args.get("query") or "", args.get("hours")))
         if name == "newsmap_anime_list":
             return _clip(await newsmap.anime_list(cfg, args.get("status") or "", args.get("query") or ""))
+        if name == "newsmap_anime_add":
+            return _clip(await newsmap.anime_add(
+                cfg, args.get("title") or "", args.get("status") or "", args.get("media_id")
+            ))
+        if name == "newsmap_anime_remove":
+            return _clip(await newsmap.anime_remove(cfg, args.get("title") or "", args.get("media_id")))
         if name == "newsmap_notes":
             return _clip(await newsmap.notes(
                 cfg, args["action"], args.get("title") or "", args.get("body") or "", args.get("query") or ""

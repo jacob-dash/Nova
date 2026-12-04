@@ -1,4 +1,5 @@
 """Run with python -m unittest discover -s tests."""
+import json
 import unittest
 from unittest.mock import AsyncMock, patch
 
@@ -140,12 +141,18 @@ class DomainToolsTests(unittest.IsolatedAsyncioTestCase):
         record = {"ldhName": "EXAMPLE.COM", "events": [{"eventAction": "expiration",
                    "eventDate": "2030-01-01T00:00:00Z"}], "entities": [{"roles": ["registrar"]}],
                   "redacted": [{"reason": "privacy"}]}
-        with patch.object(domain, "_json", AsyncMock(return_value=(record, "https://registry.example/"))):
+        answer = (200, "application/rdap+json", json.dumps(record), "https://registry.example/")
+        with patch.object(web, "_get", AsyncMock(return_value=answer)) as get:
             result = await domain.whois_lookup({"domain": "example.com"}, None)
+        self.assertEqual(get.await_args.args[0], "https://rdap.org/domain/example.com")
         self.assertIn("2030-01-01", result)
         self.assertIn('"registrar"', result)
         self.assertIn('"privacy"', result)
         self.assertIn("Source: https://registry.example/", result)
+        gone = (404, "application/json", "{}", "https://registry.example/domain/example.com")
+        with patch.object(web, "_get", AsyncMock(return_value=gone)):
+            result = await domain.whois_lookup({"domain": "example.com"}, None)
+        self.assertIn("Lookup failed: No public record was found", result)
 
     async def _expand(self, handler, url="https://short.example/start", guard=None):
         client = httpx.AsyncClient(transport=httpx.MockTransport(handler))

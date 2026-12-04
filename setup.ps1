@@ -42,4 +42,17 @@ foreach ($name in 'kokoro-v1.0.onnx', 'voices-v1.0.bin') {
 
 & (Join-Path $PSScriptRoot 'setup-sherlock.ps1')
 
+# holehe (!accounts) and maigret (!maigret) each get their own venv, like
+# Sherlock, so their pinned dependencies never touch Nova's. Nova runs them
+# as separate programs (app/lookups/accounts.py, plugins/sherlock.py).
+foreach ($tool in 'holehe', 'maigret') {
+    $toolPy = Join-Path $root "$tool-venv\Scripts\python.exe"
+    if (-not (Test-Path $toolPy)) {
+        Write-Host "Creating the $tool environment..."
+        & $py -m venv (Join-Path $root "$tool-venv")
+    }
+    & $toolPy -m pip install --quiet --disable-pip-version-check --upgrade $tool
+    if ($LASTEXITCODE -ne 0) { Write-Warning "Installing $tool failed; !$(if ($tool -eq 'holehe') { 'accounts' } else { 'maigret' }) will say it is not installed." }
+}
+
 Write-Host 'Setup complete. Start her with run.bat'

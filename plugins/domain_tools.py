@@ -8,7 +8,7 @@ from urllib.parse import quote, urlsplit
 
 import httpx
 
-from app import toolkit, web
+from app import toolkit, web, whois
 
 SECONDS = 30
 MAX_HOPS = 10
@@ -484,9 +484,7 @@ async def whois_lookup(args, ctx):
     try:
         domain = _domain(args.get("domain"))
         async with asyncio.timeout(SECONDS):
-            record, final = await _json(f"https://rdap.org/domain/{quote(domain, safe='')}")
-        if not isinstance(record, dict) or not record.get("ldhName"):
-            raise web.WebError("The registration service did not return a domain record.")
+            record, final = await whois.fetch(domain)   # shared with !whois
         # Keep the registry's field names, dates, contacts and redaction notices.
         fields = ("ldhName", "unicodeName", "handle", "status", "events", "nameservers",
                   "entities", "secureDNS", "notices", "remarks", "redacted", "links")
