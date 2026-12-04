@@ -346,6 +346,7 @@ class Monitor:
             result.update(latency_ms=latency, data={"sessions": len(sessions)})
             result["metrics"] = {
                 "mode": {"game": "in game", "kept": "kept", "headless": "headless"}.get(best.get("mode"), "-") if best else "-",
+                "tps": number(best.get("tps")) if best else None,
                 "online": online,
                 "connected_seconds": number(best.get("seconds")) if best else None,
                 "health_pct": round(health[0] / health[1] * 100) if isinstance(health, list) and len(health) == 2 and number(health[1]) else None,

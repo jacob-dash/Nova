@@ -132,6 +132,33 @@ test('!ipgeolocation takes exactly one address and is a public lookup', () => {
   assert.ok(helpText(false).includes('`!ipgeolocation ADDRESS`'));
 });
 
+test('!whois takes exactly one name, as written, and is a public lookup', () => {
+  const plainCommand = (text) => JSON.parse(JSON.stringify(commandIn(text)));
+  assert.deepEqual(plainCommand('!whois shitsta.in'), { name: 'whois', rest: 'shitsta.in' });
+  assert.deepEqual(plainCommand('!RDAP  example.com '), { name: 'whois', rest: 'example.com' });
+  // lookup.py (app/whois.py) strips the scheme, path and www, and refuses what is not a domain.
+  assert.deepEqual(words('whois', '<https://www.shitsta.in/x>'), ['https://www.shitsta.in/x']);
+  assert.deepEqual(words('whois', 'not_a_domain'), ['not_a_domain']);
+  for (const rest of ['', 'a.com b.com']) assert.equal(lookupWords('whois', rest), 'Use it like `!whois example.com`.');
+  assert.equal(privateLookup('whois', 'shitsta.in'), false);
+  assert.ok(helpText(false).includes('`!whois DOMAIN`'));
+});
+
+test('!animeadd and !animedel pass the title on as written and are not DM-only', () => {
+  const plainCommand = (text) => JSON.parse(JSON.stringify(commandIn(text)));
+  assert.deepEqual(plainCommand('!animeadd Secrets of the Silent Witch'), { name: 'animeadd', rest: 'Secrets of the Silent Witch' });
+  assert.deepEqual(plainCommand('!animeremove #179966'), { name: 'animedel', rest: '#179966' });
+  assert.deepEqual(plainCommand('!AnimeDel frieren'), { name: 'animedel', rest: 'frieren' });
+  // lookup.py reads the trailing status word and the #ID.
+  assert.deepEqual(words('animeadd', 'Frieren  watching'), ['Frieren', 'watching']);
+  assert.deepEqual(words('animedel', '#179966'), ['#179966']);
+  assert.match(lookupWords('animeadd', ''), /^Use it like `!animeadd Frieren`/);
+  assert.match(lookupWords('animedel', ''), /^Use `!animedel TITLE`/);
+  assert.match(lookupWords('animeadd', 'x'.repeat(301)), /^Use it like/);
+  assert.equal(privateLookup('animeadd', 'Frieren'), false);
+  assert.ok(helpText(false).includes('`!animeadd TITLE [STATUS]`') && helpText(false).includes('`!animedel TITLE`'));
+});
+
 test('PC details are restricted to DM and help documents each command', () => {
   for (const name of ['wifi', 'webcam', 'metadata']) assert.equal(privateLookup(name, 'anything'), true);
   assert.equal(privateLookup('ip', ''), true);

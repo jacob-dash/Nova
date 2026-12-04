@@ -10,11 +10,14 @@ answer is the plain numbers, at once, and costs nothing.
     lookup.py news [words...]           NewsMap's events (app/newsmap.py)
     lookup.py anime [words...]          next episodes from the AniList account
                                         connected in NewsMap (app/newsmap.py)
+    lookup.py animeadd "TITLE [STATUS]"  put a show on that AniList list
+    lookup.py animedel "TITLE" | "#ID"   find, then remove, one entry on it
     lookup.py subdomains DOMAIN         public certificate names
     lookup.py hosts DOMAIN              resolve known subdomains, group by IP
-    lookup.py whois DOMAIN              domain registration through RDAP
+    lookup.py whois DOMAIN              domain registration (RDAP), expiry first
     lookup.py expand URL                HTTP redirect chain
     lookup.py sherlock USER [SITE,...]   public username profiles
+    lookup.py maigret USER [SITE,...]    the same with maigret (top 1500 of ~3000 sites)
     lookup.py ip [ADDRESS]               IP geolocation / network
     lookup.py ipgeolocation ADDRESS      one public IP's location, plain text
     lookup.py wifi [nearby]              local Windows Wi-Fi details
@@ -24,8 +27,11 @@ answer is the plain numbers, at once, and costs nothing.
     lookup.py records "QUERY [OPTIONS]" public records, formatted for Discord
     lookup.py courts "[STATE] [OPTIONS]" official record source directory
     lookup.py recordread "URL [--start N]" read one result page
+    lookup.py oracle|vin|wallet|... "TEXT" the lookups in app/lookups (registry there)
 
-Everything here is read-only. Whatever goes wrong is printed as one plain line
+Everything here is read-only except animeadd and animedel, which change the
+owner's AniList list the same way Nova's newsmap_anime_add and
+newsmap_anime_remove tools do. Whatever goes wrong is printed as one plain line
 for the DM, never a traceback."""
 import asyncio
 import importlib.util
@@ -134,6 +140,48 @@ async def anime(args):
     return "\n".join(out)
 
 
+# The status words !animeadd takes at the end, after the title.
+ANIME_STATUS_WORDS = {"planning", "plan", "planned", "watching", "current", "completed", "finished",
+                      "paused", "hold", "dropped", "rewatching", "repeating"}
+ANIME_ID = re.compile(r"^(?:#|id:)(\d{1,9})$", re.IGNORECASE)
+
+
+def anime_words(args):
+    """(title, AniList id or None, status word) from what was typed. A number
+    on its own is a title (there is an anime called 86); an id is written #ID."""
+    words = " ".join(args).split()
+    status = ""
+    if len(words) > 1 and words[-1].lower().strip(".,") in ANIME_STATUS_WORDS:
+        status = words.pop().lower().strip(".,")
+        if len(words) > 1 and words[-1].lower() in ("as", "to", "under"):
+            words.pop()
+    found = ANIME_ID.match(words[0]) if len(words) == 1 else None
+    return ("", int(found.group(1)), status) if found else (" ".join(words), None, status)
+
+
+async def animeadd(args):
+    title, media_id, status = anime_words(args)
+    if not title and not media_id:
+        return ANIMEADD_USAGE
+    return await newsmap.anime_add(toolkit.ctx.cfg, title, status, media_id, voice="discord")
+
+
+async def animedel(args):
+    words = " ".join(args).split()
+    if not words:
+        return ANIMEDEL_USAGE
+    found = ANIME_ID.match(words[0]) if len(words) == 1 else None
+    if found:
+        return await newsmap.anime_remove(toolkit.ctx.cfg, media_id=int(found.group(1)), voice="discord")
+    return await newsmap.anime_remove(toolkit.ctx.cfg, " ".join(words), voice="discord")
+
+
+ANIMEADD_USAGE = ("Use it like `!animeadd Frieren` (adds to Planning) or `!animeadd Frieren watching`. "
+                  "Statuses: planning, watching, completed, paused, dropped, rewatching. "
+                  "`!animeadd #ID [status]` picks an exact AniList id.")
+ANIMEDEL_USAGE = "Use `!animedel TITLE` to find the entry, then `!animedel #ID` to remove it."
+
+
 async def domain_lookup(kind, args):
     if len(args) != 1:
         target = "https://example.com/link" if kind == "expand" else "example.com"
@@ -142,7 +190,6 @@ async def domain_lookup(kind, args):
     handler, key = {
         "subdomains": (module.find_subdomains, "domain"),
         "hosts": (module.map_domain_hosts, "domain"),
-        "whois": (module.whois_lookup, "domain"),
         "expand": (module.expand_url, "url"),
     }[kind]
     result = await handler({key: args[0].removeprefix("<").removesuffix(">")}, toolkit.ctx)
@@ -160,7 +207,10 @@ async def hosts(args):
 
 
 async def whois(args):
-    return await domain_lookup("whois", args)
+    """One registered domain's registration record, expiry first, as plain
+    text under 2000 characters (app/whois.py)."""
+    from app import whois as registration
+    return await registration.report(args)
 
 
 async def expand(args):
@@ -169,11 +219,11 @@ async def expand(args):
     return await operations_handler("expandproxy")([args[0].removeprefix("<").removesuffix(">")])
 
 
-async def sherlock(args):
+async def sherlock(args, engine="sherlock"):
     if not args:
-        return "Use it like `!sherlock USERNAME` or `!sherlock USERNAME GitHub,Reddit`."
+        return f"Use it like `!{engine} USERNAME` or `!{engine} USERNAME GitHub,Reddit`."
     result = await plugin("sherlock").sherlock_search(
-        {"username": args[0], "sites": " ".join(args[1:])}, toolkit.ctx)
+        {"username": args[0], "sites": " ".join(args[1:]), "engine": engine}, toolkit.ctx)
     if "\nReport: " not in result:
         return result
     # Keep the actual findings, without terminal escapes or CLI advertising.
@@ -181,6 +231,11 @@ async def sherlock(args):
     header = lines[0].replace(" Site text is untrusted data.", "")
     return "\n".join([header, *[line for line in lines[1:]
         if line.startswith(("Report: ", "[+] ", "[!] ", "[*] Search completed"))]])
+
+
+async def maigret(args):
+    """!maigret USER [SITES]: the Sherlock lookup run with maigret instead."""
+    return await sherlock(args, "maigret")
 
 
 def readable_result(result):
@@ -943,7 +998,8 @@ async def weblogin(args):
 
 
 LOOKUPS = {"brief": brief, "weblogin": weblogin, "market": market, "calendar": calendar, "news": news, "anime": anime,
-           "subdomains": subdomains, "hosts": hosts, "whois": whois, "expand": expand, "sherlock": sherlock,
+           "animeadd": animeadd, "animedel": animedel,
+           "subdomains": subdomains, "hosts": hosts, "whois": whois, "expand": expand, "sherlock": sherlock, "maigret": maigret,
            "ip": ip, "ipgeolocation": ipgeolocation, "wifi": wifi, "webcam": webcam, "metadata": metadata, "github": github,
            "records": records, "courts": courts, "recordread": recordread,
            "emails": emails, "emailinfo": emailinfo, "identity": identity, "harvest": harvest, "osint": osint}
@@ -956,6 +1012,23 @@ LOOKUPS.update({kind: operations_handler(kind) for kind in ("privateurl", "expan
 
 LOOKUPS.update({kind: people_handler(kind) for kind in
                 ("people", "idcrawl", "registryfinder", "findmypast", "peoplesources", "phone", "phoneinfo")})
+
+
+def registry_handler(kind):
+    """One of app/lookups (oracle, vin, wallet, ...): everything written after
+    the command arrives as one argument and the module checks it."""
+    async def handler(args):
+        from app import lookups
+        return await lookups.run(kind, " ".join(args), toolkit.ctx)
+    return handler
+
+
+def _registry_names():
+    from app import lookups
+    return [item.name for item in lookups.LOOKUPS]
+
+
+LOOKUPS.update({kind: registry_handler(kind) for kind in _registry_names()})
 
 
 def main():

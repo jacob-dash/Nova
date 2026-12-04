@@ -407,10 +407,11 @@ const COMMANDS = {
   calendar: 'calendar', cal: 'calendar', today: 'calendar',
   news: 'news',
   anime: 'anime', episodes: 'anime',
+  animeadd: 'animeadd', animedel: 'animedel', animeremove: 'animedel',
   subdomains: 'subdomains', subdomain: 'subdomains', hosts: 'hosts', hostmap: 'hosts',
   whois: 'whois', rdap: 'whois',
   expand: 'expand', unshorten: 'expand',
-  sherlock: 'sherlock',
+  sherlock: 'sherlock', maigret: 'maigret',
   people: 'people', peoplesearch: 'people',
   idcrawl: 'idcrawl', registryfinder: 'registryfinder', findmypast: 'findmypast',
   peoplesources: 'peoplesources',
@@ -434,6 +435,21 @@ const COMMANDS = {
   privateurl: 'privateurl', expandproxy: 'expandproxy', dnssec: 'dnssec', dorks: 'dorks',
   discordsearch: 'discordsearch', discordarchive: 'discordarchive', risks: 'risks', kev: 'kev',
   signals: 'signals', canaries: 'canaries', workbench: 'workbench', ops: 'ops',
+  // app/lookups (the registry in app/lookups/__init__.py lists these too)
+  oracle: 'oracle', guided: 'oracle',
+  accounts: 'accounts', emailaccounts: 'accounts', holehe: 'accounts',
+  gravatar: 'gravatar',
+  infostealer: 'infostealer', stealer: 'infostealer',
+  discorduser: 'discorduser', duser: 'discorduser', snowflake: 'discorduser',
+  steam: 'steam', steamid: 'steam',
+  wallet: 'wallet', crypto: 'wallet', btc: 'wallet', eth: 'wallet',
+  vin: 'vin',
+  techstack: 'techstack', tech: 'techstack', site: 'techstack', fingerprint: 'techstack',
+  mstenant: 'mstenant', tenant: 'mstenant', m365: 'mstenant',
+  ipreputation: 'ipreputation', iprep: 'ipreputation', abuse: 'ipreputation',
+  urlsafety: 'urlsafety', urlcheck: 'urlsafety', phishing: 'urlsafety',
+  transcript: 'transcript', yt: 'transcript', captions: 'transcript',
+  report: 'report', casereport: 'report',
   remind: 'remind', remindme: 'remind', reminder: 'remind',
   reminders: 'reminders',
   unremind: 'unremind',
@@ -447,6 +463,11 @@ const COMMANDS = {
 // not in COMMANDS is left out, so only commands that exist are listed.
 // The reply is split at message boundaries like other command output.
 const SOURCE_LOOKUPS = ['wayback', 'pagecapture', 'pagewatch', 'company', 'reverse'];
+// app/lookups: lookup.py gets everything written as one argument and checks it.
+const REGISTRY_LOOKUPS = ['oracle', 'accounts', 'gravatar', 'infostealer', 'discorduser', 'steam', 'wallet', 'vin', 'techstack', 'mstenant',
+  'ipreputation', 'urlsafety', 'transcript', 'report'];
+// Of those, the ones about a person or a case: DM only, arguments not logged.
+const REGISTRY_PRIVATE = ['oracle', 'accounts', 'gravatar', 'infostealer', 'report'];
 const HELP_GROUPS = [
   ['Operations workbench (DM only)', [
     ['privateurl', '`!privateurl URL` - local URL inspection; no target contact'],
@@ -499,12 +520,15 @@ const HELP_GROUPS = [
     ['calendar', '`!calendar [tomorrow|week|DAYS]` - your calendar, today unless you say'],
     ['news', '`!news [WORDS]` - the biggest stories on NewsMap, or the ones that mention WORDS'],
     ['anime', '`!anime [TITLE]` - next episodes of what you\'re watching, or of one title'],
+    ['animeadd', '`!animeadd TITLE [STATUS]` - put a show on your AniList list (Planning unless you say watching, completed, paused, dropped or rewatching)'],
+    ['animedel', '`!animedel TITLE` (alias `!animeremove`) - find a show on your list; `!animedel #ID` then removes it'],
     ['weather', '`!weather [CITY]` - the weather now and the next few days'],
     ['subdomains', '`!subdomains DOMAIN` - known subdomains from public records (historical, incomplete)'],
     ['hosts', '`!hosts DOMAIN` - which known subdomains resolve, grouped by IP, with exposure and dangling CNAMEs'],
     ['whois', '`!whois DOMAIN` - public domain registration details (RDAP)'],
     ['expand', '`!expand URL` - follows the redirects through Tor, never from your IP (DM only)'],
     ['sherlock', '`!sherlock USER [GitHub,Reddit]` - public username matches and a text report'],
+    ['maigret', '`!maigret USER [GitHub,Reddit]` - the same username search with maigret (top 1500 of about 3000 sites) and a text report'],
     ['ip', '`!ip [ADDRESS]` - approximate location, ISP/ASN; omit ADDRESS for your IP (DM only)'],
     ['ipgeolocation', '`!ipgeolocation ADDRESS` - approximate network location of one public IPv4/IPv6 address: country, region, city, ISP, ASN, timezone'],
     ['github', '`!github URL [--no-commits]` - public email candidates with source links'],
@@ -513,6 +537,22 @@ const HELP_GROUPS = [
     ['identity', '`!identity GITHUB_USER` - public linked accounts and GPG key identities'],
     ['harvest', '`!harvest DOMAIN [crtsh,certspotter]` - optional local theHarvester; passive sources only'],
     ['osint', '`!osint TYPE QUERY` - OSINT Industries API (paid credits, key required, DM only); TYPE: email, phone, username, name, wallet'],
+  ]],
+  ['OSINT lookups', [
+    ['oracle', '`!oracle TEXT` - paste notes or several clues; I pick out every identifier, run the lookups that fit and give one sourced brief (DM only)'],
+    ['accounts', '`!accounts EMAIL` - which sites have an account registered to EMAIL (holehe; asks each site\'s sign-up or reset check, DM only)'],
+    ['gravatar', '`!gravatar EMAIL` - the public Gravatar profile tied to EMAIL: name, avatar, bio, linked accounts (DM only)'],
+    ['infostealer', '`!infostealer EMAIL|DOMAIN|USERNAME` - is it in infostealer logs: counts and dates, never credentials (Hudson Rock, DM only)'],
+    ['discorduser', '`!discorduser ID` - a Discord account from its numeric ID: creation date, name, avatar, banner, badges, bot or not'],
+    ['steam', '`!steam ID|NAME|URL` - a public Steam profile: name, level, created, games, bans'],
+    ['wallet', '`!wallet ADDRESS` - a public Bitcoin or Ethereum address: balance, transactions, first and last activity'],
+    ['vin', '`!vin VIN` - decode a 17-character vehicle number: make, model, year, plant, specs, open recalls (NHTSA)'],
+    ['techstack', '`!techstack DOMAIN|URL` - TLS certificate, security headers, server and framework hints, robots.txt and sitemap paths'],
+    ['mstenant', '`!mstenant DOMAIN` - does the domain use Microsoft 365 / Entra: tenant ID, region, managed or federated sign-in'],
+    ['ipreputation', '`!ipreputation ADDRESS` - abuse reports and scanner tags for one public IP (GreyNoise, InternetDB, AbuseIPDB with a key)'],
+    ['urlsafety', '`!urlsafety URL` - is it on malware or phishing blocklists (URLhaus, OpenPhish, Safe Browsing with a key); never visits it'],
+    ['transcript', '`!transcript URL [LANG]` - the text of a public YouTube video\'s captions'],
+    ['report', '`!report INVESTIGATION_ID` - one investigation as a clean shareable HTML page (and PDF when Edge is there); `!report` lists them (DM only)'],
   ]],
   ['PC information (DM only)', [
     ['wifi', '`!wifi [nearby]` - Wi-Fi status or nearby networks on Nova\'s PC'],
@@ -559,7 +599,7 @@ function commandIn(text) {
 }
 
 function privateLookup(name, rest) {
-  if (SOURCE_LOOKUPS.includes(name)) return true;
+  if (SOURCE_LOOKUPS.includes(name) || REGISTRY_PRIVATE.includes(name)) return true;
   if (['expand', 'privateurl', 'expandproxy', 'dnssec', 'dorks', 'discordsearch', 'discordarchive', 'risks', 'kev', 'signals', 'canaries', 'workbench', 'ops'].includes(name)) return true;
   return ['wifi', 'webcam', 'metadata', 'osint', 'breaches', 'investigations', 'research', 'researchjob', 'briefing', 'brief', 'weblogin'].includes(name) || (name === 'ip' && !rest.trim());
 }
@@ -570,7 +610,7 @@ function lookup(what, words = []) {
   const python = SET.DISCORD_PYTHON || path.join(HOME, 'venv', 'Scripts', 'python.exe');
   return new Promise((resolve) => {
     execFile(python, [path.join(HERE, 'lookup.py'), what, ...words], {
-      cwd: ROOT, windowsHide: true, timeout: what === 'sherlock' ? 200e3 : what === 'harvest' ? 175e3 : what === 'hosts' ? 110e3 : what === 'osint' ? 90e3 : ['records', 'wayback', 'reverse'].includes(what) ? 75e3 : 60e3, maxBuffer: 1 << 20, encoding: 'utf8',
+      cwd: ROOT, windowsHide: true, timeout: ['sherlock', 'maigret'].includes(what) ? 200e3 : what === 'harvest' ? 175e3 : what === 'hosts' ? 110e3 : ['osint', 'report'].includes(what) ? 90e3 : what === 'oracle' ? 170e3 : what === 'accounts' ? 150e3 : ['records', 'wayback', 'reverse'].includes(what) ? 75e3 : 60e3, maxBuffer: 1 << 20, encoding: 'utf8',
       env: { ...process.env, PYTHONIOENCODING: 'utf-8' },
     }, (err, out) => {
       if (out?.trim()) return resolve(out.trim());
@@ -584,6 +624,7 @@ function lookup(what, words = []) {
  *  of text to post instead when what was written cannot be right. */
 function lookupWords(name, rest) {
   if (SOURCE_LOOKUPS.includes(name)) return rest.length <= 4000 ? [rest] : 'Use a shorter research command.';
+  if (REGISTRY_LOOKUPS.includes(name)) return rest.length <= 4000 ? [rest] : `That is too long for \`!${name}\`.`;
   if (['privateurl', 'expandproxy', 'dnssec', 'dorks', 'discordsearch', 'discordarchive', 'risks', 'kev', 'signals', 'canaries', 'workbench', 'ops'].includes(name)) return rest.length <= 24000 ? [rest] : 'Use a smaller operations request.';
   if (['vt', 'urlscan', 'exposure', 'breaches'].includes(name)) return rest && rest.length <= 2048 && !/\s/.test(rest) ? [rest.replace(/^<([^<>]+)>$/, '$1')] : `Use \`!${name} TARGET\`.`;
   if (name === 'research') return rest && rest.length <= 500 ? [rest] : 'Use `!research QUERY`.';
@@ -602,6 +643,13 @@ function lookupWords(name, rest) {
     return file ? [file] : 'Use `!metadata https://example.com/original.jpg`, attach an image to the same message, or give a local file path.';
   }
   if (name === 'ip') return words.length <= 1 ? words : 'Use it like `!ip` or `!ip 8.8.8.8`.';
+  // The title and status, as written: lookup.py reads them (a trailing status word, #ID for an exact show).
+  if (name === 'animeadd' || name === 'animedel') {
+    if (words.length && rest.length <= 300) return words;
+    return name === 'animeadd'
+      ? 'Use it like `!animeadd Frieren` (adds to Planning) or `!animeadd Frieren watching`. `!animeadd #ID [status]` picks an exact AniList id.'
+      : 'Use `!animedel TITLE` to find the entry on your list, then `!animedel #ID` to remove it.';
+  }
   // One word, as written: lookup.py (app/ipgeo.py) checks it is a public address.
   if (name === 'ipgeolocation') return words.length === 1 ? words : 'Use `!ipgeolocation ADDRESS` with one literal IPv4 or IPv6 address, like `!ipgeolocation 8.8.8.8`.';
   if (name === 'wifi') return !words.length || (words.length === 1 && /^nearby$/i.test(words[0])) ? words.map(w => w.toLowerCase()) : 'Use `!wifi` or `!wifi nearby`.';
@@ -610,8 +658,8 @@ function lookupWords(name, rest) {
     if (!words.length || words.length > 2 || (words.length === 2 && words[1] !== '--no-commits')) return 'Use `!github https://github.com/OWNER/REPO [--no-commits]`.';
     return [words[0].replace(/^<([^<>]+)>$/, '$1'), ...words.slice(1)];
   }
-  if (name === 'sherlock') {
-    if (!words.length || words.length > 41) return 'Use it like `!sherlock USERNAME` or `!sherlock USERNAME GitHub,Reddit`.';
+  if (name === 'sherlock' || name === 'maigret') {
+    if (!words.length || words.length > 41) return `Use it like \`!${name} USERNAME\` or \`!${name} USERNAME GitHub,Reddit\`.`;
     return [words[0], words.slice(1).join(' ')];
   }
   if (['subdomains', 'hosts', 'whois', 'expand'].includes(name)) {
@@ -649,13 +697,15 @@ async function postLookup(channel, text) {
   for (const piece of pieces(text)) await channel.send({ content: piece, allowedMentions: { parse: [] } });
 }
 
-/** Queue one !sherlock lookup (words: what lookup.py is given). Returns the
- *  line to post now when it has to wait, or null when it starts at once. */
-function queueSherlock(words, channel) {
+/** Queue one !sherlock or !maigret lookup (words: what lookup.py is given;
+ *  engine: which of the two runs it). Returns the line to post now when it
+ *  has to wait, or null when it starts at once. */
+function queueSherlock(words, channel, engine = 'sherlock') {
   const ahead = sherlockWaiting.length + (sherlockRunning ? 1 : 0);
-  sherlockWaiting.push({ words, channel });
+  sherlockWaiting.push({ words, channel, engine });
   if (!sherlockRunning) sherlockDrained = runSherlockQueue();
-  return ahead ? `Queued the Sherlock lookup for \`${words[0]}\`, with ${ahead} ahead of it. I will post the result here when it is done.` : null;
+  const label = engine === 'maigret' ? 'Maigret' : 'Sherlock';
+  return ahead ? `Queued the ${label} lookup for \`${words[0]}\`, with ${ahead} ahead of it. I will post the result here when it is done.` : null;
 }
 
 async function runSherlockQueue() {
@@ -664,9 +714,10 @@ async function runSherlockQueue() {
     for (let job; (job = sherlockWaiting.shift());) {
       const typed = showTyping(job.channel);
       try {
-        const answer = await sendSherlockReport(job.channel, await lookup('sherlock', job.words));
+        const engine = job.engine || 'sherlock';
+        const answer = await sendSherlockReport(job.channel, await lookup(engine, job.words));
         await postLookup(job.channel, answer);
-        log(`  sherlock lookup for ${job.words[0]} posted, ${sherlockWaiting.length} still waiting`);
+        log(`  ${engine} lookup for ${job.words[0]} posted, ${sherlockWaiting.length} still waiting`);
       } catch (e) {
         log('could not post a Sherlock result:', e.message);      // the next one still runs
       } finally { typed(); }
@@ -2106,9 +2157,9 @@ async function main(test = null, helper = null) {
     } else {
       const words = lookupWords(name, rest);
       if (typeof words === 'string') answer = words;
-      else if (name === 'sherlock') {
+      else if (name === 'sherlock' || name === 'maigret') {
         // Queued, never refused or cut short: the queue posts each result itself.
-        answer = queueSherlock(words, channel);
+        answer = queueSherlock(words, channel, name);
         if (!answer) return sherlockDrained;
       } else if (name === 'records' && recordSearchRunning) answer = 'A public-record search is already running. Please wait for it to finish.';
       else if (['harvest', 'osint'].includes(name) && discoveryRunning) answer = 'A provider discovery search is already running. Please wait for it to finish.';

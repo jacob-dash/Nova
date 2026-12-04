@@ -50,7 +50,7 @@ API = "/api/dashboard"
 TOP_KEYS = ("time", "interval", "bucket_seconds", "window_seconds")
 APP_KEYS = ("id", "name", "status", "latency_ms")
 METRIC_KEYS = ("events", "events_24h", "queued", "priced", "tracked", "average_change", "advancing", "declining",
-               "mode", "online", "connected_seconds", "calls_today", "tokens_today", "uptime_seconds",
+               "mode", "tps", "online", "connected_seconds", "calls_today", "tokens_today", "uptime_seconds",
                "http", "live", "capacity", "filled", "topics")
 DATA_KEYS = {"newsmap": ("triage",), "streamwall": ("auto",)}
 REPAIR_KEYS = ("enabled", "paused", "open", "max_jobs")

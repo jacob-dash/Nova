@@ -919,12 +919,45 @@ function ipGeolocationCommand(text) {
 /** !ipgeolocation ADDRESS: the approximate network location of one public IP
  *  address, as a note. The server checks the address and looks it up. */
 async function showIpGeolocation(rest) {
+  await showLookup(`/api/ipgeolocation?ip=${encodeURIComponent(rest.slice(0, 200))}`, 'IP lookup');
+}
+
+/** What was written after !whois (or !rdap, as in Discord), '' when nothing,
+ *  or null when the text is not that command. */
+function whoisCommand(text) {
+  const m = /^!(?:whois|rdap)(?:\s+([\s\S]*))?$/i.exec(text.trim());
+  return m ? (m[1] || '').trim() : null;
+}
+
+/** !whois DOMAIN: one registered domain's public registration record, expiry
+ *  first, as a note. The server checks the name and looks it up. */
+async function showWhois(rest) {
+  await showLookup(`/api/whois?domain=${encodeURIComponent(rest.slice(0, 400))}`, 'registration lookup');
+}
+
+/** The plain text one of the server's lookups answers with, as a note. */
+/** The app/lookups commands and aliases (!vin, !wallet, !oracle, ...), asked
+ *  of the server once; {} until it answers. */
+let lookupAliases = {};
+function loadLookupAliases() {
+  fetch('/api/lookups').then((r) => (r.ok ? r.json() : {})).then((d) => { lookupAliases = d.aliases || {}; }).catch(() => {});
+}
+
+/** [name, what was written after it] when the text is one of those commands,
+ *  or null. */
+function registryCommand(text) {
+  const m = /^!([a-z0-9]+)(?:\s+([\s\S]*))?$/i.exec(text.trim());
+  const name = m && Object.hasOwn(lookupAliases, m[1].toLowerCase()) ? lookupAliases[m[1].toLowerCase()] : null;
+  return name ? [name, (m[2] || '').trim()] : null;
+}
+
+async function showLookup(url, what) {
   let text;
   try {
-    const reply = await fetch(`/api/ipgeolocation?ip=${encodeURIComponent(rest.slice(0, 200))}`);
-    text = reply.ok ? String((await reply.json()).text || '') : `The IP lookup failed (HTTP ${reply.status}).`;
+    const reply = await fetch(url);
+    text = reply.ok ? String((await reply.json()).text || '') : `The ${what} failed (HTTP ${reply.status}).`;
   } catch {
-    text = 'The IP lookup failed: Nova did not answer.';
+    text = `The ${what} failed: Nova did not answer.`;
   }
   // The usage line marks commands with backticks for Discord; here they are plain text.
   addNote(text.replaceAll('`', ''), 'notice', 60000).style.whiteSpace = 'pre-line';
@@ -1236,6 +1269,7 @@ async function init() {
     });
   }
 
+  loadLookupAliases();
   $('composer').addEventListener('submit', (e) => {
     e.preventDefault();
     if (busy && !input.value.trim() && !attached.length) return stopEverything();
@@ -1250,6 +1284,22 @@ async function init() {
     if (geo !== null) {
       // Answered by the server (app/ipgeo.py) and shown as a note. No model call.
       showIpGeolocation(geo);
+      input.value = '';
+      input.style.height = 'auto';
+      return;
+    }
+    const domain = whoisCommand(input.value);
+    if (domain !== null) {
+      // Answered by the server (app/whois.py) and shown as a note. No model call.
+      showWhois(domain);
+      input.value = '';
+      input.style.height = 'auto';
+      return;
+    }
+    const registry = registryCommand(input.value);
+    if (registry !== null) {
+      // Answered by the server (app/lookups) and shown as a note. No model call.
+      showLookup(`/api/lookup/${registry[0]}?q=${encodeURIComponent(registry[1].slice(0, 4000))}`, `${registry[0]} lookup`);
       input.value = '';
       input.style.height = 'auto';
       return;

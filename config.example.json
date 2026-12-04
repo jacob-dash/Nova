@@ -46,6 +46,7 @@
   "github_client_id": "",
   "github_user_ids": [],
   "github_key_file": "",
+  "mcp_lookups": false,
   "status_hostname": "",
   "status_port": 8779,
   "spiderfoot_script": "",

@@ -190,5 +190,156 @@ class QueueTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("without command-line options", await sherlock.sherlock_search({"username": "a", "sites": "--proxy"}, self.ctx))
 
 
+MAIGRET_JSON = {
+    "GitHub": {"url_user": "https://github.com/alpha", "is_similar": False,
+               "status": {"status": "Claimed", "url": "https://github.com/alpha"}},
+    "Reddit": {"url_user": "https://www.reddit.com/user/alpha", "is_similar": False,
+               "status": {"status": "Claimed"}},
+    "Lookalike": {"url_user": "https://example.org/alpha1", "is_similar": True, "status": {"status": "Claimed"}},
+    "Gone": {"url_user": "https://example.net/alpha", "status": {"status": "Available"}},
+    "Odd": {"url_user": "javascript:alert(1)", "status": {"status": "Claimed"}},
+}
+
+
+class FakeMaigret:
+    """Stands in for the maigret process: writes its simple JSON report where
+    --folderoutput points, or hangs, or fails."""
+    def __init__(self, command, mode):
+        self.command, self.mode, self.returncode, self.killed = command, mode, None, False
+
+    async def communicate(self):
+        if self.mode == "hang" and not self.killed:
+            await asyncio.sleep(3600)
+        if self.mode == "ok":
+            folder = Path(self.command[self.command.index("--folderoutput") + 1])
+            (folder / "report_alpha_simple.json").write_text(json.dumps(MAIGRET_JSON), encoding="utf-8")
+        self.returncode = -9 if self.killed else (2 if self.mode == "fail" else 0)
+        return b"[+] GitHub: https://github.com/alpha\nsome progress chatter", None
+
+    def kill(self):
+        self.killed = True
+
+
+class MaigretTests(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        sherlock._jobs.clear()
+        sherlock._next_id, sherlock._serving, sherlock._wake = 1, False, None
+        self.folder = tempfile.TemporaryDirectory()
+        self.addCleanup(self.folder.cleanup)
+        self.ctx = SimpleNamespace(data_dir=Path(self.folder.name), origin=None)
+        self.mode, self.procs = "ok", []
+
+        async def spawn(*command, **kwargs):
+            self.assertNotIn("shell", kwargs)
+            self.procs.append(FakeMaigret(list(command), self.mode))
+            return self.procs[-1]
+
+        for target, value in (("MAIGRET", Path(sys.executable)),):
+            patcher = patch.object(sherlock, target, value)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        patcher = patch.object(sherlock.asyncio, "create_subprocess_exec", spawn)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def reports(self):
+        return Path(self.folder.name) / "sherlock"
+
+    async def test_maigret_runs_bounded_and_passive_and_its_report_is_parsed(self):
+        result = await sherlock.sherlock_search({"username": "alpha", "engine": "maigret"}, self.ctx)
+        command = self.procs[0].command
+        for flag in ("--no-recursion", "--no-extracting", "--no-autoupdate", "--no-progressbar", "--no-color"):
+            self.assertIn(flag, command)
+        self.assertEqual(command[command.index("--json") + 1], "simple")
+        self.assertEqual(command[command.index("--timeout") + 1], "10")
+        self.assertEqual(command[command.index("--retries") + 1], "0")
+        self.assertEqual(command[command.index("--top-sites") + 1], str(sherlock.MAIGRET_TOP_SITES))
+        self.assertEqual(command[-2:], ["--", "alpha"])
+        for flag in ("--parse", "--self-check", "--permute", "--enrich", "--with-domains", "-a", "--ai"):
+            self.assertNotIn(flag, command)
+        lines = result.splitlines()
+        self.assertTrue(lines[0].startswith("Maigret public username search: alpha. Matches are unverified"))
+        self.assertRegex(lines[1], r"^Report: .*search-[a-f0-9]{32}\.txt$")
+        self.assertEqual(lines[2:], ["[+] GitHub: https://github.com/alpha",
+                                     "[+] Reddit: https://www.reddit.com/user/alpha",
+                                     "[*] Search completed with 2 results"])
+        report = Path(lines[1].removeprefix("Report: "))
+        self.assertEqual(report.parent, self.reports())
+        self.assertIn("[+] Reddit: https://www.reddit.com/user/alpha", report.read_text(encoding="utf-8"))
+        self.assertEqual([p.name for p in self.reports().iterdir()], [report.name])   # scratch folder removed
+
+    async def test_maigret_with_sites_and_failures(self):
+        await sherlock.sherlock_search({"username": "alpha", "engine": "maigret", "sites": "GitHub, Reddit"}, self.ctx)
+        command = self.procs[0].command
+        self.assertNotIn("--top-sites", command)
+        self.assertEqual([command[i + 1] for i, part in enumerate(command) if part == "--site"], ["GitHub", "Reddit"])
+        self.mode = "fail"
+        self.assertIn("maigret failed (exit 2)", await sherlock.sherlock_search({"username": "alpha", "engine": "maigret"}, self.ctx))
+        self.mode = "empty"
+        self.assertIn("without a report", await sherlock.sherlock_search({"username": "alpha", "engine": "maigret"}, self.ctx))
+        self.mode = "hang"
+        ok, text, report = await sherlock._search_maigret("alpha", [], self.reports(), 0.05)
+        self.assertFalse(ok)
+        self.assertIn("was stopped", text)
+        self.assertTrue(self.procs[-1].killed)
+        self.assertEqual(list(self.reports().glob("maigret-*")), [])
+        self.assertIn("engine must be", await sherlock.sherlock_search({"username": "alpha", "engine": "spiderfoot"}, self.ctx))
+        with patch.object(sherlock, "MAIGRET", Path(self.folder.name) / "missing.exe"):
+            self.assertIn("maigret is not installed", await sherlock.sherlock_search({"username": "alpha", "engine": "maigret"}, self.ctx))
+
+    async def test_maigret_goes_through_the_queue_and_outbox_apart_from_sherlock(self):
+        searched = []
+
+        async def search(username, sites, reports, seconds):
+            searched.append(("sherlock", username))
+            return True, f"Sherlock public username search: {username}.\n[+] GitHub: https://github.com/{username}", None
+
+        said = []
+
+        async def say(note, notice=None):
+            said.append((note, notice))
+            return True
+
+        async def tell_page(**event):
+            return True
+
+        self.ctx.say, self.ctx.tell_page = say, tell_page
+        with patch.object(sherlock, "_search", search), patch.object(sherlock, "PYTHON", Path(sys.executable)):
+            tasks = [asyncio.create_task(sherlock.work(self.ctx))]
+            for _ in range(300):
+                if sherlock._serving:
+                    break
+                await asyncio.sleep(0.01)
+            try:
+                self.ctx.origin = "Discord"
+                first = await sherlock.sherlock_search({"username": "alpha", "engine": "maigret"}, self.ctx)
+                second = await sherlock.sherlock_search({"username": "alpha"}, self.ctx)
+                again = await sherlock.sherlock_search({"username": "alpha", "engine": "MAIGRET"}, self.ctx)
+                self.assertIn("Queued as Maigret lookup #1 for 'alpha' with maigret", first)
+                self.assertIn("Queued as Sherlock lookup #2 for 'alpha',", second)   # a different engine is not a duplicate
+                self.assertIn("Maigret lookup #1", again)
+                self.assertIn("already", again)
+                outbox = self.reports() / "outbox"
+                for _ in range(300):
+                    if (outbox / "job-2.json").is_file():
+                        break
+                    await asyncio.sleep(0.01)
+                posted = json.loads((outbox / "job-1.json").read_text(encoding="utf-8"))
+                self.assertEqual(posted["engine"], "maigret")
+                self.assertTrue(posted["text"].startswith("Maigret lookup #1 finished: 'alpha' with maigret. Matches are unverified"))
+                self.assertRegex(posted["text"], r"\nReport: .*search-[a-f0-9]{32}\.txt\n\[\+\] GitHub: https://github.com/alpha\n")
+                self.assertIn("[*] Search completed with 2 results", posted["text"])
+                self.assertEqual(json.loads((outbox / "job-2.json").read_text(encoding="utf-8"))["engine"], "sherlock")
+                self.assertEqual(searched, [("sherlock", "alpha")])
+                saved = json.loads((self.reports() / "queue.json").read_text(encoding="utf-8"))
+                self.assertEqual([j.get("engine") for j in saved["jobs"]], ["maigret", None])
+                self.assertIn("2 possible matches", await sherlock.sherlock_status({}, self.ctx))
+            finally:
+                for task in tasks:
+                    task.cancel()
+                await asyncio.gather(*tasks, return_exceptions=True)
+        self.assertEqual(said, [])
+
+
 if __name__ == "__main__":
     unittest.main()
