@@ -104,6 +104,7 @@ repair with no code change.
 | `notes` | Anything a repair agent should know, such as how the service is restarted |
 | `repair` | `false` to never send a repair job for this service |
 | `repair_on` | Which fault states get a job, from `down`, `disconnected`, `unhealthy`. All three by default |
+| `repair_after_minutes` | How long a fault must last before a job, on top of `checks`. For a service whose faults usually clear by themselves |
 
 ## Automatic repair
 
@@ -119,6 +120,14 @@ Fault states, judged on every five-second check:
   `process`, or is named in the service's control file) but the check gets no
   proper answer; or the game companion runs without a session on a server.
 - **unhealthy**: the service answers and reports itself degraded.
+
+Not a fault: the game companion off a server while its AutoReconnect is still
+rejoining (the server dropped it, most often for its own restart). The page
+shows "Reconnecting"; after 30 minutes of that it counts as disconnected again.
+
+A job also lists the service's last five repair jobs and is told that its fix
+must stop the fault from sending another job, so a fault that clears by itself
+is fixed by teaching the check to recognise it.
 
 A job carries the service name and state, what was checked and the result, the
 ports, the live processes (PID, start time, command line), stale PID records

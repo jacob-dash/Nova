@@ -16,6 +16,16 @@ the only way to get one is signing in with GitHub:
      web_session_days. Ids, not logins: a GitHub username can be renamed and
      then taken by someone else.
 
+The sphere-auth gateway in front of every *.spherein.space site may also vouch
+for a visitor already signed in at its portal: it adds X-Sphere-Auth, an HMAC
+over {sub, host, exp} with a key only it and this machine hold (app/sphere_auth.py
+checks it, and finds nothing without %LOCALAPPDATA%\\sphere-auth\\shared.key). It
+counts as signed in only for the Host it was made for, for its 60 seconds, and
+only if sub is in github_user_ids, the same list as above. No cookie is issued:
+the gateway sends it again on every request, and strips one a visitor sends.
+/login offers /.sphere/login, which the gateway answers. Signing out here ends
+only Nova's own session; the portal's is signed out at the portal.
+
 !weblogin off in the Discord DM signs every browser out (POST /api/weblogin,
 answered on the local port only); plain !weblogin answers with the link.
 
@@ -43,6 +53,8 @@ import httpx
 from fastapi import Request
 from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse
 
+from app import sphere_auth
+
 COOKIE = "__Host-nova"        # the prefix makes browsers insist on Secure, Path=/ and no Domain
 WINDOW = 600                  # seconds over which failed sign-ins are counted
 PER_ADDRESS = 5
@@ -56,7 +68,11 @@ GITHUB_TOKEN = "https://github.com/login/oauth/access_token"
 GITHUB_USER = "https://api.github.com/user"
 GITHUB_COOKIE = "__Host-nova-github"   # the state of a sign-in this browser started
 GITHUB_MINUTES = 10
-GITHUB_PENDING = 20                    # sign-ins started and not yet back, at most
+GITHUB_PENDING = 200                   # sign-ins started and not yet back, at most
+# ...and from any one address. Starting one needs no session, so without this a
+# stranger could start sign-ins in a loop and push the owner's out of the list
+# while he is at GitHub.
+GITHUB_PENDING_PER_ADDRESS = 3
 # Never served through the tunnel, signed in or not: the CLI's tool channel and
 # the door that signs every browser out.
 LOCAL_ONLY_PATHS = ("/mcp", "/api/weblogin")
@@ -99,6 +115,7 @@ class Gate:
         self.github_key = Path(os.path.expandvars(os.path.expanduser(str(
             cfg.get("github_key_file") or Path(os.environ.get("LOCALAPPDATA", "")) / "waifu" / "github-oauth.key"))))
         self.github_states = {}  # hash of a state -> when it lapses
+        self.github_from = {}    # hash of a state -> the address that started it
         self.github_http = None  # for tests: an httpx transport standing in for GitHub
         self.file = Path(data_dir) / "web-sessions.json"
         self.page = Path(page) if page else Path(__file__).resolve().parent.parent / "web" / "login.html"
@@ -165,13 +182,19 @@ class Gate:
         session = self.sessions.get(_hash(token))
         return bool(session) and self._allowed(session)
 
+    def vouched(self, headers):
+        """Whether the sphere-auth gateway vouches for an allowed account, for this Host."""
+        who = sphere_auth.identity(headers.get(sphere_auth.HEADER), headers.get("host"))
+        sub = str(who.get("sub") or "") if who else ""
+        return sub.isdigit() and int(sub) in self.github_users
+
     def sign_out(self, token):
         if token and self.sessions.pop(_hash(token), None):
             self._save()
 
     def sign_out_all(self):
         """Every browser is signed out and sign-ins on their way back cancelled. Returns how many."""
-        count, self.sessions, self.github_states = len(self._load_live()), {}, {}
+        count, self.sessions, self.github_states, self.github_from = len(self._load_live()), {}, {}, {}
         self._save()
         return count
 
@@ -187,7 +210,7 @@ class Gate:
         """A websocket on the tunnel's port: her own page, signed in."""
         return (ws.headers.get("host", "").lower() == self.hostname
                 and ws.headers.get("origin") == self.origin
-                and self.valid(ws.cookies.get(COOKIE)))
+                and (self.valid(ws.cookies.get(COOKIE)) or self.vouched(ws.headers)))
 
     def _cookie(self, response, token, age):
         response.set_cookie(COOKIE, token, max_age=age, path="/", secure=True, httponly=True, samesite="strict")
@@ -200,7 +223,7 @@ class Gate:
         if request.headers.get("host", "").lower() != self.hostname or (origin is not None and origin != self.origin):
             return JSONResponse({"error": "forbidden"}, status_code=403, headers=HEADERS)
         path, method = request.url.path, request.method
-        signed_in = self.valid(request.cookies.get(COOKIE))
+        signed_in = self.valid(request.cookies.get(COOKIE)) or self.vouched(request.headers)
         if path == "/login" and method in ("GET", "HEAD"):
             if signed_in:
                 return RedirectResponse("/", status_code=303, headers=HEADERS)
@@ -231,9 +254,11 @@ class Gate:
         return self.origin + "/auth/github/callback"
 
     def login_page(self):
-        """login.html with the GitHub button, or with the note that sign-in is not set up."""
+        """login.html with the GitHub button, or with the note that sign-in is not set up;
+        the spherein.space link whenever there is an account to let in."""
         page = self.page.read_text(encoding="utf-8")
-        for block, keep in (("github", self.github_ready), ("off", not self.github_ready)):
+        for block, keep in (("github", self.github_ready), ("off", not self.github_ready),
+                            ("sphere", bool(self.github_users))):
             if not keep:
                 start, end = page.find(f"<!-- {block} -->"), page.find(f"<!-- /{block} -->")
                 if start >= 0 and end > start:
@@ -245,14 +270,25 @@ class Gate:
 
     def _github_start(self, request):
         """Off to GitHub, with a fresh state kept here and in this browser."""
-        if self.throttled(self._address(request)):
+        address = self._address(request)
+        if self.throttled(address):
             return self._github_problem("Too many failed sign-ins from here. Wait ten minutes.", status=429)
         now = time.time()
         self.github_states = {k: v for k, v in self.github_states.items() if v > now}
+        self.github_from = {k: a for k, a in self.github_from.items() if k in self.github_states}
+        mine = [k for k, a in self.github_from.items() if a == address]
+        while len(mine) >= GITHUB_PENDING_PER_ADDRESS:   # an address only ever pushes out its own
+            oldest = min(mine, key=self.github_states.get)
+            mine.remove(oldest)
+            self.github_states.pop(oldest, None)
+            self.github_from.pop(oldest, None)
         while len(self.github_states) >= GITHUB_PENDING:
-            self.github_states.pop(min(self.github_states, key=self.github_states.get))
+            oldest = min(self.github_states, key=self.github_states.get)
+            self.github_states.pop(oldest)
+            self.github_from.pop(oldest, None)
         state = secrets.token_urlsafe(32)
         self.github_states[_hash(state)] = now + GITHUB_MINUTES * 60
+        self.github_from[_hash(state)] = address
         query = urlencode({"client_id": self.github_id, "redirect_uri": self.github_callback,
                            "state": state, "allow_signup": "false"})
         response = RedirectResponse(f"{GITHUB_AUTHORIZE}?{query}", status_code=303, headers=HEADERS)
@@ -267,9 +303,14 @@ class Gate:
             return self._github_problem("Too many failed sign-ins from here. Wait ten minutes.", status=429)
         state, cookie = query.get("state") or "", request.cookies.get(GITHUB_COOKIE) or ""
         lapses = self.github_states.pop(_hash(state), None) if state else None   # a state works once
+        self.github_from.pop(_hash(state), None)
         stamp = time.strftime("%H:%M:%S")
         if not (state and cookie and hmac.compare_digest(state, cookie) and lapses and lapses > time.time()):
-            self.wrong.append((time.time(), address))
+            # Counted only when this browser did start a sign-in: any web page can
+            # make the owner's browser fetch this address (an <img>), but it cannot
+            # send the Lax cookie along, so it cannot lock him out by failing.
+            if cookie:
+                self.wrong.append((time.time(), address))
             print(stamp, f"[weblogin] GitHub sign-in with an unknown or lapsed state from {address}", flush=True)
             return self._github_problem("This sign-in was not started in this browser, or took longer than ten minutes.")
         code = query.get("code") or ""

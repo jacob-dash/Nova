@@ -1,5 +1,4 @@
 """Headless DOM checks for the panel, drafts, controls and narrow windows."""
-import json
 import re
 import unittest
 from pathlib import Path

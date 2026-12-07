@@ -47,14 +47,17 @@ of project configuration. Do not commit key files.
 | Shodan InternetDB | None | Public IP observations: ports, hostnames, CPEs and vulnerability references; Nova does no host scanning |
 | Shodan | `SHODAN_API_KEY` or `shodan_key_file` | Public IP: stored open ports, service banners, TLS names and CVE guesses from Shodan's own scans. Domain: passive DNS records (one query credit each). Nova never scans |
 | Intelligence X | `INTELX_API_KEY` or `intelx_key_file`; `intelx_api_url` is `https://free.intelx.io` (free key) or `https://2.intelx.io` (paid) | Searches leak, paste, darknet and web archives for an email, domain, IP or URL and returns record names, dates, buckets and report links only. Leaked files are never downloaded or previewed |
-| Have I Been Pwned | `HIBP_API_KEY` or `hibp_key_file`, with a suitable subscription | Verified breach metadata for a supplied email address; no breach contents/passwords |
-| SpiderFoot | `spiderfoot_script` and optional `spiderfoot_python` | Run an existing local installation using an explicit passive module allowlist |
+| XposedOrNot | None | Free breach check for an email address: breach names, dates and exposed data types; no breach contents/passwords. The default for email |
+| Have I Been Pwned | `HIBP_API_KEY` or `hibp_key_file`, with a suitable subscription | Optional paid alternative to XposedOrNot (provider `hibp`) |
+| SpiderFoot | None: `setup.ps1` installs it in `%LOCALAPPDATA%\waifu\spiderfoot` | Runs the local install with an explicit passive module allowlist (crt.sh and whois by default) |
 | Wayback Machine | None | List, read and compare archived captures |
 | GLEIF | None | Legal entity name, LEI and mapped company registration lookups |
-| OpenCorporates | `OPENCORPORATES_API_KEY` or `opencorporates_key_file` | Company search and exact jurisdiction/registration number lookup |
-| TinEye | `TINEYE_API_KEY` or `tineye_key_file` | Automated reverse image search with paid search credits |
+| SEC EDGAR | None | US SEC filers by name, ticker or CIK: identity, industry, state of incorporation, former names and the latest filings |
+| OpenCorporates | `OPENCORPORATES_API_KEY` or `opencorporates_key_file` | Optional paid company search and exact jurisdiction/registration number lookup |
+| TinEye | `TINEYE_API_KEY` or `tineye_key_file` | Automated reverse image search with paid search credits; used first when set |
+| SauceNAO | `SAUCENAO_API_KEY` or `saucenao.key` (free, 100 searches a day) | Reverse image search for anime, manga and art; used when TinEye has no key. Explicit results are hidden |
 
-HIBP checks transmit the supplied email address. Conversational checks ask
+XposedOrNot and HIBP checks transmit the supplied email address. Conversational checks ask
 explicitly even when auto-approve is on. Creating a HIBP watch authorizes its
 recurring checks; pause it to stop them. UI forms and Discord `!breaches` name
 this disclosure before the action. Intelligence X searches likewise send the
@@ -63,20 +66,22 @@ when ports, products, names or CVE guesses change, not when Shodan merely
 rescans. Service licensing and quotas still apply;
 VirusTotal's public API has noncommercial-use restrictions.
 
-Install SpiderFoot separately following its upstream instructions, then set:
+`setup.ps1` clones SpiderFoot into `%LOCALAPPDATA%\waifu\spiderfoot` with its
+own venv (`spiderfoot-venv`), and Nova finds it there with no config. Its
+`lxml<5` pin has no Python 3.13 wheel, so setup relaxes that one pin to lxml 5.
+To use another install, set `spiderfoot_script` and `spiderfoot_python`.
+`spiderfoot_modules` picks the modules (default `["sfp_crt", "sfp_whois"]`):
 
 ```json
-{
-  "spiderfoot_script": "C:\\Tools\\spiderfoot\\sf.py",
-  "spiderfoot_python": "C:\\Tools\\spiderfoot\\.venv\\Scripts\\python.exe",
-  "spiderfoot_modules": ["sfp_crt", "sfp_whois"]
-}
+{ "spiderfoot_modules": ["sfp_crt", "sfp_whois", "sfp_shodan", "sfp_virustotal"] }
 ```
 
 The allowed module names are `sfp_crt`, `sfp_whois`, `sfp_shodan` and
-`sfp_virustotal`. Source-specific SpiderFoot API credentials belong in its own
-configuration. Runs are limited to domains/public IPs, 180 seconds and 2 MB of
-returned output. Nova does not install or start a SpiderFoot web server.
+`sfp_virustotal`. The last two need API keys in SpiderFoot's own settings
+database (`~\.spiderfoot\spiderfoot.db`, option `api_key` of each module), not
+Nova's key files, and they spend the same quotas as Nova's own Shodan and
+VirusTotal lookups. Runs are limited to domains/public IPs, 180 seconds and 2 MB
+of returned output. Nova does not start a SpiderFoot web server.
 
 ## Page, company and image research
 
@@ -108,15 +113,17 @@ save a current excerpt, or `wayback` to save a list of recent captures.
 `lookup_company_registry` defaults to GLEIF for names and LEIs. For an exact
 registration number, give both the number and a jurisdiction such as `us_de`.
 Nova uses OpenCorporates when its key is configured and otherwise searches
-GLEIF's OpenCorporates cross-references for LEI-covered entities. Select either
-provider explicitly when needed. GLEIF distinguishes a company's status from
+GLEIF's OpenCorporates cross-references for LEI-covered entities. For US public
+companies, funds and other SEC filers, use provider `edgar` with a name, ticker
+or CIK. Select a provider explicitly when needed. GLEIF distinguishes a company's status from
 the status of its LEI.
 
 Ask for reverse image search in the same Nova message as an attachment, or
 provide a direct public image URL or local image path. `reverse_image_search`
-asks for approval before sending a resized, metadata-free copy to TinEye. The
-tool returns indexed pages and crawl dates when present. TinEye and Google Lens
-manual search links are available without an API key.
+asks for approval before sending a resized, metadata-free copy to TinEye when
+its key is set, otherwise to SauceNAO (best for anime, manga and art). TinEye
+returns indexed pages and crawl dates; SauceNAO returns source posts with a
+similarity percent. TinEye, Google Lens and SauceNAO manual links need no key.
 
 ## Jobs and watches
 
@@ -195,12 +202,13 @@ the owner's DM. Use `!investigations` to find an investigation ID.
   and makes it due as soon as Nova's worker can run it.
 - `!company NAME [--jurisdiction US-DE]`, `!company --lei LEI`, or
   `!company --number NUMBER --jurisdiction us_de`. Add
-  `--provider opencorporates` for a keyed search and `--case ID` to save.
+  `--provider edgar` for US SEC filers (name, ticker or CIK) and `--case ID` to save.
 - `!reverse` returns manual search links. Use `!reverse --submit IMAGE_URL`
-  or attach one image to `!reverse --submit` to authorize a TinEye upload.
+  or attach one image to `!reverse --submit` to authorize an upload (TinEye
+  with its key, otherwise SauceNAO; `--provider saucenao|tineye` picks one).
   Add `--case ID` to save any matches.
 - `!exposure PUBLIC_IP`: InternetDB observations.
-- `!breaches EMAIL`: HIBP check; DM only, sends the address to HIBP.
+- `!breaches EMAIL`: XposedOrNot breach check; DM only, sends the address to XposedOrNot.
 - `!investigations`: saved investigation ids/titles; DM only.
 - `!research QUERY`: search saved findings; DM only.
 - `!researchjob [ID]`: research job status; DM only.

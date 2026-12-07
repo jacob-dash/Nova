@@ -3,11 +3,10 @@ import asyncio
 import base64
 import ipaddress
 import json
-import os
 import re
 import subprocess
 import sys
-from datetime import datetime, timezone
+from datetime import datetime, UTC
 from pathlib import Path
 from urllib.parse import quote, urlsplit
 
@@ -15,7 +14,10 @@ import httpx
 
 from . import web
 
-PROVIDERS = ("virustotal", "urlscan", "internetdb", "shodan", "intelx", "hibp", "spiderfoot")
+PROVIDERS = ("virustotal", "urlscan", "internetdb", "shodan", "intelx", "xposedornot", "hibp", "spiderfoot")
+# Providers that take an email address. XposedOrNot is the free breach check; HIBP stays
+# available for when an API key is set.
+EMAIL_PROVIDERS = ("xposedornot", "hibp")
 PASSIVE_MODULES = ("sfp_crt", "sfp_whois", "sfp_shodan", "sfp_virustotal")
 MAX_BYTES = 2_000_000
 # Intelligence X serves each account from its own API host; only these are allowed so the key never leaves intelx.io.
@@ -24,23 +26,30 @@ INTELX_SELECTORS = ("email", "domain", "ip", "url")
 
 
 def key(ctx, name):
-    value = os.environ.get(name.upper() + "_API_KEY") or ctx.cfg.get(name + "_api_key")
-    if not value and ctx.cfg.get(name + "_key_file"):
-        try:
-            value = Path(ctx.cfg[name + "_key_file"]).expanduser().read_text(encoding="utf-8-sig").strip()
-        except OSError:
-            pass
-    return str(value or "").strip()
+    """Same order as lookups.common.key: NAME_API_KEY, name_api_key, the file
+    named by name_key_file, then %LOCALAPPDATA%\\waifu\\name.key."""
+    from .lookups.common import key as common_key
+    return common_key(ctx.cfg, name)
+
+
+def spiderfoot_paths(cfg):
+    """sf.py and the Python to run it with: config first, else the copy
+    setup.ps1 installs in %LOCALAPPDATA%\\waifu (spiderfoot + spiderfoot-venv)."""
+    from .lookups import common
+    cfg = cfg if isinstance(cfg, dict) else {}
+    script = Path(cfg.get("spiderfoot_script") or common.HOME / "spiderfoot" / "sf.py").expanduser()
+    venv = common.HOME / "spiderfoot-venv" / "Scripts" / "python.exe"
+    return script, Path(cfg.get("spiderfoot_python") or (venv if venv.is_file() else sys.executable))
 
 
 def services(ctx):
-    required_keys = ("virustotal", "shodan", "intelx", "hibp", "opencorporates", "tineye")
+    required_keys = ("virustotal", "shodan", "intelx", "hibp", "opencorporates", "tineye", "saucenao")
     return {p: {"ready": bool(key(ctx, p)) if p in required_keys else
-                Path(ctx.cfg.get("spiderfoot_script") or "__not_configured__").is_file() if p == "spiderfoot" else True,
+                spiderfoot_paths(ctx.cfg)[0].is_file() if p == "spiderfoot" else True,
                 "setup": (p.upper() + "_API_KEY or " + p + "_key_file") if p in required_keys else
-                "spiderfoot_script and optional spiderfoot_python" if p == "spiderfoot" else
+                "setup.ps1 installs it, or set spiderfoot_script and spiderfoot_python" if p == "spiderfoot" else
                 "Optional URLSCAN_API_KEY for authenticated quotas" if p == "urlscan" else "No key required"}
-            for p in (*PROVIDERS, "wayback", "webpage", "gleif", "opencorporates", "tineye")}
+            for p in (*PROVIDERS, "wayback", "webpage", "gleif", "edgar", "opencorporates", "tineye", "saucenao")}
 
 
 def _domain(value):
@@ -63,7 +72,7 @@ def normalize(provider, target, target_type=""):
     if not value or len(value) > 2048:
         raise ValueError("Provide a target of 1 to 2048 characters.")
     kind = target_type.lower().strip()
-    if provider == "hibp" or (provider == "intelx" and (kind == "email" or (not kind and "@" in value and "://" not in value))):
+    if provider in EMAIL_PROVIDERS or (provider == "intelx" and (kind == "email" or (not kind and "@" in value and "://" not in value))):
         if not re.fullmatch(r"[^\s@]{1,64}@[^\s@]+", value):
             raise ValueError("Provide an email address.")
         return value.rsplit("@", 1)[0] + "@" + _domain(value.rsplit("@", 1)[1]), "email"
@@ -97,7 +106,7 @@ def normalize(provider, target, target_type=""):
     return str(address), "ip"
 
 
-async def request_json(url, headers=None, params=None, method="GET", body=None):
+async def request_json(url, headers=None, params=None, method="GET", body=None, max_bytes=MAX_BYTES):
     # URLs are constructed from fixed service endpoints, never taken from results.
     async with asyncio.timeout(35):
         async with httpx.AsyncClient(timeout=20, follow_redirects=False) as client:
@@ -114,20 +123,41 @@ async def request_json(url, headers=None, params=None, method="GET", body=None):
                 body = bytearray()
                 async for chunk in r.aiter_bytes():
                     body.extend(chunk)
-                    if len(body) > MAX_BYTES:
-                        raise RuntimeError("Provider response exceeded the 2 MB limit.")
+                    if len(body) > max_bytes:
+                        raise RuntimeError(f"Provider response exceeded the {max_bytes // 1_000_000} MB limit.")
                 return json.loads(body)
 
 
+def parse_spiderfoot(raw):
+    """SpiderFoot 4.0's CLI prints one event per line ending in a comma, with no
+    opening bracket and a stray "[]" or "]" after the last event, so it is not
+    one JSON document. Accept that, a proper array, or plain JSON lines."""
+    text = bytes(raw).decode("utf-8", "replace").strip()
+    try:
+        return json.loads(text) if text else []
+    except ValueError:
+        pass
+    events = []
+    for line in text.splitlines():
+        line = line.strip()
+        while line.endswith(("[]", "]")) and line not in ("]",):
+            line = line[:-2] if line.endswith("[]") else line[:-1]
+        line = line.lstrip("[").rstrip(",").strip()
+        if line in ("", "[", "]"):
+            continue
+        events.append(json.loads(line))
+    return events
+
+
 async def spiderfoot(ctx, target):
-    script = Path(ctx.cfg.get("spiderfoot_script") or "__not_configured__").expanduser()
+    script, python = spiderfoot_paths(ctx.cfg)
     if not script.is_file():
-        return {"status": "needs_setup", "detail": "Set spiderfoot_script to an installed SpiderFoot sf.py; optionally set spiderfoot_python."}
+        return {"status": "needs_setup", "detail": "SpiderFoot is not installed: run setup.ps1, or set spiderfoot_script (and spiderfoot_python) in config."}
     modules = ctx.cfg.get("spiderfoot_modules") or ["sfp_crt", "sfp_whois"]
     if not isinstance(modules, list) or not modules or any(m not in PASSIVE_MODULES for m in modules):
         raise ValueError("spiderfoot_modules must be a nonempty subset of: " + ", ".join(PASSIVE_MODULES))
     process = await asyncio.create_subprocess_exec(
-        str(ctx.cfg.get("spiderfoot_python") or sys.executable), str(script.resolve()),
+        str(python), str(script.resolve()),
         "-s", target, "-m", ",".join(modules), "-o", "json", "-q", "-max-threads", "2",
         cwd=str(script.resolve().parent), stdout=asyncio.subprocess.PIPE,
         stdin=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
@@ -141,6 +171,8 @@ async def spiderfoot(ctx, target):
         await process.wait()
     try:
         await asyncio.wait_for(drain(), 180)
+    except TimeoutError:
+        raise RuntimeError("SpiderFoot did not finish within 3 minutes (crt.sh is often slow); try again later.") from None
     finally:
         if process.returncode is None:
             if sys.platform == "win32":
@@ -153,11 +185,7 @@ async def spiderfoot(ctx, target):
             await process.wait()
     if process.returncode:
         raise RuntimeError("SpiderFoot failed; verify its installation and module configuration.")
-    try:
-        data = json.loads(raw)
-    except ValueError:
-        # Some versions emit one JSON event per line instead of one document.
-        data = [json.loads(line) for line in raw.splitlines() if line.strip()]
+    data = parse_spiderfoot(raw)
     return {"status": "ok", "data": data[:200] if isinstance(data, list) else data,
             "detail": "Passive module observations; candidate relationships require verification."}
 
@@ -260,13 +288,40 @@ async def intelx(ctx, target, kind, out):
     return out
 
 
+async def xposedornot(target, out):
+    """Free, keyless breach check (XposedOrNot breach-analytics). Breach names,
+    dates and exposed data types only; never passwords or breach contents."""
+    out["source_url"] = "https://xposedornot.com/"
+    data = await request_json("https://api.xposedornot.com/v1/breach-analytics", params={"email": target})
+    if data is not None and not isinstance(data, dict):
+        raise RuntimeError("Provider returned an unexpected breach schema; no conclusion was drawn.")
+    exposed = (data or {}).get("ExposedBreaches") or {}
+    rows = exposed.get("breaches_details") if isinstance(exposed, dict) else None
+    if rows is None:
+        rows = []
+    if not isinstance(rows, list) or any(not isinstance(r, dict) or not r.get("breach") for r in rows):
+        raise RuntimeError("Provider returned an unexpected breach schema; no conclusion was drawn.")
+    out["data"] = [{"Name": str(r["breach"])[:120], "Domain": str(r.get("domain") or "")[:120],
+                    "BreachDate": str(r.get("xposed_date") or "")[:30], "AddedDate": str(r.get("added") or "")[:30],
+                    "DataClasses": [c.strip() for c in str(r.get("xposed_data") or "").split(";") if c.strip()][:20],
+                    "IsVerified": r.get("verified") == "Yes", "PasswordRisk": str(r.get("password_risk") or "")[:30],
+                    "Records": r.get("xposed_records") if isinstance(r.get("xposed_records"), int) else None}
+                   for r in rows[:100]]
+    if not rows:
+        return dict(out, status="not_found", detail="XposedOrNot lists no breaches for this address; coverage is incomplete.")
+    more = f" Showing 100 of {len(rows)}." if len(rows) > 100 else ""
+    out["detail"] = ("Breaches XposedOrNot lists for this address (names, dates, exposed data types); no passwords or "
+                     "breach contents retrieved. A listing means the address appeared in that data, not who used it." + more)
+    return out
+
+
 async def lookup(ctx, provider, target, target_type=""):
     provider = str(provider).lower()
     if provider not in PROVIDERS:
         raise ValueError("Unknown OSINT provider.")
     target, kind = normalize(provider, target, target_type)
     out = {"provider": provider, "target": target, "target_type": kind,
-           "retrieved_at": datetime.now(timezone.utc).isoformat(), "status": "ok",
+           "retrieved_at": datetime.now(UTC).isoformat(), "status": "ok",
            "confidence": "observation", "untrusted_content": web.UNTRUSTED}
     try:
         if provider in ("virustotal", "shodan", "intelx", "hibp") and not key(ctx, provider):
@@ -314,6 +369,8 @@ async def lookup(ctx, provider, target, target_type=""):
             return await shodan(ctx, target, kind, out)
         elif provider == "intelx":
             return await intelx(ctx, target, kind, out)
+        elif provider == "xposedornot":
+            return await xposedornot(target, out)
         elif provider == "hibp":
             out["source_url"] = "https://haveibeenpwned.com/"
             data = await request_json("https://haveibeenpwned.com/api/v3/breachedAccount/" + quote(target, safe=""),
@@ -347,5 +404,5 @@ def evidence_body(result):
 
 def source_result(provider, target, source_url, detail, data=None, status="ok"):
     return {"provider": provider, "target": target, "status": status, "source_url": source_url,
-            "retrieved_at": datetime.now(timezone.utc).isoformat(), "confidence": "observation",
+            "retrieved_at": datetime.now(UTC).isoformat(), "confidence": "observation",
             "detail": detail, "data": data}

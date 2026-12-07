@@ -51,7 +51,7 @@ pub fn pieces(text: &str, room: usize) -> Vec<String> {
         }
         let most = room.saturating_sub(4).max(1); // leaves room to close a code block
         let head = &body[..prefix_u16(&body, most)];
-        let small = |cut: Option<usize>| cut.map_or(true, |c| u16len(&head[..c]) * 2 < most);
+        let small = |cut: Option<usize>| cut.is_none_or(|c| u16len(&head[..c]) * 2 < most);
         let mut cut = head.rfind("\n\n");
         if small(cut) {
             cut = cut.max(head.rfind('\n'));
@@ -168,7 +168,6 @@ const COMMANDS: &[(&str, &str)] = &[
     ("github", "github"), ("ghemails", "github"),
     ("emails", "emails"), ("emailinfo", "emailinfo"),
     ("identity", "identity"), ("harvest", "harvest"), ("theharvester", "harvest"),
-    ("osint", "osint"), ("osintindustries", "osint"),
     ("vt", "vt"), ("virustotal", "vt"), ("urlscan", "urlscan"), ("exposure", "exposure"), ("breaches", "breaches"),
     ("investigations", "investigations"), ("research", "research"), ("researchjob", "researchjob"), ("briefing", "briefing"),
     ("wayback", "wayback"), ("pagecapture", "pagecapture"), ("pagewatch", "pagewatch"), ("company", "company"),
@@ -179,6 +178,7 @@ const COMMANDS: &[(&str, &str)] = &[
     // app/lookups (the registry in app/lookups/__init__.py lists these too)
     ("oracle", "oracle"), ("guided", "oracle"),
     ("accounts", "accounts"), ("emailaccounts", "accounts"), ("holehe", "accounts"),
+    ("blackbird", "blackbird"), ("bb", "blackbird"),
     ("gravatar", "gravatar"),
     ("infostealer", "infostealer"), ("stealer", "infostealer"),
     ("discorduser", "discorduser"), ("duser", "discorduser"), ("snowflake", "discorduser"),
@@ -198,8 +198,12 @@ const COMMANDS: &[(&str, &str)] = &[
     ("wakeup", "wakeup"), ("wakemeup", "wakeup"), ("alarm", "wakeup"),
     ("image", "image"), ("img", "image"), ("draw", "image"), ("imagine", "image"),
     ("brief", "brief"), ("morning", "brief"),
+    ("claude-usage", "claudeusage"), ("claudeusage", "claudeusage"), ("limits", "claudeusage"),
+    ("keys", "keys"), ("apikeys", "keys"),
     ("weblogin", "weblogin"),
-    ("onlinehytale", "onlinehytale"), ("seenhytale", "seenhytale"), ("joindatehytale", "joindatehytale"), ("playtimehytale", "playtimehytale"), ("statshytale", "statshytale"),
+    ("onlinehytale", "onlinehytale"), ("seenhytale", "seenhytale"), ("joindatehytale", "joindatehytale"), ("playtimehytale", "playtimehytale"), ("statshytale", "statshytale"), ("tpshytale", "tpshytale"),
+    ("onlinemc", "onlinemc"), ("seenmc", "seenmc"), ("joindatemc", "joindatemc"), ("playtimemc", "playtimemc"), ("statsmc", "statsmc"), ("wisdommc", "wisdommc"),
+    ("tpsmc", "tpsmc"), ("tpsminecraft", "tpsmc"),
 ];
 
 fn canonical(word: &str) -> Option<&'static str> {
@@ -209,11 +213,11 @@ fn canonical(word: &str) -> Option<&'static str> {
 pub const SOURCE_LOOKUPS: &[&str] = &["wayback", "pagecapture", "pagewatch", "company", "reverse"];
 /// app/lookups: lookup.py gets everything written as one argument and checks it.
 pub const REGISTRY_LOOKUPS: &[&str] = &[
-    "oracle", "accounts", "gravatar", "infostealer", "discorduser", "steam", "wallet", "vin", "techstack", "mstenant",
+    "oracle", "accounts", "blackbird", "gravatar", "infostealer", "discorduser", "steam", "wallet", "vin", "techstack", "mstenant",
     "ipreputation", "urlsafety", "transcript", "report",
 ];
 /// Of those, the ones about a person or a case: DM only, arguments not logged.
-const REGISTRY_PRIVATE: &[&str] = &["oracle", "accounts", "gravatar", "infostealer", "report"];
+const REGISTRY_PRIVATE: &[&str] = &["oracle", "accounts", "blackbird", "gravatar", "infostealer", "report"];
 const OPERATIONS: &[&str] = &[
     "privateurl", "expandproxy", "dnssec", "dorks", "discordsearch", "discordarchive", "risks", "kev", "signals",
     "canaries", "workbench", "ops",
@@ -228,6 +232,14 @@ const HELP_GROUPS: &[(&str, &[(&str, &str)])] = &[
         ("joindatehytale", "`!joindatehytale NAME` - when a player was first seen"),
         ("playtimehytale", "`!playtimehytale NAME` - a player's play time"),
         ("statshytale", "`!statshytale NAME` - a player's stats"),
+        ("tpshytale", "`!tpshytale` - the Hytale server's ticks a second"),
+        ("onlinemc", "`!onlinemc` - who is online on the Minecraft server"),
+        ("seenmc", "`!seenmc NAME` - when a Minecraft player was last seen"),
+        ("joindatemc", "`!joindatemc NAME` - when a Minecraft player was first seen"),
+        ("playtimemc", "`!playtimemc NAME` - a Minecraft player's play time"),
+        ("statsmc", "`!statsmc NAME` - a Minecraft player's stats"),
+        ("wisdommc", "`!wisdommc NAME` - something a Minecraft player once said"),
+        ("tpsmc", "`!tpsmc` (or `!tpsminecraft`) - the Minecraft server's ticks a second"),
     ]),
     ("Operations workbench (DM only)", &[
         ("privateurl", "`!privateurl URL` - local URL inspection; no target contact"),
@@ -247,7 +259,7 @@ const HELP_GROUPS: &[(&str, &[(&str, &str)])] = &[
         ("vt", "`!vt DOMAIN|IP|URL|HASH` - existing VirusTotal report"),
         ("urlscan", "`!urlscan DOMAIN|IP|URL` - existing website scans"),
         ("exposure", "`!exposure PUBLIC_IP` - Shodan InternetDB observations"),
-        ("breaches", "`!breaches EMAIL` - Have I Been Pwned check (DM only; sends the address to HIBP)"),
+        ("breaches", "`!breaches EMAIL` - known data breaches for an email (XposedOrNot, free; DM only; sends the address to XposedOrNot)"),
         ("investigations", "`!investigations` - saved investigations (DM only)"),
         ("research", "`!research QUERY` - search saved findings (DM only)"),
         ("researchjob", "`!researchjob [ID]` - saved research job status (DM only)"),
@@ -258,7 +270,7 @@ const HELP_GROUPS: &[(&str, &[(&str, &str)])] = &[
         ("pagecapture", "`!pagecapture URL [--selector CSS] [--case ID]` - readable page text"),
         ("pagewatch", "`!pagewatch` - webpage watches; `!pagewatch --help` for create and change history"),
         ("company", "`!company NAME` - company registry; `!company --help` for exact lookups"),
-        ("reverse", "`!reverse` - manual search links; `!reverse --submit [IMAGE_URL]` or attach one image to search TinEye (paid credits)"),
+        ("reverse", "`!reverse` - manual search links; `!reverse --submit [IMAGE_URL]` or attach one image to search SauceNAO (anime, manga, art) or TinEye"),
     ]),
     ("People and telephone search", &[
         ("people", "`!people NAME [--source idcrawl|registryfinder|findmypast]` - indexed public matches; `!people --help`"),
@@ -276,6 +288,8 @@ const HELP_GROUPS: &[(&str, &[(&str, &str)])] = &[
     ]),
     ("Lookups", &[
         ("brief", "`!brief` - your morning brief: coding agents since last time, today, weather, mail, news, markets (DM only)"),
+        ("claudeusage", "`!claude-usage` - how much of your Claude subscription's 5-hour and weekly limits is used and left, and when each resets (also `!limits`, DM only)"),
+        ("keys", "`!keys [check]` - which API keys in your apps still work, from NetGuard's checks; `check` tries them all again now. I also tell you when one stops working (DM only)"),
         ("market", "`!market [TICKER] [RANGE]` - the Market Wall, or one ticker. Ranges: 5D 1M 3M 6M 1Y 2Y 5Y 10Y MAX"),
         ("calendar", "`!calendar [tomorrow|week|DAYS]` - your calendar, today unless you say"),
         ("news", "`!news [WORDS]` - the biggest stories on NewsMap, or the ones that mention WORDS"),
@@ -296,11 +310,11 @@ const HELP_GROUPS: &[(&str, &[(&str, &str)])] = &[
         ("emailinfo", "`!emailinfo EMAIL_OR_DOMAIN` - MX, SPF and DMARC; does not verify a mailbox"),
         ("identity", "`!identity GITHUB_USER` - public linked accounts and GPG key identities"),
         ("harvest", "`!harvest DOMAIN [crtsh,certspotter]` - optional local theHarvester; passive sources only"),
-        ("osint", "`!osint TYPE QUERY` - OSINT Industries API (paid credits, key required, DM only); TYPE: email, phone, username, name, wallet"),
     ]),
     ("OSINT lookups", &[
         ("oracle", "`!oracle TEXT` - paste notes or several clues; I pick out every identifier, run the lookups that fit and give one sourced brief (DM only)"),
         ("accounts", "`!accounts EMAIL` - which sites have an account registered to EMAIL (holehe; asks each site's sign-up or reset check, DM only)"),
+        ("blackbird", "`!blackbird EMAIL|USERNAME` - which sites have an account for an email or username (Blackbird; usernames use the WhatsMyName list, DM only)"),
         ("gravatar", "`!gravatar EMAIL` - the public Gravatar profile tied to EMAIL: name, avatar, bio, linked accounts (DM only)"),
         ("infostealer", "`!infostealer EMAIL|DOMAIN|USERNAME` - is it in infostealer logs: counts and dates, never credentials (Hudson Rock, DM only)"),
         ("discorduser", "`!discorduser ID` - a Discord account from its numeric ID: creation date, name, avatar, banner, badges, bot or not"),
@@ -309,7 +323,7 @@ const HELP_GROUPS: &[(&str, &[(&str, &str)])] = &[
         ("vin", "`!vin VIN` - decode a 17-character vehicle number: make, model, year, plant, specs, open recalls (NHTSA)"),
         ("techstack", "`!techstack DOMAIN|URL` - TLS certificate, security headers, server and framework hints, robots.txt and sitemap paths"),
         ("mstenant", "`!mstenant DOMAIN` - does the domain use Microsoft 365 / Entra: tenant ID, region, managed or federated sign-in"),
-        ("ipreputation", "`!ipreputation ADDRESS` - abuse reports and scanner tags for one public IP (GreyNoise, InternetDB, AbuseIPDB with a key)"),
+        ("ipreputation", "`!ipreputation ADDRESS` - abuse reports and scanner tags for one public IP (SANS ISC DShield, InternetDB, AbuseIPDB with a key)"),
         ("urlsafety", "`!urlsafety URL` - is it on malware or phishing blocklists (URLhaus, OpenPhish, Safe Browsing with a key); never visits it"),
         ("transcript", "`!transcript URL [LANG]` - the text of a public YouTube video's captions"),
         ("report", "`!report INVESTIGATION_ID` - one investigation as a clean shareable HTML page (and PDF when Edge is there); `!report` lists them (DM only)"),
@@ -357,7 +371,8 @@ pub fn help_text(calls: bool) -> String {
     out.join("\n")
 }
 
-re!(COMMAND, Regex, r"(?is)^!([a-z]+)(?:\s+(.*))?$");
+// A command word may be hyphenated (!claude-usage).
+re!(COMMAND, Regex, r"(?is)^!([a-z]+(?:-[a-z]+)*)(?:\s+(.*))?$");
 
 /// (name, rest) when text is one of the commands above, else None.
 pub fn command_in(text: &str) -> Option<(&'static str, String)> {
@@ -372,13 +387,13 @@ pub fn private_lookup(name: &str, rest: &str) -> bool {
         || name == "expand"
         || OPERATIONS.contains(&name)
         || REGISTRY_PRIVATE.contains(&name)
-        || ["wifi", "webcam", "metadata", "osint", "breaches", "investigations", "research", "researchjob", "briefing", "brief", "weblogin"].contains(&name)
+        || ["wifi", "webcam", "metadata", "breaches", "investigations", "research", "researchjob", "briefing", "brief", "claudeusage", "weblogin", "keys", "calendar", "reminders", "unremind"].contains(&name)
         || (name == "ip" && rest.trim().is_empty())
 }
 
 /// Commands whose arguments are left out of the log.
 pub fn quiet_in_log(name: &str) -> bool {
-    ["osint", "breaches", "research", "ops", "privateurl", "expandproxy", "discordsearch", "discordarchive", "workbench", "canaries", "wayback", "pagecapture", "pagewatch", "company", "reverse"].contains(&name)
+    ["breaches", "research", "ops", "privateurl", "expandproxy", "discordsearch", "discordarchive", "workbench", "canaries", "wayback", "pagecapture", "pagewatch", "company", "reverse"].contains(&name)
         || REGISTRY_PRIVATE.contains(&name)
 }
 
@@ -388,8 +403,8 @@ pub fn lookup_seconds(what: &str) -> u64 {
         "sherlock" | "maigret" => 200,
         "harvest" => 175,
         "hosts" => 110,
-        "osint" | "report" => 90,
-        "oracle" => 170,
+        "report" => 90,
+        "oracle" | "blackbird" => 170,
         "accounts" => 150,
         "records" | "wayback" | "reverse" => 75,
         _ => 60,
@@ -444,6 +459,16 @@ pub fn lookup_words(name: &str, rest: &str) -> Result<Vec<String>, String> {
             _ => Err("Use `!weblogin` or `!weblogin off`.".into()),
         };
     }
+    if name == "claudeusage" {
+        return if rest.is_empty() { Ok(vec![]) } else { Err("Use `!claude-usage` without arguments.".into()) };
+    }
+    if name == "keys" {
+        return match rest.to_lowercase().as_str() {
+            "" => Ok(vec![]),
+            "check" => Ok(vec!["check".into()]),
+            _ => Err("Use `!keys` or `!keys check`.".into()),
+        };
+    }
     if ["investigations", "briefing", "brief"].contains(&name) {
         return if rest.is_empty() { Ok(vec![]) } else { Err(format!("Use `!{name}` without arguments.")) };
     }
@@ -463,13 +488,6 @@ pub fn lookup_words(name: &str, rest: &str) -> Result<Vec<String>, String> {
         }
         "harvest" => {
             if (1..=2).contains(&words.len()) { Ok(words) } else { Err("Use `!harvest example.com [crtsh,certspotter]`.".into()) }
-        }
-        "osint" => {
-            if words.len() >= 2 && u16len(rest) <= 230 {
-                Ok(vec![words[0].clone(), words[1..].join(" ")])
-            } else {
-                Err("Use `!osint email|phone|username|name|wallet QUERY` (paid credits, DM only).".into())
-            }
         }
         "metadata" => {
             let mut file = rest;
@@ -764,7 +782,7 @@ pub fn parse_daily(input: &str, now: f64, wake: bool) -> Result<Daily, String> {
 
 /// "every day at 10:00 AM" or "every weekday at 7:30 AM".
 pub fn daily_words(hour: u32, minute: u32, weekdays: bool) -> String {
-    let (h12, half) = (if hour % 12 == 0 { 12 } else { hour % 12 }, if hour < 12 { "AM" } else { "PM" });
+    let (h12, half) = (if hour.is_multiple_of(12) { 12 } else { hour % 12 }, if hour < 12 { "AM" } else { "PM" });
     format!("every {} at {h12}:{minute:02} {half}", if weekdays { "weekday" } else { "day" })
 }
 
@@ -817,6 +835,18 @@ mod tests {
         assert_eq!(command_in("!nonsense x"), None);
         assert_eq!(command_in("hello !help"), None);
         assert_eq!(command_in("!remind 20m a\nb"), Some(("remind", "20m a\nb".to_string())));
+        for written in ["!claude-usage", "!claudeusage", "!limits", "!Claude-Usage  "] {
+            assert_eq!(command_in(written.trim_end()), Some(("claudeusage", String::new())), "{written}");
+        }
+        for written in ["!claude-", "!-limits", "!claude--usage", "!claude-usages", "!help-me"] {
+            assert_eq!(command_in(written), None, "{written}");
+        }
+        assert_eq!(lookup_words("claudeusage", ""), Ok(vec![]));
+        assert_eq!(lookup_words("claudeusage", "now"), Err("Use `!claude-usage` without arguments.".into()));
+        assert!(private_lookup("claudeusage", "") && help_text(false).contains("`!claude-usage`"));
+        assert_eq!(command_in("!apikeys"), Some(("keys", String::new())));
+        assert_eq!(lookup_words("keys", "Check"), Ok(vec!["check".into()]));
+        assert!(lookup_words("keys", "now").is_err() && private_lookup("keys", "") && help_text(false).contains("`!keys [check]`"));
     }
 
     #[test]
@@ -848,6 +878,8 @@ mod tests {
         assert!(lookup_words("animeadd", "").unwrap_err().starts_with("Use it like `!animeadd"));
         assert!(lookup_words("animedel", "").unwrap_err().starts_with("Use `!animedel TITLE`"));
         assert!(!private_lookup("animeadd", "Frieren") && help_text(false).contains("`!animedel TITLE`"));
+        // The calendar and reminder texts are never posted in a server.
+        assert!(["calendar", "reminders", "unremind"].iter().all(|name| private_lookup(name, "")));
     }
 
     #[test]

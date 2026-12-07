@@ -19,7 +19,8 @@ class FakeModel:
 
 
 def make(idle_minutes):
-    return Voice({'whisper_model': 'stub', 'whisper_idle_minutes': idle_minutes})
+    # The CPU model is what is tested here; the graphics-card copy has its own tests.
+    return Voice({'whisper_model': 'stub', 'whisper_idle_minutes': idle_minutes, 'whisper_device': 'cpu'})
 
 
 class VoiceIdleTests(unittest.TestCase):

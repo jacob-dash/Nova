@@ -1,0 +1,18 @@
+# Tooling only: Nova is run from the folder (run.bat), not installed as a package.
+#
+#   %LOCALAPPDATA%\waifu\venv\Scripts\python.exe -m pip install -r requirements-dev.txt
+#   %LOCALAPPDATA%\waifu\venv\Scripts\python.exe -m ruff check
+#
+# tests\run_all.py runs the same check as its "lint" suite when ruff is installed.
+
+[tool.ruff]
+target-version = "py313"
+line-length = 140
+extend-exclude = ["art", "web", "data", "discord/target", "discord/node_modules"]
+
+[tool.ruff.lint]
+# Mistakes, not style: the files here are written in more than one hand, and
+# restyling them would bury real changes. F: names and imports that are wrong or
+# dead. E9, PLE: code that cannot run, and invisible characters in the source.
+# B: a few bugbear checks that have each found a real slip.
+select = ["F", "E9", "PLE", "B006", "B015", "B018", "B020"]

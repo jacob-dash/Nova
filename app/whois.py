@@ -13,7 +13,7 @@ import asyncio
 import ipaddress
 import json
 import re
-from datetime import datetime, timezone
+from datetime import datetime, UTC
 from urllib.parse import quote, urlsplit
 
 import httpx
@@ -111,7 +111,7 @@ def _when(record, action):
                 moment = datetime.fromisoformat(raw.replace("Z", "+00:00").replace("z", "+00:00"))
             except ValueError:
                 return None, raw
-            return (moment.replace(tzinfo=timezone.utc) if moment.tzinfo is None else moment.astimezone(timezone.utc)), raw
+            return (moment.replace(tzinfo=UTC) if moment.tzinfo is None else moment.astimezone(UTC)), raw
     return None, ""
 
 
@@ -216,7 +216,7 @@ def _listed(values, none):
 
 def render(domain, record, final, now=None):
     """The answer for one record, as lines of plain text, expiry first."""
-    now = now or datetime.now(timezone.utc)
+    now = now or datetime.now(UTC)
     registrar, abuse = _registrar(record)
     statuses = record.get("status") if isinstance(record.get("status"), list) else []
     lines = [

@@ -3,13 +3,14 @@ import asyncio
 import json
 import os
 import re
-from datetime import datetime, timezone
+from datetime import datetime, UTC
 from urllib.parse import urlencode, urljoin, urlsplit, urlunsplit
 
 import httpx
 
 from app import toolkit, web
-from plugins._record_sources import CATEGORIES, SOURCES, STATES, normalize_state, select_sources
+from app.lookups.common import key as _lookup_key
+from plugins._record_sources import SOURCES, STATES, normalize_state, select_sources
 
 NOTICE = (
     "Coverage is incomplete. An empty search is not proof that no record exists. "
@@ -42,7 +43,7 @@ def _options(args):
 
 
 def _envelope(**values):
-    return json.dumps({"retrieved_at": datetime.now(timezone.utc).isoformat(),
+    return json.dumps({"retrieved_at": datetime.now(UTC).isoformat(),
                        "untrusted_content": web.UNTRUSTED, "coverage_note": NOTICE,
                        **values}, ensure_ascii=False, indent=2)
 
@@ -237,7 +238,7 @@ async def search_public_records(args, ctx):
         category, state, county, selected = _options(args)
     except (ValueError, TypeError) as e:
         return _envelope(status="invalid_request", error=str(e))
-    token = os.environ.get("COURTLISTENER_API_TOKEN", "").strip()
+    token = os.environ.get("COURTLISTENER_API_TOKEN", "").strip() or _lookup_key(None, "courtlistener")
     try:
         async with asyncio.timeout(55):
             groups = await asyncio.gather(*(_one_source(s, query, state, county, token, limit) for s in selected))

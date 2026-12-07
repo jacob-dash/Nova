@@ -60,6 +60,9 @@ ctx gives a plugin what it needs from Nova:
                      PC, else the remote client's name ("Discord"). For a tool
                      whose result arrives later and has to find its way back
                      (see plugins/sherlock.py)
+    ctx.web          True when that call is for her page opened over the internet
+                     (the signed-in web port, see app/weblogin.py). For a tool that
+                     must only be used from the PC (see plugins/flights.py)
 
 @toolkit.background marks an async function(ctx) that runs for as long as Nova
 does, for plugins that watch for something (see plugins/reminders.py).
@@ -90,7 +93,7 @@ async def _nothing_to_stop():
 
 ctx = SimpleNamespace(
     cfg={}, data_dir=None, memory=None, powershell=None, say=_nobody_listening,
-    tell_page=_no_page, stop_all=_nothing_to_stop, last_heard=0.0, origin=None,
+    tell_page=_no_page, stop_all=_nothing_to_stop, last_heard=0.0, origin=None, web=False,
 )
 
 registry = {}     # tool name -> SimpleNamespace(spec, handler, approval, source)

@@ -45,6 +45,7 @@ macro_rules! log {
 mod bridge;
 mod discord;
 mod gamelink;
+mod keywatch;
 mod nova;
 mod text;
 
@@ -165,9 +166,10 @@ impl Cfg {
         self.set.get(key).map_or("", |v| v.as_str())
     }
 
-    /// A switch: on unless it says 0, false, no or off (fallback when unset).
+    /// A switch: on unless it says 0, false, no or off (fallback when unset
+    /// or blank, so a line like `DISCORD_ALLOW_OWNER_ACCOUNT=` stays off).
     pub fn on(&self, key: &str, fallback: bool) -> bool {
-        match self.set.get(key) {
+        match self.set.get(key).map(|v| v.trim()).filter(|v| !v.is_empty()) {
             Some(value) => !["0", "false", "no", "off"].contains(&value.to_lowercase().as_str()),
             None => fallback,
         }

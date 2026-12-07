@@ -1,7 +1,7 @@
 """Local metadata inspection; never uploads, executes, or edits the input."""
 import json
 import mimetypes
-from datetime import datetime, timezone
+from datetime import datetime, UTC
 from pathlib import Path
 import zipfile
 
@@ -99,10 +99,14 @@ def inspect_file_metadata(args, ctx):
         path = Path(raw).expanduser().resolve(strict=True)
         if str(path).startswith(("\\\\", "//")) or not path.is_file():
             raise ValueError("Give a regular local file.")
+        from app import tools
+        why = tools.secret_reason(path)
+        if why:
+            raise ValueError(f"That file is not inspected: {why}.")
         stat = path.stat()
         result = {"path": str(path), "bytes": stat.st_size,
                   "mime_guess": mimetypes.guess_type(path.name)[0],
-                  "filesystem_modified_utc": datetime.fromtimestamp(stat.st_mtime, timezone.utc).isoformat()}
+                  "filesystem_modified_utc": datetime.fromtimestamp(stat.st_mtime, UTC).isoformat()}
         suffix = path.suffix.lower()
         if suffix in {".docx", ".xlsx", ".pptx", ".docm", ".xlsm", ".pptm", ".odt", ".ods", ".odp"}:
             result["document"] = _office(path)

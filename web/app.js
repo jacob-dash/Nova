@@ -252,6 +252,7 @@ function say(text) {
       if (complete && !sounding && gen === speechGen) { queued--; refreshState(); }
     };
     for (let piece, first = true; clip && (piece = await clip.next()); first = false) {
+      if (first && !speaking) await yourTurnOver(gen);   // never start a line over you
       if (gen !== speechGen) return clip.cancel();
       sounding++;
       scheduleClip(piece, first ? SENTENCE_GAP : 0, () => { sounding--; settle(); });
@@ -261,6 +262,21 @@ function say(text) {
     complete = true;
     settle();
   });
+}
+
+// You paused, she took it for the end and has her answer ready, but you were
+// only drawing breath and are talking again. Starting now would be talking
+// over you, and then being cut off a second later when your words arrive. So a
+// line that has not begun to sound waits while you are mid-sentence, or while
+// what you just said is still being worked out: if it was more for her, that
+// message replaces this reply before a word of it is heard; if it was only a
+// noise, she says the line a moment late. Never longer than HOLD_MAX_MS.
+const HOLD_MAX_MS = 6000;
+async function yourTurnOver(gen) {
+  const until = performance.now() + HOLD_MAX_MS;
+  while ((hearing || transcribing) && gen === speechGen && performance.now() < until) {
+    await new Promise((r) => setTimeout(r, 40));
+  }
 }
 
 function stopSpeaking() {
@@ -292,7 +308,9 @@ function speakStreamed(clean, flush) {
 // Hands-free listening. With the mic on, the page watches the microphone level,
 // notices when you start and stop talking, and sends each thing you say.
 const VOICE_START_MS = 80;         // this much continuous sound counts as speech
+const VOICE_CUT_IN_MS = 240;       // and this much to cut her off mid-sentence: a click or a cough must not
 const VOICE_END_MS = 750;          // this much quiet ends what you were saying
+const VOICE_GUESS_MS = 450;        // recognition starts this early; thrown away if you carry on
 const VOICE_MIN_MS = 350;          // shorter blips are ignored
 const VOICE_MAX_MS = 30000;
 const PRE_ROLL_MS = 400;           // kept from before speech was noticed, so words aren't clipped
@@ -305,6 +323,9 @@ let hearing = false;               // you are mid-sentence right now
 let transcribing = 0;
 let blocks = [], preRoll = [], pending = [];
 let loudMs = 0, quietMs = 0, heardMs = 0, noiseFloor = 0.004, lastHerVoice = 0;
+let sounded = false;               // the reply being spoken has begun to sound
+let fastHearing = false;           // the server recognises speech on the graphics card: quick enough to guess early
+let guess = null;                  // what you said so far, being recognised before the pause is up
 let transcribeChain = Promise.resolve();
 
 async function micOn() {
@@ -337,7 +358,8 @@ async function micOn() {
 // Asking for it the moment speech is likely (mic switched on, first sound of a
 // sentence) loads it while you are still talking, so the answer is not held up.
 function warmHearing() {
-  fetch('/api/stt/ready', { method: 'POST' }).catch(() => {});
+  fetch('/api/stt/ready', { method: 'POST' }).then((r) => r.json())
+    .then((now) => { fastHearing = !!now.fast; }).catch(() => {});
 }
 
 function micOff() {
@@ -377,6 +399,7 @@ function resetHearing() {
   hearing = false;
   blocks = []; preRoll = []; pending = [];
   loudMs = quietMs = heardMs = 0;
+  guess = null;
 }
 
 // Samples arrive in tiny frames; group them into 20 ms blocks and judge each.
@@ -400,8 +423,11 @@ function onMicSamples(frame) {
 
 function onMicBlock(block, ms) {
   // Her own voice coming out of the speakers must not count as you talking.
+  // A reply that is on its way but has not made a sound yet is not her voice:
+  // until it does you can still be heard carrying on (see yourTurnOver).
   const interruptible = $('opt-interrupt').checked;
-  if (speaking > 0 || queued > 0) lastHerVoice = performance.now();
+  if (speaking > 0) sounded = true; else if (!queued) sounded = false;
+  if (speaking > 0 || (queued > 0 && sounded)) lastHerVoice = performance.now();
   const herVoice = performance.now() - lastHerVoice < ECHO_TAIL_MS;
   if (herVoice && !interruptible) return resetHearing();
 
@@ -417,25 +443,31 @@ function onMicBlock(block, ms) {
     preRoll.push(block);
     if (preRoll.length > PRE_ROLL_MS / ms) preRoll.shift();
     loudMs = loud ? loudMs + ms : 0;
-    if (loudMs >= VOICE_START_MS) {
+    if (loudMs >= (herVoice ? VOICE_CUT_IN_MS : VOICE_START_MS)) {
       hearing = true;
       warmHearing();
       stir();
       blocks = preRoll; preRoll = [];
       quietMs = 0; heardMs = loudMs;
-      if (herVoice) stopEverything();          // you cut her off
-      else stopSpeaking();
+      // Cutting her off mid-sentence ends her reply. Otherwise nothing of
+      // hers is sounding, and a line she has ready waits (see yourTurnOver)
+      // rather than being thrown away over what may be only a noise.
+      if (herVoice) stopEverything();
       refreshState();
     }
     return;
   }
 
   blocks.push(block);
-  if (loud) { heardMs += ms; quietMs = 0; } else quietMs += ms;
+  if (loud) { heardMs += ms; quietMs = 0; guess = null; } else quietMs += ms;
+  // Recognition is begun a little before the pause is up, so the words are
+  // ready sooner. Only when the server does it quickly (on the graphics card):
+  // on the CPU a guess that is thrown away would hold up the real one.
+  if (!guess && fastHearing && quietMs >= VOICE_GUESS_MS && heardMs >= VOICE_MIN_MS) guess = recognise(blocks);
   if (quietMs >= VOICE_END_MS || blocks.length * ms >= VOICE_MAX_MS) {
-    const said = blocks, spokeFor = heardMs;
+    const said = blocks, spokeFor = heardMs, early = guess;
     resetHearing();
-    if (spokeFor >= VOICE_MIN_MS) transcribe(said, spokeFor);
+    if (spokeFor >= VOICE_MIN_MS) transcribe(said, spokeFor, early);
     refreshState();
   }
 }
@@ -471,15 +503,26 @@ function answerApprovalByVoice(words) {
   return true;
 }
 
-function transcribe(parts, spokeFor) {
-  const wav = toWav(parts);
+// What was said in these microphone blocks, as the server's answer:
+// { text, delivery }. Rejects with the reason when it could not be recognised.
+function recognise(parts) {
+  const answer = (async () => {
+    const r = await fetch('/api/stt', { method: 'POST', body: toWav(parts) });
+    const data = await r.json();
+    if (!r.ok) throw new Error(data.error);
+    return data;
+  })();
+  answer.catch(() => {});            // a guess that is thrown away may fail unheard
+  return answer;
+}
+
+function transcribe(parts, spokeFor, early = null) {
+  const heard = early || recognise(parts);
   transcribing++;
   refreshState();
   transcribeChain = transcribeChain.then(async () => {
     try {
-      const r = await fetch('/api/stt', { method: 'POST', body: wav });
-      const data = await r.json();
-      if (!r.ok) throw new Error(data.error);
+      const data = await heard;
       const words = data.text.toLowerCase().replace(/[^a-z' ]/g, '').trim();
       const phantom = spokeFor < 1200 && PHANTOMS.has(words);
       if (approvals.size && answerApprovalByVoice(words)) { /* that was a yes or no to her request */ }
@@ -854,7 +897,8 @@ function onEvent(ev) {
     case 'screenshots': showScreenshots(ev.shots || [], ev.folder || ''); break;
     case 'unprompted':               // she is about to speak up by herself: a reminder came due
       stir();
-      stopSpeaking();
+      // Her last reply is over, but she may still be saying the end of it:
+      // she finishes that first, and this follows it.
       endSegment();
       showCaption('');
       if (ev.notice) addNote(ev.notice, 'notice', 60000);
@@ -1347,6 +1391,8 @@ async function init() {
   });
 
   const toggleSettings = (open) => {
+    // Closing it from inside (a TV remote's Back, Escape) hands the focus back to the gear.
+    if (!open && !$('settings').hidden && $('settings').contains(document.activeElement)) $('btn-settings').focus();
     $('settings').hidden = !open;
     $('btn-settings').classList.toggle('open', open);
   };

@@ -9,7 +9,6 @@ import re
 import time
 from collections import Counter
 from contextlib import asynccontextmanager, suppress
-from datetime import datetime
 from pathlib import Path
 from urllib.parse import urlsplit
 
@@ -24,7 +23,11 @@ BUCKET = 300          # 5-minute buckets
 WINDOW = 24 * 3600    # kept and shown: 24 hours
 ROOT = Path(__file__).resolve().parent.parent
 SERVICE_ID = re.compile(r"[a-z][a-z0-9_-]{0,30}")
-SERVICE_KEYS = ("name", "url", "health_path", "port", "project", "process", "logs", "repair", "repair_on", "notes")
+SERVICE_KEYS = ("name", "url", "health_path", "port", "project", "process", "logs", "repair", "repair_on",
+                "repair_after_minutes", "notes", "headers")
+HEADER_NAME = re.compile(r"[A-Za-z0-9-]{1,40}")
+RECONNECT_GIVE_UP = 30 * 60   # a proxy still reconnecting after this long is a fault again
+_RECONNECT_AT = re.compile(r"^(\d\d):(\d\d):(\d\d)\.\d+ .*AutoReconnect")
 monitor = None   # the running Monitor, for plugins/service_repair.py
 
 
@@ -39,6 +42,42 @@ def local_base(value):
         raise ValueError("Monitoring endpoints must be local origins.")
     _ = parts.port
     return str(value).rstrip("/")
+
+
+def game_client_running():
+    """Whether the Hytale game client (HytaleClient) runs. Without it and without a session the
+    proxy is only idle: the player closed the game, which is nothing to repair."""
+    try:
+        import psutil
+        return any((p.info.get("name") or "").lower().startswith("hytaleclient") for p in psutil.process_iter(["name"]))
+    except Exception:
+        return True   # cannot tell: keep treating it as a fault
+
+
+def reconnecting(log, now=None):
+    """Seconds since the game server dropped the proxy, while the proxy's AutoReconnect is still
+    working on it (meridian/proxy/rust/src/reconnect.rs logs every step), else None. The proxy
+    stamps its log lines with the UTC time of day and no date."""
+    try:
+        with open(log, "rb") as f:
+            f.seek(0, os.SEEK_END)
+            f.seek(max(0, f.tell() - 65536))
+            lines = f.read().decode("utf-8", "replace").splitlines()
+    except OSError:
+        return None
+    began = None
+    for line in lines:
+        hit = _RECONNECT_AT.match(line)
+        if not hit:
+            continue
+        if "joining again in" in line or ("attempt" in line and "failed" in line):
+            if began is None:
+                began = int(hit[1]) * 3600 + int(hit[2]) * 60 + int(hit[3])
+        else:   # back in the world, nothing to do, switched off, stands down: the run is over
+            began = None
+    if began is None:
+        return None
+    return ((now if now is not None else time.time()) % 86400 - began) % 86400
 
 
 class Monitor:
@@ -98,6 +137,9 @@ class Monitor:
             notes           anything a repair agent should know (how it is restarted, ...)
             repair          false to never send a repair job for it
             repair_on       which fault states get a job: down, disconnected, unhealthy
+            repair_after_minutes  how long a fault must last before a job (on top of the checks)
+            headers         request headers for its health check, e.g. {"Host": "auth.example.com"}
+                            for an app that routes by host name
 
         The five built in below have their own readers. "services" in config.json adds
         more (checked over HTTP or by port) and can set any key above on a built-in one
@@ -133,6 +175,10 @@ class Monitor:
             for key in ("process", "logs"):
                 if key in given:
                     given[key] = [str(v) for v in (given[key] if isinstance(given[key], list) else [given[key]])]
+            if "headers" in given:
+                raw = given["headers"] if isinstance(given["headers"], dict) else {}
+                given["headers"] = {str(k): str(v)[:200] for k, v in raw.items()
+                                    if HEADER_NAME.fullmatch(str(k)) and str(v).isprintable()}
             known = next((s for s in listed if s["id"] == entry["id"]), None)
             if known:
                 known.update(given)
@@ -167,7 +213,7 @@ class Monitor:
                 path = str(service.get("health_path") or "/")
                 path = path if path.startswith("/") else "/" + path
                 result.update(url=base, checked=f"GET {base}{path}")
-                response = await client.get(base + path)
+                response = await client.get(base + path, headers=service.get("headers") or None)
                 result["metrics"] = {"http": response.status_code}
                 said_no = False
                 with suppress(ValueError):
@@ -178,7 +224,7 @@ class Monitor:
                 else:
                     result.update(status="degraded", detail="Reports it is not ok" if response.is_success else f"HTTP {response.status_code}")
             result["latency_ms"] = round((time.monotonic() - start) * 1000, 1)
-        except (httpx.HTTPError, OSError, ValueError, TypeError, asyncio.TimeoutError) as e:
+        except (TimeoutError, httpx.HTTPError, OSError, ValueError, TypeError) as e:
             result["error"] = f"{type(e).__name__}: {e}"[:160]
         return result
 
@@ -330,7 +376,7 @@ class Monitor:
             start = time.monotonic()
             try:
                 answers = await self.ask_game(port, token, ["sessions", "bridge online"])
-            except (OSError, ValueError, asyncio.TimeoutError):
+            except (TimeoutError, OSError, ValueError):
                 continue
             if not answers:
                 continue
@@ -355,6 +401,14 @@ class Monitor:
                 result.update(status="up", detail="Connected")
             else:
                 result.update(status="degraded", detail="Running, not on a server" if not sessions else "Joining", fault="disconnected")
+                # The server dropped us (most often its own restart) and AutoReconnect is on it:
+                # that heals by itself, so it is no fault unless it drags on.
+                age = None if sessions else await asyncio.to_thread(reconnecting, folder.parent / "meridian-proxy.log")
+                if age is not None and age < RECONNECT_GIVE_UP:
+                    result.update(detail=f"Reconnecting ({round(age / 60)} min)", fault="recovering")
+                elif not sessions and not await asyncio.to_thread(game_client_running):
+                    # Proxy up, no session, game closed: the player stopped playing on purpose.
+                    result.update(detail="Idle, game closed", fault="idle")
             return result
         return result
 

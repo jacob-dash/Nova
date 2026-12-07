@@ -2,7 +2,7 @@
 reader is always patched: the real discord.env is never read here."""
 import asyncio
 import unittest
-from datetime import datetime, timezone
+from datetime import datetime, UTC
 from unittest.mock import AsyncMock, patch
 
 from app.lookups import discorduser
@@ -25,7 +25,7 @@ class DiscordUserTest(unittest.TestCase):
             called.assert_not_called()
 
     def test_creation_time(self):
-        when, age = discorduser.created(ID, now=datetime(2026, 12, 3, tzinfo=timezone.utc))
+        when, age = discorduser.created(ID, now=datetime(2026, 12, 3, tzinfo=UTC))
         self.assertEqual(when.strftime("%Y-%m-%d %H:%M:%S"), "2015-08-10 17:26:37")
         self.assertTrue(age.startswith("11 years"))
 

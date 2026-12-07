@@ -114,7 +114,8 @@ const SET = readSettings();
 const TOKEN = (SET.DISCORD_TOKEN || '').trim();           // the user account she takes calls on
 const BOT_TOKEN = (SET.DISCORD_BOT_TOKEN || '').trim();   // the bot account she is written to on
 const OWNER = (SET.DISCORD_OWNER_ID || '').trim();
-const on = (key, fallback) => !/^(0|false|no|off)$/i.test(SET[key] ?? (fallback ? '1' : '0'));
+// A switch: on unless it says 0, false, no or off; unset or blank means the fallback.
+const on = (key, fallback) => !/^(0|false|no|off)$/i.test((SET[key] || '').trim() || (fallback ? '1' : '0'));
 // How long a request for the owner's OK waits in the DM before it counts as a no.
 const OK_WAIT_MS = Math.min(60, Math.max(1, Number(SET.DISCORD_OK_MINUTES) || 5)) * 60e3;
 const [WIDTH, HEIGHT] = (SET.DISCORD_VIDEO_SIZE || '720x1280').split('x').map(Number);
@@ -427,7 +428,6 @@ const COMMANDS = {
   github: 'github', ghemails: 'github',
   emails: 'emails', emailinfo: 'emailinfo',
   identity: 'identity', harvest: 'harvest', theharvester: 'harvest',
-  osint: 'osint', osintindustries: 'osint',
   vt: 'vt', virustotal: 'vt', urlscan: 'urlscan', exposure: 'exposure', breaches: 'breaches',
   investigations: 'investigations', research: 'research', researchjob: 'researchjob', briefing: 'briefing',
   wayback: 'wayback', pagecapture: 'pagecapture', pagewatch: 'pagewatch', company: 'company',
@@ -438,6 +438,7 @@ const COMMANDS = {
   // app/lookups (the registry in app/lookups/__init__.py lists these too)
   oracle: 'oracle', guided: 'oracle',
   accounts: 'accounts', emailaccounts: 'accounts', holehe: 'accounts',
+  blackbird: 'blackbird', bb: 'blackbird',
   gravatar: 'gravatar',
   infostealer: 'infostealer', stealer: 'infostealer',
   discorduser: 'discorduser', duser: 'discorduser', snowflake: 'discorduser',
@@ -457,6 +458,8 @@ const COMMANDS = {
   wakeup: 'wakeup', wakemeup: 'wakeup', alarm: 'wakeup',
   image: 'image', img: 'image', draw: 'image', imagine: 'image',
   brief: 'brief', morning: 'brief',
+  'claude-usage': 'claudeusage', claudeusage: 'claudeusage', limits: 'claudeusage',
+  keys: 'keys', apikeys: 'keys',
   weblogin: 'weblogin',
 };
 // What !help posts: one line per command, in groups. A line whose command is
@@ -464,10 +467,10 @@ const COMMANDS = {
 // The reply is split at message boundaries like other command output.
 const SOURCE_LOOKUPS = ['wayback', 'pagecapture', 'pagewatch', 'company', 'reverse'];
 // app/lookups: lookup.py gets everything written as one argument and checks it.
-const REGISTRY_LOOKUPS = ['oracle', 'accounts', 'gravatar', 'infostealer', 'discorduser', 'steam', 'wallet', 'vin', 'techstack', 'mstenant',
+const REGISTRY_LOOKUPS = ['oracle', 'accounts', 'blackbird', 'gravatar', 'infostealer', 'discorduser', 'steam', 'wallet', 'vin', 'techstack', 'mstenant',
   'ipreputation', 'urlsafety', 'transcript', 'report'];
 // Of those, the ones about a person or a case: DM only, arguments not logged.
-const REGISTRY_PRIVATE = ['oracle', 'accounts', 'gravatar', 'infostealer', 'report'];
+const REGISTRY_PRIVATE = ['oracle', 'accounts', 'blackbird', 'gravatar', 'infostealer', 'report'];
 const HELP_GROUPS = [
   ['Operations workbench (DM only)', [
     ['privateurl', '`!privateurl URL` - local URL inspection; no target contact'],
@@ -487,7 +490,7 @@ const HELP_GROUPS = [
     ['vt', '`!vt DOMAIN|IP|URL|HASH` - existing VirusTotal report'],
     ['urlscan', '`!urlscan DOMAIN|IP|URL` - existing website scans'],
     ['exposure', '`!exposure PUBLIC_IP` - Shodan InternetDB observations'],
-    ['breaches', '`!breaches EMAIL` - Have I Been Pwned check (DM only; sends the address to HIBP)'],
+    ['breaches', '`!breaches EMAIL` - known data breaches for an email (XposedOrNot, free; DM only; sends the address to XposedOrNot)'],
     ['investigations', '`!investigations` - saved investigations (DM only)'],
     ['research', '`!research QUERY` - search saved findings (DM only)'],
     ['researchjob', '`!researchjob [ID]` - saved research job status (DM only)'],
@@ -498,7 +501,7 @@ const HELP_GROUPS = [
     ['pagecapture', '`!pagecapture URL [--selector CSS] [--case ID]` - readable page text'],
     ['pagewatch', '`!pagewatch` - webpage watches; `!pagewatch --help` for create and change history'],
     ['company', '`!company NAME` - company registry; `!company --help` for exact lookups'],
-    ['reverse', '`!reverse` - manual search links; `!reverse --submit [IMAGE_URL]` or attach one image to search TinEye (paid credits)'],
+    ['reverse', '`!reverse` - manual search links; `!reverse --submit [IMAGE_URL]` or attach one image to search SauceNAO (anime, manga, art) or TinEye'],
   ]],
   ['People and telephone search', [
     ['people', '`!people NAME [--source idcrawl|registryfinder|findmypast]` - indexed public matches; `!people --help`'],
@@ -516,6 +519,8 @@ const HELP_GROUPS = [
   ]],
   ['Lookups', [
     ['brief', '`!brief` - your morning brief: coding agents since last time, today, weather, mail, news, markets (DM only)'],
+    ['claudeusage', '`!claude-usage` - how much of your Claude subscription\'s 5-hour and weekly limits is used and left, and when each resets (also `!limits`, DM only)'],
+    ['keys', '`!keys [check]` - which API keys in your apps still work, from NetGuard\'s checks; `check` tries them all again now. I also tell you when one stops working (DM only)'],
     ['market', '`!market [TICKER] [RANGE]` - the Market Wall, or one ticker. Ranges: 5D 1M 3M 6M 1Y 2Y 5Y 10Y MAX'],
     ['calendar', '`!calendar [tomorrow|week|DAYS]` - your calendar, today unless you say'],
     ['news', '`!news [WORDS]` - the biggest stories on NewsMap, or the ones that mention WORDS'],
@@ -536,11 +541,11 @@ const HELP_GROUPS = [
     ['emailinfo', '`!emailinfo EMAIL_OR_DOMAIN` - MX, SPF and DMARC; does not verify a mailbox'],
     ['identity', '`!identity GITHUB_USER` - public linked accounts and GPG key identities'],
     ['harvest', '`!harvest DOMAIN [crtsh,certspotter]` - optional local theHarvester; passive sources only'],
-    ['osint', '`!osint TYPE QUERY` - OSINT Industries API (paid credits, key required, DM only); TYPE: email, phone, username, name, wallet'],
   ]],
   ['OSINT lookups', [
     ['oracle', '`!oracle TEXT` - paste notes or several clues; I pick out every identifier, run the lookups that fit and give one sourced brief (DM only)'],
     ['accounts', '`!accounts EMAIL` - which sites have an account registered to EMAIL (holehe; asks each site\'s sign-up or reset check, DM only)'],
+    ['blackbird', '`!blackbird EMAIL|USERNAME` - which sites have an account for an email or username (Blackbird; usernames use the WhatsMyName list, DM only)'],
     ['gravatar', '`!gravatar EMAIL` - the public Gravatar profile tied to EMAIL: name, avatar, bio, linked accounts (DM only)'],
     ['infostealer', '`!infostealer EMAIL|DOMAIN|USERNAME` - is it in infostealer logs: counts and dates, never credentials (Hudson Rock, DM only)'],
     ['discorduser', '`!discorduser ID` - a Discord account from its numeric ID: creation date, name, avatar, banner, badges, bot or not'],
@@ -549,7 +554,7 @@ const HELP_GROUPS = [
     ['vin', '`!vin VIN` - decode a 17-character vehicle number: make, model, year, plant, specs, open recalls (NHTSA)'],
     ['techstack', '`!techstack DOMAIN|URL` - TLS certificate, security headers, server and framework hints, robots.txt and sitemap paths'],
     ['mstenant', '`!mstenant DOMAIN` - does the domain use Microsoft 365 / Entra: tenant ID, region, managed or federated sign-in'],
-    ['ipreputation', '`!ipreputation ADDRESS` - abuse reports and scanner tags for one public IP (GreyNoise, InternetDB, AbuseIPDB with a key)'],
+    ['ipreputation', '`!ipreputation ADDRESS` - abuse reports and scanner tags for one public IP (SANS ISC DShield, InternetDB, AbuseIPDB with a key)'],
     ['urlsafety', '`!urlsafety URL` - is it on malware or phishing blocklists (URLhaus, OpenPhish, Safe Browsing with a key); never visits it'],
     ['transcript', '`!transcript URL [LANG]` - the text of a public YouTube video\'s captions'],
     ['report', '`!report INVESTIGATION_ID` - one investigation as a clean shareable HTML page (and PDF when Edge is there); `!report` lists them (DM only)'],
@@ -593,15 +598,21 @@ function helpText(calls) {
 
 /** { name, rest } when text is one of the commands above, else null. */
 function commandIn(text) {
-  const m = /^!([a-z]+)(?:\s+([\s\S]*))?$/i.exec(text);
-  const name = m && COMMANDS[m[1].toLowerCase()];
+  const m = /^!([a-z]+(?:-[a-z]+)*)(?:\s+([\s\S]*))?$/i.exec(text);     // a word may be hyphenated (!claude-usage)
+  const name = m && Object.hasOwn(COMMANDS, m[1].toLowerCase()) && COMMANDS[m[1].toLowerCase()];
   return name ? { name, rest: (m[2] || '').trim() } : null;
 }
 
 function privateLookup(name, rest) {
   if (SOURCE_LOOKUPS.includes(name) || REGISTRY_PRIVATE.includes(name)) return true;
   if (['expand', 'privateurl', 'expandproxy', 'dnssec', 'dorks', 'discordsearch', 'discordarchive', 'risks', 'kev', 'signals', 'canaries', 'workbench', 'ops'].includes(name)) return true;
-  return ['wifi', 'webcam', 'metadata', 'osint', 'breaches', 'investigations', 'research', 'researchjob', 'briefing', 'brief', 'weblogin'].includes(name) || (name === 'ip' && !rest.trim());
+  return ['wifi', 'webcam', 'metadata', 'breaches', 'investigations', 'research', 'researchjob', 'briefing', 'brief', 'claudeusage', 'weblogin', 'keys', 'calendar', 'reminders', 'unremind'].includes(name) || (name === 'ip' && !rest.trim());
+}
+
+/** At most about ten messages of one lookup's answer are posted. */
+const ANSWER_ROOM = 20000;
+function capAnswer(text) {
+  return text.length > ANSWER_ROOM ? `${text.slice(0, ANSWER_ROOM)}…\n(The answer was too long to post in full.)` : text;
 }
 
 /** Run lookup.py with Nova's Python and give back what it printed. No shell:
@@ -610,10 +621,10 @@ function lookup(what, words = []) {
   const python = SET.DISCORD_PYTHON || path.join(HOME, 'venv', 'Scripts', 'python.exe');
   return new Promise((resolve) => {
     execFile(python, [path.join(HERE, 'lookup.py'), what, ...words], {
-      cwd: ROOT, windowsHide: true, timeout: ['sherlock', 'maigret'].includes(what) ? 200e3 : what === 'harvest' ? 175e3 : what === 'hosts' ? 110e3 : ['osint', 'report'].includes(what) ? 90e3 : what === 'oracle' ? 170e3 : what === 'accounts' ? 150e3 : ['records', 'wayback', 'reverse'].includes(what) ? 75e3 : 60e3, maxBuffer: 1 << 20, encoding: 'utf8',
+      cwd: ROOT, windowsHide: true, timeout: ['sherlock', 'maigret'].includes(what) ? 200e3 : what === 'harvest' ? 175e3 : what === 'hosts' ? 110e3 : what === 'report' ? 90e3 : ['oracle', 'blackbird'].includes(what) ? 170e3 : what === 'accounts' ? 150e3 : ['records', 'wayback', 'reverse'].includes(what) ? 75e3 : 60e3, maxBuffer: 1 << 20, encoding: 'utf8',
       env: { ...process.env, PYTHONIOENCODING: 'utf-8' },
     }, (err, out) => {
-      if (out?.trim()) return resolve(out.trim());
+      if (out?.trim()) return resolve(capAnswer(out.trim()));
       log(`lookup ${what} failed:`, (SOURCE_LOOKUPS.includes(what) ? err?.code : err?.message?.split('\n')[0]) || 'it printed nothing');
       resolve('I couldn\'t look that up just now (the reason is in the bridge\'s log).');
     });
@@ -630,6 +641,8 @@ function lookupWords(name, rest) {
   if (name === 'research') return rest && rest.length <= 500 ? [rest] : 'Use `!research QUERY`.';
   if (name === 'researchjob') return !rest || /^[a-f0-9]{16}$/.test(rest) ? (rest ? [rest] : []) : 'Use `!researchjob [ID]`.';
   if (name === 'weblogin') return !rest ? [] : rest.toLowerCase() === 'off' ? ['off'] : 'Use `!weblogin` or `!weblogin off`.';
+  if (name === 'claudeusage') return rest ? 'Use `!claude-usage` without arguments.' : [];
+  if (name === 'keys') return !rest ? [] : rest.toLowerCase() === 'check' ? ['check'] : 'Use `!keys` or `!keys check`.';
   if (['investigations', 'briefing', 'brief'].includes(name)) return rest ? `Use \`!${name}\` without arguments.` : [];
   // Preserve quoted county/state names and the entire query; Python validates
   // these options. execFile receives one literal argument, never shell code.
@@ -637,7 +650,6 @@ function lookupWords(name, rest) {
   const words = rest.split(/\s+/).filter(Boolean);
   if (['emails', 'emailinfo', 'identity'].includes(name)) return words.length === 1 ? words : `Use \`!${name} ${name === 'identity' ? 'GITHUB_USER' : 'example.com'}\`.`;
   if (name === 'harvest') return words.length >= 1 && words.length <= 2 ? words : 'Use `!harvest example.com [crtsh,certspotter]`.';
-  if (name === 'osint') return words.length >= 2 && rest.length <= 230 ? [words[0], words.slice(1).join(' ')] : 'Use `!osint email|phone|username|name|wallet QUERY` (paid credits, DM only).';
   if (name === 'metadata') {
     const file = rest.replace(/^(["'])([\s\S]*)\1$/, '$2').trim().replace(/^<([^<>]+)>$/, '$1');
     return file ? [file] : 'Use `!metadata https://example.com/original.jpg`, attach an image to the same message, or give a local file path.';
@@ -1432,13 +1444,30 @@ async function startMedia(status) {
 /** Speak pieces in the order they were given. Each one's voice is requested
  *  straight away, so it is ready (or on its way) when its turn comes. Aborting
  *  signal (she was interrupted) drops what is left; onSound is called when
- *  the first sound of a piece is queued. */
-function speaker(nova, media) {
+ *  the first sound of a piece is queued.
+ *
+ *  stillTalking() says the owner is mid-sentence, or that what they just said
+ *  is still being worked out. They often pause, she takes it for the end and
+ *  has an answer ready, and they were only drawing breath: starting then is
+ *  talking over them, and being cut off a second later when their words
+ *  arrive. So a piece that would break a silence of hers waits while that is
+ *  so (HOLD_MAX_MS at most). If more was said, that turn replaces this reply
+ *  before a word of it is heard; if it was only a noise, she is a moment late. */
+const HOLD_MAX_MS = 6000;
+function speaker(nova, media, stillTalking = () => false) {
   let line = Promise.resolve();
   return (text, emotion, signal, onSound) => {
     const voice = nova.voice(text, emotion, signal);
     line = line.then(async () => {
       if (signal?.aborted) return;
+      if (!media.pending && stillTalking()) {
+        const since = performance.now();
+        while (stillTalking() && !signal?.aborted && performance.now() - since < HOLD_MAX_MS) {
+          await new Promise((ok) => setTimeout(ok, 40));
+        }
+        if (signal?.aborted) return log(`  her answer was dropped unheard: you were still talking (${seconds(since)})`);
+        log(`  her answer waited ${seconds(since)} for you to finish`);
+      }
       media.emotion(emotion);
       for await (const chunk of voice) {
         if (signal?.aborted) return;
@@ -1535,6 +1564,8 @@ function turnTaker({ hear, canGuess = () => false, onSpeech }) {
       guess = null;                   // still talking: what was guessed is out of date
     },
     get background() { return Math.round(20 * Math.log10(Math.max(floor, 1e-5))); },
+    /** The owner is in the middle of saying something. */
+    get talking() { return !!clip; },
     stop() { clearInterval(timer); },
   };
 }
@@ -2115,10 +2146,10 @@ async function main(test = null, helper = null) {
    *  shared set, a server channel or group chat. A reminder still comes due
    *  in the DM, which is private and is what reaches the phone. */
   async function command({ name, rest }, channel, via, shared = false, attachments = []) {
-    log(`command${shared ? ` (in ${channel.name ? `#${channel.name}` : 'a group chat'})` : ''}: !${name}${['osint', 'breaches', 'research', 'ops', 'privateurl', 'expandproxy', 'discordsearch', 'discordarchive', 'workbench', 'canaries', 'wayback', 'pagecapture', 'pagewatch', 'company', 'reverse'].includes(name) ? ' [selector omitted]' : rest ? ` ${rest.length > 200 ? `${rest.slice(0, 200)}…` : rest}` : ''}`);
+    log(`command${shared ? ` (in ${channel.name ? `#${channel.name}` : 'a group chat'})` : ''}: !${name}${['breaches', 'research', 'ops', 'privateurl', 'expandproxy', 'discordsearch', 'discordarchive', 'workbench', 'canaries', 'wayback', 'pagecapture', 'pagewatch', 'company', 'reverse'].includes(name) || REGISTRY_PRIVATE.includes(name) ? ' [selector omitted]' : rest ? ` ${rest.length > 200 ? `${rest.slice(0, 200)}…` : rest}` : ''}`);
     let answer;
     if (shared && privateLookup(name, rest)) {
-      answer = name === 'osint' ? 'Use `!osint` in our DM; results can contain personal information and requests use paid credits.' : `Use \`!${name}\` in our DM; it reads information from Nova's PC.`;
+      answer = `Use \`!${name}\` in our DM; it reads information from Nova's PC.`;
     } else if (name === 'help') {
       answer = helpText(calls);
     } else if (name === 'reverse' && attachments.length && /^--submit(?:\s|$)/.test(rest) && rest.length <= 4000) {
@@ -2162,16 +2193,16 @@ async function main(test = null, helper = null) {
         answer = queueSherlock(words, channel, name);
         if (!answer) return sherlockDrained;
       } else if (name === 'records' && recordSearchRunning) answer = 'A public-record search is already running. Please wait for it to finish.';
-      else if (['harvest', 'osint'].includes(name) && discoveryRunning) answer = 'A provider discovery search is already running. Please wait for it to finish.';
+      else if (name === 'harvest' && discoveryRunning) answer = 'A provider discovery search is already running. Please wait for it to finish.';
       else {
         const typed = showTyping(channel);
         if (name === 'records') recordSearchRunning = true;
-        if (['harvest', 'osint'].includes(name)) discoveryRunning = true;
+        if (name === 'harvest') discoveryRunning = true;
         try {
           answer = await lookup(name, words);
         } finally {
           if (name === 'records') recordSearchRunning = false;
-          if (['harvest', 'osint'].includes(name)) discoveryRunning = false;
+          if (name === 'harvest') discoveryRunning = false;
           typed();
         }
       }
@@ -2261,6 +2292,9 @@ async function main(test = null, helper = null) {
   async function said(text, { written = null, stopped = 0, images = null, delivery = null, tools = true } = {}) {
     turn?.abort();
     const mine = turn = new AbortController();
+    // For the log: how much of what she was saying this cut short.
+    const unsaid = call?.media?.pending || 0;
+    if (unsaid > 0.3) log(`  cut her off: ${unsaid.toFixed(1)}s she had still to say was dropped`);
     call?.media?.hush();
     pictureTo = written || call?.channel || null;
     const leaving = call && asksToLeave(text) ? call : null;
@@ -2354,9 +2388,11 @@ async function main(test = null, helper = null) {
 
   // Things speech recognition invents out of silence or noise (as in web/app.js).
   const PHANTOMS = new Set(['you', 'thank you', 'thanks', 'thanks for watching', 'bye', 'okay', 'so', 'the']);
+  let judging = 0;      // stretches of speech being recognised right now (see speaker)
   async function onSpeech(recognised, length, stopped) {
+    judging++;
     try {
-      const heard = await recognised;
+      const heard = await recognised.finally(() => { judging--; });
       if (!call || heard.enrolling) return;
       if (heard.dropped) {
         // Not the owner (or it cannot be told): never recognised, nothing kept.
@@ -2408,11 +2444,12 @@ async function main(test = null, helper = null) {
     try {
       const joined = streamer.joinVoice(null, channel.id);
       if (hears && on('DISCORD_LISTEN', true)) {
-        call.ears = listen(streamer.voiceConnection, turnTaker({
+        call.turns = turnTaker({
           hear: (wav) => voice.hear(wav, (clip) => recognizer.hear(clip)),
           canGuess: () => recognizer.ready && !voice.enrolment,
           onSpeech,
-        }));
+        });
+        call.ears = listen(streamer.voiceConnection, call.turns);
         recognizer.start();
         voice.start();
       }
@@ -2421,7 +2458,8 @@ async function main(test = null, helper = null) {
       const media = await startMedia(status);
       if (call !== mine) return media.stop();     // hung up while she was getting ready
       call.media = media;
-      call.say = speaker(nova, media);
+      // Not while their voice is being learned: that speech is not a turn.
+      call.say = speaker(nova, media, () => !voice.enrolment && (!!mine.turns?.talking || judging > 0));
       if (hears && on('DISCORD_LISTEN', true)) {
         void voice.autoLearn(channel, () => call === mine).catch((e) => log('automatic voice learning failed:', e.message));
       }
@@ -2493,7 +2531,18 @@ async function main(test = null, helper = null) {
    *  before then (the owner rings straight back) keeps it: see join(). */
   function quit(ms = 2500) {
     clearTimeout(quitting);
-    quitting = setTimeout(() => { try { client?.destroy(); } catch {} process.exit(0); }, ms);
+    quitting = setTimeout(() => {
+      try { client?.destroy(); } catch {}
+      // process.exit() never returned here: after a call, Node hung in its own
+      // exit (the native parts of the call libraries) and the helper stayed,
+      // so nova-bridge kept handing it her DMs, unanswered, for hours. So
+      // nova-bridge is told, which answers in writing again at once (and ends
+      // this process itself if it is somehow still here), and the process is
+      // ended outright. The log is already on disk: log() writes it at once.
+      const end = () => { try { process.kill(process.pid, 'SIGKILL'); } catch { process.exit(0); } };
+      setTimeout(end, 500);
+      try { process.stdout.write('{"type":"quitting"}\n', end); } catch { end(); }
+    }, ms);
   }
   let helping = false;
   async function help() {

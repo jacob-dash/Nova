@@ -20,6 +20,8 @@ answer is the plain numbers, at once, and costs nothing.
     lookup.py maigret USER [SITE,...]    the same with maigret (top 1500 of ~3000 sites)
     lookup.py ip [ADDRESS]               IP geolocation / network
     lookup.py ipgeolocation ADDRESS      one public IP's location, plain text
+    lookup.py claudeusage                Claude subscription limits used and left
+    lookup.py keys [check]               API key health from NetGuard (check: try every key again now)
     lookup.py wifi [nearby]              local Windows Wi-Fi details
     lookup.py webcam                     camera inventory, no recording
     lookup.py metadata PATH              local file properties
@@ -548,14 +550,11 @@ async def discovery_lookup(kind, args):
     usage = {
         "emails": "!emails example.com", "emailinfo": "!emailinfo user@example.com",
         "identity": "!identity GITHUB_USERNAME", "harvest": "!harvest example.com [crtsh,certspotter]",
-        "osint": "!osint email|phone|username|name|wallet QUERY (uses paid credits; DM only)",
     }
     if (not args or (kind in ("emails", "emailinfo", "identity") and len(args) != 1)
-            or (kind == "harvest" and len(args) > 2) or (kind == "osint" and len(args) < 2)):
+            or (kind == "harvest" and len(args) > 2)):
         return "Use `" + usage[kind] + "`."
-    if kind == "osint":
-        handler, options = module.osint_industries_lookup, {"type": args[0].lower(), "query": " ".join(args[1:])}
-    elif kind == "harvest":
+    if kind == "harvest":
         handler, options = module.harvest_domain, {"domain": args[0], "sources": args[1] if len(args) == 2 else ""}
     else:
         handler, field = {"emails": (module.domain_email_search, "domain"),
@@ -563,11 +562,6 @@ async def discovery_lookup(kind, args):
                           "identity": (module.github_identity_links, "username")}[kind]
         options = {field: args[0]}
     output = await handler(options, toolkit.ctx)
-    if kind == "osint":
-        # The provider handler caps the complete serialized response. Pretty
-        # printing could exceed readable_result's limit and drop provenance.
-        from app.web import UNTRUSTED
-        return str(output).removeprefix(UNTRUSTED + "\n")
     return readable_result(output)
 
 
@@ -585,10 +579,6 @@ async def identity(args):
 
 async def harvest(args):
     return await discovery_lookup("harvest", args)
-
-
-async def osint(args):
-    return await discovery_lookup("osint", args)
 
 
 PEOPLE_HELP = """**People and telephone search**
@@ -702,7 +692,7 @@ async def research_command(kind, args):
     disabled = {str(v).lower().removesuffix(".py") for v in toolkit.ctx.cfg.get("disabled_tools", [])}
     if "research" in disabled:
         return "Research tools are disabled."
-    provider = {"vt": "virustotal", "urlscan": "urlscan", "exposure": "internetdb", "breaches": "hibp"}.get(kind)
+    provider = {"vt": "virustotal", "urlscan": "urlscan", "exposure": "internetdb", "breaches": "xposedornot"}.get(kind)
     if provider:
         if "osint_lookup" in disabled:
             return "OSINT lookups are disabled."
@@ -742,8 +732,8 @@ SOURCE_HELP = {
     "wayback": "Use `!wayback [list] URL [FROM [TO]]`, `!wayback read URL DATE`, or `!wayback compare URL FROM TO`. Dates are YYYY-MM-DD or exact 14-digit timestamps. Optional `--case ID`, and `--selector CSS` for read/compare.",
     "pagecapture": "Use `!pagecapture URL [--selector CSS] [--case ID]`.",
     "pagewatch": "Use `!pagewatch create CASE_ID URL [--hours 24] [--selector CSS]`, `!pagewatch list`, or `!pagewatch show|changes|pause|resume|check WATCH_ID`.",
-    "company": "Use `!company NAME [--provider gleif|opencorporates] [--jurisdiction CODE]`, `!company --lei LEI`, or `!company --number NUMBER --jurisdiction CODE`. Optional `--case ID`.",
-    "reverse": "Use `!reverse` for manual links. Use `!reverse --submit IMAGE_URL [--case ID]`, or attach one image to `!reverse --submit`. Submits an image copy to TinEye and can use a paid credit.",
+    "company": "Use `!company NAME [--provider gleif|edgar] [--jurisdiction CODE]` (edgar: US SEC filers by name, ticker or CIK), `!company --lei LEI`, or `!company --number NUMBER --jurisdiction CODE`. Optional `--case ID`.",
+    "reverse": "Use `!reverse` for manual links. Use `!reverse --submit IMAGE_URL [--provider saucenao|tineye] [--case ID]`, or attach one image to `!reverse --submit`. Submits a metadata-free copy to TinEye when its paid key is set, otherwise to SauceNAO (anime, manga and art; 100 free searches a day).",
 }
 SOURCE_TOOLS = {"wayback": "web_archive", "pagecapture": "capture_public_page",
                 "company": "lookup_company_registry", "reverse": "reverse_image_search",
@@ -757,7 +747,7 @@ def source_options(kind, raw, attachment=""):
         "pagewatch": {"--selector": "selector", "--hours": "interval_hours"},
         "company": {"--provider": "provider", "--jurisdiction": "jurisdiction", "--number": "registration_number",
                     "--lei": "lei", "--case": "investigation"},
-        "reverse": {"--case": "investigation"},
+        "reverse": {"--case": "investigation", "--provider": "provider"},
     }[kind]
     options, words = {}, []
     tokens = iter(shlex.split(raw))
@@ -850,11 +840,26 @@ def format_source_result(kind, result, action=""):
                           record_link(row["url"])])
             if row.get("registry_url"):
                 lines.append("Official registry " + record_link(row["registry_url"]))
+            if row.get("cik"):   # SEC EDGAR
+                lines.insert(len(lines) - 1, " · ".join(filter(None, (
+                    "CIK " + record_text(row["cik"]),
+                    "Tickers " + record_text(", ".join(row.get("tickers") or [])) if row.get("tickers") else "",
+                    record_text(row.get("industry")), "Incorporated in " + record_text(row["state_of_incorporation"]) if row.get("state_of_incorporation") else "",
+                    record_text(row.get("business_address"))))))
+                if row.get("former_names"):
+                    lines.append("Formerly " + record_text("; ".join(row["former_names"])))
+                lines.extend(record_text(f["form"]) + " filed " + record_text(f["date"]) + (" " + record_link(f["url"]) if f.get("url") else "")
+                             for f in row.get("recent_filings") or [])
     elif kind == "reverse":
         if result["status"] in ("manual", "needs_setup"):
             lines.extend(row["name"] + " " + record_link(row["url"]) for row in rows)
         else:
             for row in rows or []:
+                if "domain" not in row:   # SauceNAO: similarity percent, title and creator
+                    lines.extend(["", " · ".join(filter(None, (record_text(row.get("title")) or "Untitled", record_text(row.get("creator")),
+                                                               record_text(row.get("index")), f"{row['score']:.0f}% similar"))),
+                                  *(record_link(page["url"]) for page in row.get("pages") or [])])
+                    continue
                 score = str(row["score"]) if row["score"] is not None else "unavailable"
                 lines.extend(["", record_text(row["domain"]) + " · match score " + record_text(score),
                               *(record_link(page["url"]) + " · crawled " + record_text(page["crawl_date"] or "date unknown")
@@ -973,6 +978,15 @@ async def brief(args):
     return reply.json()["text"] + f"\n\nFull page: http://127.0.0.1:{port}/brief"
 
 
+async def claudeusage(args):
+    """!claude-usage: how much of the Claude subscription's 5-hour, weekly and
+    per-model weekly (Fable on Max) limits is used and left, and when each
+    resets; a limit Anthropic's answer leaves out is named as such. The same source and words
+    as Nova's plan_usage tool (app/plan_usage.py), asked fresh."""
+    from app import plan_usage
+    return plan_usage.describe(await plan_usage.claude(fresh=True))[:1900]
+
+
 async def weblogin(args):
     """Where to sign in to her page on the internet (with GitHub, app/weblogin.py),
     or with "off" every browser signed out, from the running Nova."""
@@ -997,12 +1011,73 @@ async def weblogin(args):
     return f"Sign in at <{data['url']}> with GitHub. `!weblogin off` signs every browser out."
 
 
-LOOKUPS = {"brief": brief, "weblogin": weblogin, "market": market, "calendar": calendar, "news": news, "anime": anime,
+async def keys(args):
+    """!keys: which API keys in Jacob's apps still work, as NetGuard (the firewall program) last found
+    them. It tries each key against its own provider's free account endpoint; nothing here spends model
+    tokens or provider credit. "check" asks NetGuard to try every key again first."""
+    import asyncio
+    from datetime import datetime
+
+    import httpx
+    base = str(toolkit.ctx.cfg.get("netguard_url") or "http://127.0.0.1:7878").rstrip("/")
+    if not base.startswith("http://127.0.0.1:"):
+        return "netguard_url in config.json must be an http://127.0.0.1:<port> address."
+    try:
+        async with httpx.AsyncClient(timeout=15) as http:
+            if args[:1] == ["check"]:
+                r = await http.post(f"{base}/api/keys-refresh", json={}, headers={"X-Netguard": "1"})
+                if r.status_code != 200:
+                    return "NetGuard would not start a new check: " + (r.json().get("error") if r.headers.get("content-type", "").startswith("application/json") else f"HTTP {r.status_code}")
+                await asyncio.sleep(20)
+            r = await http.get(f"{base}/api/keys")
+            r.raise_for_status()
+            data = r.json()
+    except (httpx.HTTPError, ValueError):
+        return "NetGuard isn't answering, so there are no key checks to show. NewsMap starts it; check the Firewall panel."
+    if not data.get("enabled"):
+        return "Key checks are switched off in NetGuard's settings ([keys] enabled)."
+
+    def when(t):
+        return datetime.fromtimestamp(t).strftime("%b %d %H:%M").replace(" 0", " ") if t else ""
+
+    def where(k):
+        return f"{k['provider']} ({', '.join(k['used_by'][:3])})" if k.get("used_by") else k["provider"]
+
+    groups = {}
+    for k in data.get("keys", []):
+        groups.setdefault(k.get("status"), []).append(k)
+    lines = [f"**API keys** (NetGuard tries each one every {data.get('refresh_hours', 12)} hours and when it changes)"]
+    bad = groups.get("dead", []) + groups.get("no_credit", [])
+    if bad:
+        lines.append("Not working:")
+        for k in bad:
+            why = "out of credit" if k["status"] == "no_credit" else "refused by the provider"
+            detail = f" ({k['detail']})" if k.get("detail") else ""
+            since = f", since {when(k.get('since'))}" if k.get("since") else ""
+            lines.append(f"- {where(k)}: {why}{detail}{since}")
+    if groups.get("unknown"):
+        lines.append("No clear answer yet (tried again within the hour):")
+        lines += [f"- {where(k)}: {k.get('detail') or 'no answer'}" for k in groups["unknown"]]
+    if groups.get("waiting"):
+        lines.append("Not tried yet: " + ", ".join(where(k) for k in groups["waiting"]))
+    ok = groups.get("ok", [])
+    if ok:
+        lines.append(f"Working ({len(ok)}): " + ", ".join(sorted({k['provider'] for k in ok})))
+    if not data.get("keys"):
+        lines.append("No keys were found in the places NetGuard looks.")
+    if data.get("unchecked"):
+        lines.append("No check known for: " + ", ".join(data["unchecked"]))
+    if bad:
+        lines.append("Replace a key where it is listed and NetGuard checks it again within a minute.")
+    return "\n".join(lines)[:1900]
+
+
+LOOKUPS = {"brief": brief, "claudeusage": claudeusage, "keys": keys, "weblogin": weblogin, "market": market, "calendar": calendar, "news": news, "anime": anime,
            "animeadd": animeadd, "animedel": animedel,
            "subdomains": subdomains, "hosts": hosts, "whois": whois, "expand": expand, "sherlock": sherlock, "maigret": maigret,
            "ip": ip, "ipgeolocation": ipgeolocation, "wifi": wifi, "webcam": webcam, "metadata": metadata, "github": github,
            "records": records, "courts": courts, "recordread": recordread,
-           "emails": emails, "emailinfo": emailinfo, "identity": identity, "harvest": harvest, "osint": osint}
+           "emails": emails, "emailinfo": emailinfo, "identity": identity, "harvest": harvest}
 LOOKUPS.update({kind: research_handler(kind) for kind in
                 ("vt", "urlscan", "exposure", "breaches", "investigations", "research", "researchjob", "briefing")})
 LOOKUPS.update({kind: source_handler(kind) for kind in SOURCE_TOOLS})

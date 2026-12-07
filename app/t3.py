@@ -12,7 +12,7 @@ import secrets
 import sqlite3
 import subprocess
 import webbrowser
-from datetime import datetime, timezone
+from datetime import datetime, UTC
 from pathlib import Path
 from urllib.parse import parse_qs, urlencode, urlsplit
 
@@ -22,6 +22,8 @@ T3_HOME = Path(os.environ.get("T3CODE_HOME") or Path.home() / ".t3")
 LAUNCHER = T3_HOME / "bin" / "t3.cmd"
 STATE_DB = T3_HOME / "userdata" / "statev2.sqlite"
 RUNTIME_STATE = T3_HOME / "userdata" / "server-runtime.json"   # where the running app listens
+SETTINGS = T3_HOME / "userdata" / "settings.json"              # providers switched on, models added by hand
+MODEL_MANIFEST = T3_HOME / "userdata" / "model-manifest.json"  # the app's list of current models
 # Nova's sign-in to T3 Code. A .key file in this folder is never read into chat.
 MCP_TOKEN = Path(os.environ.get("LOCALAPPDATA", Path.home())) / "waifu" / "t3-mcp.key"
 FINISHED = {"completed", "interrupted", "failed", "cancelled", "rolled_back"}   # thread statuses with no work left
@@ -45,22 +47,37 @@ async def _t3(*args, stdin: str | None = None, timeout: float = 90) -> str:
         ELECTRON_RUN_AS_NODE="1", T3CODE_DESKTOP_CLI_LAUNCHER="1",
         T3CODE_HOME=str(T3_HOME), T3CODE_CLI_PATH=str(LAUNCHER),
     )
-    proc = await asyncio.create_subprocess_exec(
-        *_command(), *args,
-        stdin=asyncio.subprocess.PIPE if stdin is not None else asyncio.subprocess.DEVNULL,
-        stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
-        env=env, creationflags=NO_WINDOW,
-    )
-    try:
-        out, err = await asyncio.wait_for(
-            proc.communicate(stdin.encode("utf-8") if stdin is not None else None), timeout
+    command = [*_command(), *args]
+    data = stdin.encode("utf-8") if stdin is not None else None
+    held = []
+
+    # Started and awaited in a worker thread: on Windows, starting a process
+    # blocks for a while (CreateProcess, the virus scanner), and the agent
+    # watchers call this every few seconds. Run on the event loop, it stalled
+    # all of Nova, the status page with her (2026-12-07).
+    def run():
+        proc = subprocess.Popen(
+            command, stdin=subprocess.PIPE if data is not None else subprocess.DEVNULL,
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env, creationflags=NO_WINDOW,
         )
-    except (asyncio.TimeoutError, asyncio.CancelledError):
-        proc.kill()
+        held.append(proc)
+        try:
+            out, err = proc.communicate(data, timeout=timeout)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.communicate()
+            raise TimeoutError(f"t3 did not answer within {timeout:g} s") from None
+        return proc.returncode, out, err
+
+    try:
+        code, out, err = await asyncio.to_thread(run)
+    except asyncio.CancelledError:
+        for proc in held:
+            proc.kill()
         raise
-    if proc.returncode != 0:
+    if code != 0:
         detail = (err or out).decode("utf-8", "replace").strip()
-        raise RuntimeError(detail[-600:] or f"t3 exited with code {proc.returncode}")
+        raise RuntimeError(detail[-600:] or f"t3 exited with code {code}")
     return out.decode("utf-8", "replace").strip()
 
 
@@ -224,9 +241,86 @@ async def start_job(project: str, message: str, cfg: dict, *, title: str = "",
     return thread
 
 
-async def start_thread(project: str, message: str, cfg: dict) -> str:
-    thread = await start_job(project, message, cfg)
-    return f"Started a thread (id {thread['threadId']}). The agent is working on it now."
+def _load(path: Path) -> dict:
+    try:
+        found = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    return found if isinstance(found, dict) else {}
+
+
+def models() -> list[dict]:
+    """Every model a thread can be started on, as {"provider", "label", "slug",
+    "name"}: for each provider switched on in T3 Code, the app's current models
+    for it, then the ones the user added by hand. Read from the app's own
+    settings and model list, since the CLI has no listing for these."""
+    manifest = _load(MODEL_MANIFEST).get("manifest") or {}
+    current, known = manifest.get("currentModels") or {}, manifest.get("providers") or {}
+    found = []
+    for provider, instance in (_load(SETTINGS).get("providerInstances") or {}).items():
+        if not isinstance(instance, dict) or instance.get("enabled") is False:
+            continue
+        driver = instance.get("driver") or provider
+        names = {m.get("slug"): m.get("name") for m in (known.get(driver) or {}).get("models") or [] if isinstance(m, dict)}
+        added = (instance.get("config") or {}).get("customModels") or []
+        seen = set()
+        for model in [*(current.get(driver) or []), *added]:
+            slug, name = (model.get("slug"), model.get("name")) if isinstance(model, dict) else (model, None)
+            if not slug or not isinstance(slug, str) or slug in seen:
+                continue
+            seen.add(slug)
+            found.append({"provider": provider, "label": instance.get("displayName") or provider,
+                          "slug": slug, "name": name or names.get(slug) or slug})
+    return found
+
+
+# Words people say around a model's name that are not part of it.
+_FILLER = {"the", "a", "an", "model", "models", "latest", "newest", "best", "highest", "top",
+           "version", "point", "dot", "on", "with", "use", "using", "available"}
+
+
+def _words(text) -> list[str]:
+    spaced = re.sub(r"(?<=[a-z])(?=[A-Z])", " ", str(text or ""))   # claudeMythos -> claude Mythos
+    return re.findall(r"[a-z]+|\d+", spaced.lower())
+
+
+def pick_model(spoken: str, cfg: dict | None = None) -> dict:
+    """The model the user meant by a name as they would say it ("mythos",
+    "opus 5.5", "codex"). Of the models that fit, the highest version wins, so
+    a bare family name means its newest model. Raises with the list of what is
+    there when nothing fits."""
+    words = [w for w in _words(spoken) if w not in _FILLER]
+    named, numbers = [w for w in words if w.isalpha()], [int(w) for w in words if w.isdigit()]
+    available = models()
+    best = None
+    for place, model in enumerate(available if words else []):
+        own = set(_words(model["slug"]) + _words(model["name"]))
+        where = set(_words(model["provider"]) + _words(model["label"]))
+        version = [int(n) for n in re.findall(r"\d+", model["slug"])]
+        if not all(w in own or w in where for w in named) or version[:len(numbers)] != numbers:
+            continue
+        # Its own name first (so "mythos" is a Mythos model, not any model of a
+        # provider called Mythos), then version, then the provider named for it,
+        # then the configured provider, then T3 Code's own order.
+        rank = (sum(w in own for w in named), version, sum(w in where for w in named),
+                model["provider"] == (cfg or {}).get("t3_provider"), -place)
+        if best is None or rank > best[0]:
+            best = (rank, model)
+    if best:
+        return best[1]
+    names = ", ".join(dict.fromkeys(m["name"] for m in available)) or "none could be read from T3 Code"
+    raise RuntimeError(f"T3 Code has no model matching '{str(spoken).strip()[:60]}'. Available: {names}. Nothing was started.")
+
+
+async def start_thread(project: str, message: str, cfg: dict, model: str = "") -> str:
+    """`model` is a model's name as spoken; see pick_model. Without one the
+    project's default is used."""
+    if not str(model or "").strip():
+        thread = await start_job(project, message, cfg)
+        return f"Started a thread (id {thread['threadId']}). The agent is working on it now."
+    chosen = await asyncio.to_thread(pick_model, model, cfg)
+    thread = await start_job(project, message, cfg, provider=chosen["provider"], model=chosen["slug"])
+    return f"Started a thread on {chosen['name']} (id {thread['threadId']}). The agent is working on it now."
 
 
 async def send_to_thread(thread: str, message: str) -> str:
@@ -431,6 +525,24 @@ class _Mcp:
         return result.get("structuredContent") or {}
 
 
+async def continue_on_model(thread: str, provider: str, model: str, message: str) -> None:
+    """Switch a thread to another model and send it a message, so its next turn
+    carries on in the same thread with everything it has done so far. The CLI
+    cannot change a thread's model, so this goes through the MCP endpoint.
+    Raises NotSignedIn when the user has not approved Nova there (or the
+    approval ran out); it never opens the approval page by itself."""
+    thread = _thread_id(thread)
+    try:
+        token = MCP_TOKEN.read_text(encoding="utf-8").strip()
+    except OSError:
+        raise NotSignedIn() from None
+    async with httpx.AsyncClient(timeout=30) as http:
+        mcp = _Mcp(http, _origin(), token)
+        await mcp.open()
+        await mcp.call("t3_thread_configure", threadId=thread, modelSelection={"instanceId": provider, "model": model})
+        await mcp.call("t3_thread_send", threadId=thread, message=message, mode="auto")
+
+
 ALL_PROJECTS = {"all", "*", "all projects", "every project", "everything"}
 
 
@@ -483,7 +595,7 @@ async def archive_threads(project: str = "", threads: str = "", idle_hours=None,
                     if project_id is None:
                         return f"T3 Code did not list that project. {nothing}"
                     scope = {"projectId": project_id}
-                now, cursor = datetime.now(timezone.utc), 0
+                now, cursor = datetime.now(UTC), 0
                 while cursor is not None:
                     page = await mcp.call("t3_thread_list", **scope, cursor=cursor, limit=100, includeSubagents=False)
                     for thread in page["threads"]:

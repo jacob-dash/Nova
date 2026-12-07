@@ -6,8 +6,7 @@ import json
 import math
 import re
 import time
-from datetime import datetime, timedelta, timezone
-from pathlib import Path
+from datetime import datetime, UTC
 from urllib.parse import urlsplit
 
 import httpx
@@ -42,8 +41,11 @@ def sensitive(args, ctx):
     provider = str(args.get("provider", "")).lower()
     if args.get("watch_id"):
         provider = store(ctx).get(args["watch_id"], "watch")["provider"]
-    if provider == "hibp" or "hibp" in str(args.get("providers", "")).lower().replace(" ", "").split(","):
+    listed = str(args.get("providers", "")).lower().replace(" ", "").split(",")
+    if provider == "hibp" or "hibp" in listed:
         return "This sends the supplied email address to Have I Been Pwned. For watches this authorizes recurring checks."
+    if provider == "xposedornot" or "xposedornot" in listed:
+        return "This sends the supplied email address to XposedOrNot. For watches this authorizes recurring checks."
     if provider == "intelx":
         return INTELX_WARNING
     if provider == "webpage" and args.get("action") in ("create", "resume", "check"):
@@ -51,19 +53,20 @@ def sensitive(args, ctx):
 
 
 @toolkit.tool("osint_status", "Show which OSINT services are configured, without exposing credentials.", approval="safe",
-              keywords=["osint", "virustotal", "urlscan", "shodan", "intelx", "intelligence x", "hibp", "spiderfoot"])
+              keywords=["osint", "virustotal", "urlscan", "shodan", "intelx", "intelligence x", "xposedornot", "hibp", "spiderfoot"])
 def osint_status(args, ctx):
     return output(osint.services(ctx))
 
 
-@toolkit.tool("osint_lookup", "Look up existing VirusTotal, urlscan, InternetDB, Shodan, Intelligence X, HIBP or passive SpiderFoot observations. Never uploads files, submits URLs or scans hosts.",
-    {"provider": ("string", ", ".join(osint.PROVIDERS)), "target": ("string", "Domain, public IP, URL, file hash, or email (HIBP, Intelligence X)"),
+@toolkit.tool("osint_lookup", "Look up existing VirusTotal, urlscan, InternetDB, Shodan, Intelligence X, XposedOrNot breach, HIBP or passive SpiderFoot observations. Never uploads files, submits URLs or scans hosts.",
+    {"provider": ("string", ", ".join(osint.PROVIDERS)), "target": ("string", "Domain, public IP, URL, file hash, or email (XposedOrNot, HIBP, Intelligence X)"),
      "target_type": ("string", "Optional: domain, ip, url, hash or email"), **CASE},
     required=["provider", "target"], approval="ask", risk=sensitive,
-    keywords=["shodan", "intelx", "intelligence x", "leak search", "open ports"],
+    keywords=["shodan", "intelx", "intelligence x", "leak search", "open ports", "data breaches", "xposedornot"],
     guide="Use osint_lookup for report-only threat context. shodan gives a public IP's stored open ports, banners and CVE guesses, or a domain's passive DNS (needs a Shodan key). "
           "intelx lists leak, paste and darknet index entries mentioning an email, domain, IP or URL; it returns metadata only, and a mention is not proof of compromise. "
-          "HIBP and Intelligence X checks disclose the requested selector. A provider error or missing report proves nothing. Save findings under a named investigation when requested.")
+          "For an email's known data breaches use xposedornot (free, no key); hibp needs a paid key. "
+          "XposedOrNot, HIBP and Intelligence X checks disclose the requested selector. A provider error or missing report proves nothing. Save findings under a named investigation when requested.")
 async def osint_lookup(args, ctx):
     if args.get("investigation"):
         store(ctx).get(args["investigation"], "investigation")
@@ -144,7 +147,7 @@ def investigation_item(args, ctx):
         raise ValueError("status must be open, resolved or retracted.")
     return output(db.put(kind, {"title": bounded(args["title"], "title", 300),
         "excerpt": bounded(args.get("text"), "text", 12000, False), "source_url": source,
-        "retrieved_at": datetime.now(timezone.utc).isoformat(), "confidence": confidence,
+        "retrieved_at": datetime.now(UTC).isoformat(), "confidence": confidence,
         "evidence_id": supporting, "from_id": args.get("from_id"), "to_id": args.get("to_id"), "status": status},
         case["id"], args.get("item_id")))
 
@@ -217,20 +220,20 @@ LEGACY = {"whois": ("whois_lookup", "domain"), "subdomains": ("find_subdomains",
 
 
 WEB_SOURCES = {"webpage": "capture_public_page", "wayback": "web_archive"}
-WATCH_PROVIDERS = ("virustotal", "urlscan", "internetdb", "shodan", "hibp", "subdomains", "records", "webpage")
+WATCH_PROVIDERS = ("virustotal", "urlscan", "internetdb", "shodan", "xposedornot", "hibp", "subdomains", "records", "webpage")
 
 
 def plan(target, kind, providers="", selector=""):
     defaults = {"domain": ["whois", "subdomains", "email_domain", "virustotal", "urlscan"],
                 "ip": ["internetdb", "virustotal", "urlscan"], "url": ["virustotal", "urlscan"],
-                "hash": ["virustotal"], "username": ["sherlock"], "email": ["hibp"], "records": ["records"]}
+                "hash": ["virustotal"], "username": ["sherlock"], "email": ["xposedornot"], "records": ["records"]}
     if kind not in defaults:
         raise ValueError("target_type must be domain, ip, url, hash, username, email or records.")
     names = [p.strip().lower() for p in providers.split(",") if p.strip()] if providers else defaults[kind]
     if not names or len(names) > 8 or len(names) != len(set(names)):
         raise ValueError("Choose one to eight distinct providers.")
     allowed = {"whois": {"domain"}, "subdomains": {"domain"}, "email_domain": {"domain", "email"},
-               "sherlock": {"username"}, "records": {"records"}, "hibp": {"email"},
+               "sherlock": {"username"}, "records": {"records"}, "xposedornot": {"email"}, "hibp": {"email"},
                "spiderfoot": {"domain", "ip"}, "internetdb": {"ip"}, "urlscan": {"domain", "url", "ip"},
                "shodan": {"domain", "ip"}, "intelx": {"domain", "ip", "url", "email"},
                "virustotal": {"domain", "ip", "url", "hash"}, "webpage": {"url"}, "wayback": {"url"}}
@@ -251,15 +254,21 @@ def plan(target, kind, providers="", selector=""):
 
 
 def job_risk(args, ctx):
-    providers = str(args.get("providers") or "").lower().replace(" ", "").split(",")
-    if args.get("target_type") == "email" and not args.get("providers") or "hibp" in providers:
+    # Split exactly as plan() does: a tab or newline around a name must not
+    # hide it from this check and still run.
+    providers = [p.strip().lower() for p in str(args.get("providers") or "").split(",") if p.strip()]
+    if "hibp" in providers:
         return "This sends the supplied email address to Have I Been Pwned. A watch authorizes recurring checks."
+    if args.get("target_type") == "email" and not providers or "xposedornot" in providers:
+        return "This sends the supplied email address to XposedOrNot. A watch authorizes recurring checks."
     if "intelx" in providers:
         return INTELX_WARNING
     if args.get("job_id") and args.get("action") == "resume":
         job = store(ctx).get(args["job_id"], "job")
         if any(s["provider"] == "hibp" for s in job["steps"]):
             return "Resuming this job sends its email address to Have I Been Pwned."
+        if any(s["provider"] == "xposedornot" for s in job["steps"]):
+            return "Resuming this job sends its email address to XposedOrNot."
         if any(s["provider"] == "intelx" for s in job["steps"]):
             return "Resuming this job sends its selector to Intelligence X."
 
@@ -290,7 +299,7 @@ def enqueue(ctx, args, watch_id=""):
 @toolkit.tool("start_research", "Queue a saved investigation job; returns immediately. Work resumes after restart, with per-source progress, cancellation and results.",
     {"investigation": ("string", "Investigation id"), "target": ("string", "Subject to research"),
      "target_type": ("string", "domain, ip, url, hash, username, email or records"),
-     "providers": ("string", "Optional comma-separated: whois, subdomains, email_domain, sherlock, records, virustotal, urlscan, internetdb, shodan, intelx, hibp, spiderfoot, webpage, wayback"),
+     "providers": ("string", "Optional comma-separated: whois, subdomains, email_domain, sherlock, records, virustotal, urlscan, internetdb, shodan, intelx, xposedornot, hibp, spiderfoot, webpage, wayback"),
      "selector": ("string", "Optional CSS selector for the webpage provider")},
     required=["investigation", "target", "target_type"], approval="ask", risk=job_risk,
     keywords=["research job", "background research"],
@@ -368,7 +377,7 @@ async def legacy_lookup(ctx, step):
         data = [{k: r.get(k) for k in ("url", "title", "snippet", "source_ids")} for r in parsed.get("results", [])]
         sources = dict(sources, records=next((r.get("url") for r in parsed.get("results", []) if r.get("url")), sources["records"]))
     return {"provider": step["provider"], "target": step["target"], "status": status,
-            "confidence": "candidate", "retrieved_at": datetime.now(timezone.utc).isoformat(),
+            "confidence": "candidate", "retrieved_at": datetime.now(UTC).isoformat(),
             "source_url": source.group(1) if source else sources[step["provider"]],
             "detail": "Source output retained below; snippets and username matches are candidates.", "data": data,
             "source_output": text[:24000]}
@@ -398,7 +407,7 @@ def snapshot(result):
     if result["provider"] == "webpage":
         return page_research.comparison_text(data)
     if result["provider"] == "urlscan":
-        data = sorted((r.get("id") for r in data or [] if r.get("id")))
+        data = sorted(r.get("id") for r in data or [] if r.get("id"))
     if result["provider"] == "shodan" and isinstance(data, dict):
         # Shodan rescans often; only ports, products, names and CVEs count as a change, not scan times.
         data = {k: v for k, v in data.items() if k != "last_update"}
@@ -474,7 +483,7 @@ async def run_job(ctx, job):
             raise
         except Exception:
             result = {"provider": step["provider"], "target": step["target"], "status": "error",
-                      "retrieved_at": datetime.now(timezone.utc).isoformat(), "detail": "Source failed; no conclusion drawn."}
+                      "retrieved_at": datetime.now(UTC).isoformat(), "detail": "Source failed; no conclusion drawn."}
         # A fixed evidence id makes replay after an interrupted commit idempotent.
         evidence_id = job["id"] + "_" + str(index)
         with db.transaction():
@@ -545,7 +554,7 @@ async def research_watch(args, ctx):
 async def briefing_data(ctx, include_calendar=False):
     from app import newsmap
     db = store(ctx)
-    result = {"created_at": datetime.now(timezone.utc).isoformat(), "sources": {},
+    result = {"created_at": datetime.now(UTC).isoformat(), "sources": {},
               "alerts": db.list("alert", limit=20), "jobs": db.list("job", limit=10)}
     async def capture(name, operation):
         try:

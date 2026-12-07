@@ -1,5 +1,5 @@
 <!doctype html>
-<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="theme-color" content="#0b0c0e"><title>Morning Brief</title><link rel="stylesheet" href="brief.css"><script src="brief.js" defer></script></head>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="theme-color" content="#0b0c0e"><title>Morning Brief</title><script src="tv.js"></script><link rel="stylesheet" href="brief.css"><script src="brief.js" defer></script></head>
 <body>
 <svg width="0" height="0" style="position:absolute" aria-hidden="true">
   <defs>
@@ -13,7 +13,7 @@
 <header class="top">
   <div class="hello"><h1 id="greeting">Morning brief</h1><p id="date"></p></div>
   <p id="since" class="since"></p>
-  <div class="right"><div id="glance" class="glance"></div><div class="clockbox"><span id="clock"></span><small id="updated">Gathering…</small></div></div>
+  <div class="right"><div id="glance" class="glance"></div><div class="clockbox"><span id="clock"></span><small id="updated" role="button" data-tv-focus data-tv-autofocus title="Gather it again now">Gathering…</small></div></div>
 </header>
 <main class="grid">
   <div class="col">

@@ -13,7 +13,7 @@ import os
 import re
 import shutil
 import tempfile
-from datetime import datetime, timezone
+from datetime import datetime, UTC
 from pathlib import Path
 
 from .common import LookupError_, clean, failure, lines_text
@@ -60,7 +60,7 @@ def link(ctx, case_id, suffix=""):
 
 def when(stamp):
     try:
-        return datetime.fromtimestamp(float(stamp), timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
+        return datetime.fromtimestamp(float(stamp), UTC).strftime("%Y-%m-%d %H:%M UTC")
     except (TypeError, ValueError, OSError):
         return clean(stamp, 40)
 
@@ -93,7 +93,7 @@ def card(item):
 
 def render(case, items):
     e = html.escape
-    made = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
+    made = datetime.now(UTC).strftime("%Y-%m-%d %H:%M UTC")
     groups = {kind: [i for i in items if i["kind"] == kind] for kind in KINDS}
     sources = sorted({safe_href(i.get("source_url")) for i in items} - {""})
     out = ["<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\">",

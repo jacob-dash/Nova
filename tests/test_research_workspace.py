@@ -9,12 +9,10 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
 import httpx
-from fastapi import FastAPI
 
 from app import osint, toolkit
 from app.memory import Memory
 from app.research import ResearchStore, _stores, store
-from app.research_api import router
 from plugins import research
 
 
@@ -25,7 +23,11 @@ def unpack(text):
 class ResearchTests(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
         self.folder = tempfile.TemporaryDirectory()
-        self.ctx = SimpleNamespace(data_dir=Path(self.folder.name), cfg={}, say=AsyncMock(return_value=False), tell_page=AsyncMock())
+        # Keep the PC's real %LOCALAPPDATA%\waifu\*.key files out of these tests.
+        home = patch("app.lookups.common.HOME", Path(self.folder.name) / "keys")
+        home.start()
+        self.addCleanup(home.stop)
+        self.ctx =SimpleNamespace(data_dir=Path(self.folder.name), cfg={}, say=AsyncMock(return_value=False), tell_page=AsyncMock())
         self.db = store(self.ctx)
         self.case = self.db.put("investigation", {"title": "Example investigation", "status": "open"})
 
@@ -265,7 +267,7 @@ class ResearchTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.db.get("daily_briefing_schedule")["last_date"], today)
 
     async def test_sherlock_helper_is_used_instead_of_queue_receipt(self):
-        from plugins import sherlock
+        from plugins import sherlock  # noqa: F401  (importing it registers sherlock_search)
         entry = toolkit.registry["sherlock_search"]
         helper = AsyncMock(return_value="Sherlock public username search: example.\nReport: sample.txt\n[+] GitHub: https://github.com/example")
         with patch.dict(entry.handler.__globals__, {"await_sherlock": helper}):

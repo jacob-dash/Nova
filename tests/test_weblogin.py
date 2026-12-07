@@ -1,6 +1,11 @@
 """The sign-in gate in front of her page on the internet (app/weblogin.py).
 
 Signing in is GitHub only; these run against a stand-in for github.com."""
+import base64
+import hashlib
+import hmac
+import json
+import os
 import tempfile
 import time
 import unittest
@@ -210,9 +215,26 @@ class GateTest(unittest.TestCase):
     def test_failures_are_throttled_per_address(self):
         c = self.tunnel("198.51.100.1")
         for _ in range(weblogin.PER_ADDRESS):
-            self.back(c, "made-up")
+            self.start(c)                                         # a sign-in this browser started...
+            self.back(c, "made-up")                               # ...coming back wrong
         self.assertEqual(c.get("/auth/github", follow_redirects=False).status_code, 429)
         self.signed_in("198.51.100.2")                            # someone else is not held up
+
+    def test_another_site_cannot_lock_the_owner_out(self):
+        # A page elsewhere can make the owner's browser fetch the callback (an
+        # <img>), but without the sign-in cookie, which is not counted.
+        c = self.tunnel("198.51.100.7")
+        for _ in range(weblogin.PER_ADDRESS * 3):
+            self.assertEqual(self.back(c, "made-up").status_code, 403)
+        self.signed_in("198.51.100.7")
+
+    def test_strangers_starting_sign_ins_cannot_push_the_owners_out(self):
+        owner = self.tunnel("198.51.100.8")
+        state = self.start(owner)
+        for i in range(weblogin.GITHUB_PENDING + 20):
+            self.start(self.tunnel(f"203.0.113.{i % 3}"))         # a few addresses, in a loop
+        self.assertLessEqual(len(self.gate.github_states), weblogin.GITHUB_PENDING)
+        self.assertEqual(self.back(owner, state).status_code, 200)
 
     def test_strangers_failing_cannot_lock_the_owner_out(self):
         for i in range(60):   # many addresses, each under its own limit, together far past 100
@@ -285,6 +307,40 @@ class GateTest(unittest.TestCase):
             self.assertIn("not set up", page)
             self.assertEqual(c.get("/auth/github", follow_redirects=False).status_code, 401)
             self.assertEqual(c.get("/auth/github/callback?code=x&state=y", follow_redirects=False).status_code, 401)
+
+    def test_the_sphere_gateway_vouches_without_a_cookie(self):
+        key = os.urandom(32)
+        (self.dir / "shared.key").write_text(key.hex(), encoding="utf-8")
+        old = os.environ.get("SPHERE_AUTH_KEY_FILE")
+        os.environ["SPHERE_AUTH_KEY_FILE"] = str(self.dir / "shared.key")
+        self.addCleanup(lambda: os.environ.pop("SPHERE_AUTH_KEY_FILE") if old is None
+                        else os.environ.__setitem__("SPHERE_AUTH_KEY_FILE", old))
+
+        def mint(host=HOST, sub=OWNER, exp=60, k=key):
+            b64 = lambda b: base64.urlsafe_b64encode(b).rstrip(b"=").decode()
+            body = b64(json.dumps({"sub": str(sub), "login": "x", "host": host, "amr": ["hwk"],
+                                   "iat": int(time.time()), "exp": int(time.time()) + exp}).encode())
+            return f"v1.{body}." + b64(hmac.new(k, f"v1.{body}".encode(), hashlib.sha256).digest())
+
+        c = self.tunnel()
+        self.assertIn('href="/.sphere/login"', c.get("/login").text)   # offered beside GitHub
+        r = c.get("/api/status", headers={"x-sphere-auth": mint()})
+        self.assertEqual(r.json(), {"ok": True})
+        self.assertNotIn("set-cookie", r.headers)                       # the gateway sends it every time
+        self.assertEqual(c.get("/login", headers={"x-sphere-auth": mint()}, follow_redirects=False).status_code, 303)
+        with c.websocket_connect("/ws", headers={"host": HOST, "origin": f"https://{HOST}",
+                                                 "x-sphere-auth": mint()}) as ws:
+            self.assertEqual(ws.receive_json(), {"hello": True})
+        for bad in (mint(host="other.example.com"), mint(sub=999), mint(exp=-5),
+                    mint(k=os.urandom(32)), mint()[:-2] + "AA", "made-up"):
+            self.assertEqual(c.get("/api/status", headers={"x-sphere-auth": bad}).status_code, 401, bad)
+        with self.assertRaises(Exception):
+            with c.websocket_connect("/ws", headers={"host": HOST, "origin": f"https://{HOST}",
+                                                     "x-sphere-auth": mint(host="other.example.com")}):
+                pass
+        self.assertEqual(c.post("/mcp", headers={"x-sphere-auth": mint()}).status_code, 404)   # still never
+        (self.dir / "shared.key").unlink()                              # no key: the header means nothing
+        self.assertEqual(c.get("/api/status", headers={"x-sphere-auth": mint()}).status_code, 401)
 
     def test_off_without_a_hostname(self):
         gate = weblogin.Gate({}, self.dir)

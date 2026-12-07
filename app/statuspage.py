@@ -35,6 +35,8 @@ PAGES = {
     "/dashboard": ("dashboard.html", "text/html; charset=utf-8"),
     "/dashboard.css": ("dashboard.css", "text/css; charset=utf-8"),
     "/dashboard.js": ("dashboard.js", "text/javascript; charset=utf-8"),
+    # TV browsers: big text and remote-control navigation, shared with Nova's pages.
+    "/tv.js": ("tv.js", "text/javascript; charset=utf-8"),
     "/status/logo.svg": ("status/logo.svg", "image/svg+xml"),
     "/status/favicon-32.png": ("status/favicon-32.png", "image/png"),
     "/status/apple-touch-icon.png": ("status/apple-touch-icon.png", "image/png"),
@@ -59,7 +61,7 @@ STATUSES = ("up", "degraded", "down", "unknown")
 FAULTS = ("down", "disconnected", "unhealthy")
 # The checks' own wording (app/dashboard.py); anything else becomes PROBLEM.
 DETAILS = ("Healthy", "Responding", "No response", "Port open", "Reports it is not ok", "Connected",
-           "Not running", "Not set up (game_link)", "Running, not on a server", "Joining")
+           "Not running", "Not set up (game_link)", "Running, not on a server", "Joining", "Idle, game closed")
 PROBLEM = "Reports a problem"
 HEADERS = {
     # "private" keeps Cloudflare from turning this into max-age=14400 for the browser
@@ -111,7 +113,7 @@ def _pick(source, keys, length=40):
 
 def _detail(text):
     text = str(text or "")
-    return text if text in DETAILS or re.fullmatch(r"HTTP \d{3}", text) else PROBLEM if text else None
+    return text if text in DETAILS or re.fullmatch(r"HTTP \d{3}|Reconnecting \(\d{1,3} min\)", text) else PROBLEM if text else None
 
 
 def _repair(repair):

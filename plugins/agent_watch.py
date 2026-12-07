@@ -24,9 +24,9 @@ import asyncio
 import json
 import threading
 import time
-from datetime import datetime, timezone
+from datetime import datetime
 
-from app import t3, toolkit
+from app import presence, t3, toolkit
 from app.repair import TITLE as REPAIR_TITLE
 
 POLL_SECONDS = 30
@@ -34,7 +34,6 @@ TICK_SECONDS = 5          # how often held news is offered to her again
 KEEP_EVENTS = 100
 STALE_HOURS = 12          # news older than this when she gets to it is logged, not spoken
 SUMMARY_CHARS = 500
-AWAY_MINUTES = 30
 QUIET_STATES = {"idle"} | t3.FINISHED          # anything else counts as working
 BAD = {"failed", "interrupted", "cancelled", "rolled_back"}
 _lock = threading.Lock()
@@ -150,26 +149,6 @@ async def sweep(ctx) -> list[dict]:
 
 
 # --------------------------------------------------------------- speaking ----
-def _away(ctx) -> bool:
-    """The same test the reminders use: no keyboard, mouse or word to her lately."""
-    import ctypes
-
-    class LastInput(ctypes.Structure):
-        _fields_ = [("cbSize", ctypes.c_uint), ("dwTime", ctypes.c_uint)]
-
-    limit = ctx.cfg.get("reminder_away_minutes", AWAY_MINUTES)
-    if not limit:
-        return False
-    quiet = time.time() - getattr(ctx, "last_heard", 0.0)
-    try:
-        info = LastInput(ctypes.sizeof(LastInput), 0)
-        if ctypes.windll.user32.GetLastInputInfo(ctypes.byref(info)):
-            quiet = min(quiet, ((ctypes.windll.kernel32.GetTickCount() - info.dwTime) & 0xFFFFFFFF) / 1000)
-    except (AttributeError, OSError):
-        return False
-    return quiet >= float(limit) * 60
-
-
 def _describe(event) -> str:
     where = f"in the {event['project']} project" if event["project"] else ""
     if event["kind"] == "waiting":
@@ -190,7 +169,7 @@ async def _tell(ctx) -> None:
     if not state:
         return
     untold = [e for e in state["events"] if not e.get("told")]
-    if not untold or state.get("muted_until", 0) > time.time() or _away(ctx):
+    if not untold or state.get("muted_until", 0) > time.time() or presence.away(ctx):
         return
     fresh = [e for e in untold if time.time() - e["at"] < STALE_HOURS * 3600]
     if fresh:

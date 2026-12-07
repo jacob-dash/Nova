@@ -266,3 +266,22 @@ button svg {
 }
 
 @media (prefers-reduced-motion: reduce) { .sparkles i, .tool, .toast, #caption .line { animation: none; } .puff { display: none; } }
+
+/* ---- TV browsers (html.tv, set by tv.js): read from across the room, driven by a remote ----
+   The panels, buttons and bar are zoomed; the stage with her canvas is not, so the avatar's
+   own pointer maths stays as it is. Offsets below are in zoomed pixels (32 x 1.5 = 48 on
+   screen), which keeps everything clear of a TV's overscan edge. */
+html.tv { --tv-ring: #c2187a; }
+html.tv #btn-companion, html.tv #companion-panel, html.tv #btn-settings, html.tv #btn-wall, html.tv #btn-jobs,
+html.tv #settings, html.tv #jobs-panel, html.tv #toasts, html.tv #caption, html.tv #bar { zoom: 1.5; }
+html.tv #btn-companion { top: 32px; left: 32px; }
+html.tv #toasts { top: 82px; left: 32px; max-height: 55%; }
+html.tv #btn-settings { top: 32px; right: 32px; opacity: 1; }
+html.tv #btn-wall, html.tv #btn-jobs { top: 32px; right: 78px; opacity: 1; }
+html.tv #btn-wall:not([hidden]) ~ #btn-jobs { right: 124px; }
+html.tv #settings { top: 80px; right: 32px; max-height: calc(100% - 140px); }
+html.tv #jobs-panel { top: 80px; right: 32px; bottom: 100px; }
+html.tv #companion-panel { top: 32px; left: 32px; bottom: 100px; }
+html.tv #bar { bottom: 32px; }
+html.tv #caption { bottom: 96px; }
+html.tv #caption .line { max-height: 22vh; }

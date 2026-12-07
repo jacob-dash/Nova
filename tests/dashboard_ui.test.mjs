@@ -27,7 +27,7 @@ test('monitor shows five tiles, 24h health and response chart, live with no cont
  assert.equal(tiles.length,5);
  assert.match(text(tiles[2]),/100%/);
  assert.match(text(tiles[1]),/Down/);
- assert.match(text(tiles[4]),/19.8 TPS.*7.*1h 6m/);
+ assert.match(text(tiles[4]),/19\.8\s*TPS.*7.*1h 6m/);
  assert.match(text(tiles[0]),/<b>claude<\/b>/); // untrusted text stays text
  const health=elements.get('health-chart').children;
  assert.equal(health.filter(n=>n.tagName==='svg').length,5);

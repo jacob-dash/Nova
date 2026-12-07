@@ -79,3 +79,114 @@ inspection; the plugin does not delete them or archive any thread.
 
 Disable `bot_teams` in `disabled_tools` to unload the tools and scheduler, or
 disable `t3_team_start` to prevent queued launches. Existing T3 agents continue.
+
+## Running work while you are away
+
+These are all off until you turn them on in `config.json`, then restart Nova.
+
+### Start later (`start_at`)
+
+Say "do it tonight" or "start at 06:00" and Nova passes `start_at` to
+`t3_team_start`: `now` (default), `tonight` (the next `bot_team_night_start`,
+default `01:00`), `HH:MM` (its next occurrence) or an ISO date and time within
+14 days. The team shows as `scheduled` with `starts_at` until then.
+"Start that team now" uses `t3_team_manage` `start_now`.
+
+### Checks before a job counts as done (`bot_team_checks`)
+
+```json
+"bot_team_checks": {"Nova": ["%LOCALAPPDATA%\waifu\venv\Scripts\python.exe -m unittest tests.test_bot_teams"]}
+```
+
+Keys are T3 project names or folders; values are commands Nova runs herself,
+in order, in the job's folder (its worktree, or the project folder for a
+shared job), each with a time limit of `bot_team_check_seconds` (default 900).
+Only this file supplies commands; never an agent, issue or task file. While
+they run the job shows `verifying` and its dependents wait. When they pass the
+job is `completed` and `checks` lists them. When one fails the agent gets one
+more turn with the failing output; if they fail again the job is
+`failed_checks`, which blocks dependents like any failure and can be retried.
+`read_only` jobs are not checked.
+
+### Temporary errors are retried
+
+A thread that fails with an overloaded, 429 or 5xx error from the provider is
+queued again by itself, at most twice, after 2 and then 4 minutes, on a new
+branch for worktree jobs. Other failures, usage limits included, still wait for
+you. Launches whose outcome is unknown are still never repeated.
+
+### Holding launches
+
+- `bot_team_host_limits`: `{"cpu": 85, "memory": 90}` holds new launches while
+  the PC is busier than that (a game, a stream). 0 means no limit.
+- `bot_team_quota_hold_percent`: e.g. `95` holds new launches while the Claude
+  plan's 5-hour or weekly usage is at or over that. Running agents are not
+  stopped. `t3_team_status` shows `launches_held` with the reason.
+
+### Claude plan usage
+
+Ask "how much of my Claude plan is left?" (`plan_usage`), send `!claude-usage`
+(or `!limits`) in the Discord DM, or open `/api/plan-usage`. Nova reads it the way Claude Code does, with Claude Code's
+sign-in on this PC. The sign-in is never logged, shown or refreshed by Nova; if
+it has expired, open Claude Code once.
+
+### GitHub issues to draft pull requests (`issue_worker`)
+
+```json
+"issue_worker": {"enabled": true, "repos": {"jacob-dash/Nova": "Nova"},
+                 "label": "for:nova", "poll_minutes": 5, "night_only": false}
+```
+
+`repos` maps each GitHub repo to its T3 project (name or folder, a clone of
+that repo). Every `poll_minutes` Nova lists open issues with the label.
+Two locks, checked by GitHub account id (so a username change does not matter),
+with no setting that widens them:
+
+- **Your own repos only.** A repo must be owned by the account `gh` is signed
+  in as. Organization repos are refused even if listed, including
+  organizations you belong to or own, and so are other people's repos. The
+  project's `origin` remote must also be that repo, so a push cannot land
+  anywhere else. Both are checked again before anything is pushed or posted.
+- **Your own issues only.** Only issues opened by that same account are taken.
+  Anyone else's, bots included, are ignored, because their text would steer an
+  agent with full access to this PC.
+
+Each issue becomes a one-job team in a worktree from the
+repo's default branch (fetched first). The agent commits but does not push.
+When the job is done and the checks pass, Nova pushes the branch, opens a draft
+pull request that says `Closes #N`, and comments the link on the issue. A
+blocked job, or one with no commits, gets one comment instead. Nothing is ever
+merged. `night_only` starts issue teams at `bot_team_night_start`. To redo one,
+retry its job; a new pull request follows.
+
+### Drop folder (`task_inbox`)
+
+With `"task_inbox": true`, files saved in `data/inbox` become teams:
+
+```
+project: Nova
+title: Fix the README spelling
+start: tonight
+
+Fix the spelling mistakes in README.md and docs/guide.md.
+```
+
+`.txt`/`.md` take the header lines above (`project` required, `mode` is
+`shared` or `read_only`). `.json` takes `{"project", "request", "mode",
+"start_at"}` for one job, or the full `t3_team_start` fields with a `plan`.
+Done files move to `data/inbox/done`, rejected ones to `data/inbox/failed` with
+a `.error.txt`.
+
+### Other agents on this PC (`mcp_tasks`)
+
+With `"mcp_tasks": true`, Nova serves `POST http://127.0.0.1:8777/mcp/tasks`
+(Streamable HTTP MCP) with `queue_task`, `task_status` and `plan_usage`. The
+bearer token is made on first start in `%LOCALAPPDATA%\waifu\mcp-tasks.key`.
+It is refused through the tunnel even with the token. For Claude Code:
+
+```
+claude mcp add --transport http nova-tasks http://127.0.0.1:8777/mcp/tasks --header "Authorization: Bearer TOKEN"
+```
+
+Tasks queued this way skip Nova's approval prompt, so treat the token like a
+password. At most 20 tasks an hour.

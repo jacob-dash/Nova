@@ -144,11 +144,27 @@ art/        editable source artwork for the experimental fox avatar
 ## Running the tests
 
 ```
-%LOCALAPPDATA%\waifu\venv\Scripts\python.exe -m unittest tests.test_companion
-node --test tests/
+%LOCALAPPDATA%\waifu\venv\Scripts\python.exe tests\run_all.py
 ```
 
-Run Python suites one module at a time, as above.
+That runs every suite, a few at a time, and prints one line each: the Python
+ones (one module per process: several register the same tools when imported,
+so `unittest discover` in one process clashes), the `node --test` ones and
+`cargo test` for the Discord bridge. Add words to run only the suites whose
+names contain them (`tests\run_all.py voice cli`), `--no-rust` to skip the
+bridge, `-v` to see the output of passing suites. One suite by hand:
+
+```
+%LOCALAPPDATA%\waifu\venv\Scripts\python.exe -m unittest tests.test_companion
+node --test tests/speech_text.test.mjs
+```
+
+With `pip install -r requirements-dev.txt` the run also has a `lint` suite
+(`ruff check`, set up in `pyproject.toml` to report mistakes, not style).
+
+`tests\reply_timing.py` measures how long her replies take (first word, first
+sound, tools, answer) against a copy of Nova it sets up, so that test messages
+never join your real conversation. Its first lines say how to use it.
 
 ## Credits
 

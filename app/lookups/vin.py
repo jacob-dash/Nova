@@ -1,7 +1,6 @@
 """!vin VIN: decode one vehicle identification number with NHTSA vPIC, and
 list recalls for that make, model and year. Both are free US government APIs
 with no key. A VIN describes a vehicle, never its owner."""
-import asyncio
 import re
 
 from .common import LookupError_, failure, get_json, lines_text, one_word, rows
@@ -83,7 +82,7 @@ async def report(text, ctx=None):
         car = await decode(vin)
         try:
             found = await recalls(car.get("Make"), car.get("Model"), car.get("ModelYear"))
-        except (LookupError_, OSError, asyncio.TimeoutError):
+        except (TimeoutError, LookupError_, OSError):
             found = None
         return render(vin, car, found, check_digit_ok(vin))
     except Exception as e:

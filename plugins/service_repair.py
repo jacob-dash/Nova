@@ -11,36 +11,15 @@ Like the agent watcher, nothing is said to an empty desk: after
 import asyncio
 import time
 
-from app import dashboard, toolkit
+from app import dashboard, presence, toolkit
 
 TICK_SECONDS = 5
 STALE_HOURS = 12
-AWAY_MINUTES = 30
 
 
 def _repairer():
     monitor = dashboard.monitor
     return monitor.repair if monitor and monitor.repair.opt["enabled"] else None
-
-
-def _away(ctx) -> bool:
-    """The same test the reminders use: no keyboard, mouse or word to her lately."""
-    import ctypes
-
-    class LastInput(ctypes.Structure):
-        _fields_ = [("cbSize", ctypes.c_uint), ("dwTime", ctypes.c_uint)]
-
-    limit = ctx.cfg.get("reminder_away_minutes", AWAY_MINUTES)
-    if not limit:
-        return False
-    quiet = time.time() - getattr(ctx, "last_heard", 0.0)
-    try:
-        info = LastInput(ctypes.sizeof(LastInput), 0)
-        if ctypes.windll.user32.GetLastInputInfo(ctypes.byref(info)):
-            quiet = min(quiet, ((ctypes.windll.kernel32.GetTickCount() - info.dwTime) & 0xFFFFFFFF) / 1000)
-    except (AttributeError, OSError):
-        return False
-    return quiet >= float(limit) * 60
 
 
 def _describe(event) -> str:
@@ -54,7 +33,7 @@ async def tell(ctx) -> bool:
     """Offer the untold repair news to her. True when it was passed on (or was too old to say)."""
     repairer = _repairer()
     untold = repairer.untold() if repairer else []
-    if not untold or _away(ctx):
+    if not untold or presence.away(ctx):
         return False
     fresh = [e for e in untold if time.time() - e["at"] < STALE_HOURS * 3600]
     if fresh:

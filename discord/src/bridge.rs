@@ -25,6 +25,7 @@ use tokio::sync::{mpsc, oneshot, Notify};
 use tokio::task::spawn_local;
 
 const NO_WINDOW: u32 = 0x0800_0000; // nothing the bridge starts ever shows a console
+const HELPER_EXIT_WAIT: Duration = Duration::from_secs(10); // a call helper still running this long after saying it quits is ended
 
 pub struct Test {
     pub text: String,
@@ -115,7 +116,12 @@ struct State {
     ringing: bool,
     unsent: bool,
     handing: bool,
+    // Sherlock results and reminders already posted while this bridge runs,
+    // so one whose file cannot be deleted or saved afterwards is not posted
+    // again every few seconds.
+    sent: HashSet<String>,
     counter: u64,
+    netguard_seen: Option<bool>, // whether NetGuard's key list answered last time
 }
 
 pub struct App {
@@ -127,6 +133,25 @@ pub struct App {
     test: Option<Test>,
     voice: bool, // Nova has a voice
     st: RefCell<State>,
+}
+
+/// Clears one of the busy flags in State when dropped, so a task that panics
+/// part-way does not leave its feature switched off until the next restart.
+struct Busy {
+    app: Rc<App>,
+    flag: fn(&mut State) -> &mut bool,
+}
+impl Busy {
+    fn new(app: &Rc<App>, flag: fn(&mut State) -> &mut bool) -> Busy {
+        Busy { app: app.clone(), flag }
+    }
+}
+impl Drop for Busy {
+    fn drop(&mut self) {
+        if let Ok(mut st) = self.app.st.try_borrow_mut() {
+            *(self.flag)(&mut st) = false;
+        }
+    }
 }
 
 struct Typing(tokio::task::JoinHandle<()>);
@@ -319,12 +344,18 @@ impl App {
                     let _ = stderr.read_to_end(&mut err).await;
                 }
             };
-            let _ = tokio::join!(stdout.read_to_end(&mut out), notes);
+            // At most 1 MB is kept, however much it prints.
+            let mut limited = (&mut stdout).take(1 << 20);
+            let _ = tokio::join!(limited.read_to_end(&mut out), notes);
         };
         let why = match tokio::time::timeout(Duration::from_secs(seconds), read).await {
             Err(_) => {
                 let _ = child.kill().await;
                 Some("it took too long".to_string())
+            }
+            Ok(()) if out.len() >= 1 << 20 => {
+                let _ = child.kill().await; // it would wait forever to print the rest
+                None
             }
             Ok(()) => match child.wait().await {
                 Ok(status) if status.success() => None,
@@ -332,7 +363,6 @@ impl App {
                 Err(e) => Some(e.to_string()),
             },
         };
-        out.truncate(1 << 20);
         (String::from_utf8_lossy(&out).into_owned(), String::from_utf8_lossy(&err).into_owned(), why)
     }
 
@@ -342,7 +372,9 @@ impl App {
         all.extend_from_slice(words);
         let (out, _, why) = self.python("lookup.py", &all, text::lookup_seconds(what), false).await;
         if !out.trim().is_empty() {
-            return out.trim().to_string();
+            // At most about ten messages of it are posted.
+            let answer = out.trim();
+            return if u16len(answer) > 20000 { format!("{}\n(The answer was too long to post in full.)", cut(answer, 20000)) } else { answer.to_string() };
         }
         log!("lookup {what} failed: {}", why.unwrap_or_else(|| "it printed nothing".into()));
         "I couldn't look that up just now (the reason is in the bridge's log).".to_string()
@@ -396,6 +428,7 @@ impl App {
     /// is posted where it was asked for as soon as it is done.
     async fn run_sherlock_queue(self: &Rc<Self>) {
         self.st.borrow_mut().sherlock_running = true;
+        let _busy = Busy::new(self, |st| &mut st.sherlock_running);
         loop {
             let next = self.st.borrow_mut().sherlock_waiting.pop_front();
             let Some((engine, words, channel)) = next else { break };
@@ -408,7 +441,6 @@ impl App {
             }
             drop(typed);
         }
-        self.st.borrow_mut().sherlock_running = false;
     }
 
     /// Sherlock lookups she was asked for over Discord. Her sherlock_search
@@ -420,8 +452,8 @@ impl App {
         if std::mem::replace(&mut self.st.borrow_mut().handing, true) {
             return;
         }
+        let _busy = Busy::new(self, |st| &mut st.handing);
         self.hand_over().await;
-        self.st.borrow_mut().handing = false;
     }
 
     async fn hand_over(self: &Rc<Self>) {
@@ -443,13 +475,14 @@ impl App {
                 .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
                 .and_then(|job| job["text"].as_str().map(|t| t.trim().to_string()))
                 .unwrap_or_default();
-            if !words.is_empty() {
+            if !words.is_empty() && !self.st.borrow().sent.contains(&name) {
                 let Some(channel) = self.owner_channel("bot").await else { return }; // not signed in yet: at the next look
                 let answer = self.send_sherlock_report(&channel, &words).await;
                 if let Err(e) = self.post(&channel, &answer, true).await {
                     return log!("could not post a queued Sherlock result yet: {e}");
                 }
                 log!("queued sherlock result posted: {name}");
+                self.st.borrow_mut().sent.insert(name.clone());
             }
             if let Err(e) = std::fs::remove_file(&file) {
                 return log!("could not clear a posted Sherlock result: {e}");
@@ -708,6 +741,7 @@ impl App {
         if std::mem::replace(&mut self.st.borrow_mut().ringing, true) {
             return;
         }
+        let _busy = Busy::new(self, |st| &mut st.ringing);
         let now = now_ms();
         let mut told = Vec::new();
         let mut briefs = Vec::new(); // where to post the morning brief, for a wake-up call
@@ -716,6 +750,10 @@ impl App {
             let words = item["text"].as_str().unwrap_or("");
             let late = if now - due > 120e3 { format!("\n(This was due <t:{}:R>; I couldn't reach you until now.)", (due / 1000.0).round() as i64) } else { String::new() };
             let wake = item["wake"].as_bool() == Some(true);
+            let key = format!("reminder {} {}", item["id"], item["due"]);
+            if self.st.borrow().sent.contains(&key) {
+                continue; // posted already; only saving the list failed
+            }
             if let Some((hour, minute, weekdays)) = repeat_of(&item).filter(|_| now - due > 3.0 * 3600e3) {
                 // A daily one missed by hours (the PC was off) is not worth
                 // telling late, least of all a wake-up call at night: next day.
@@ -738,7 +776,11 @@ impl App {
                 }
                 break;
             }
-            self.st.borrow_mut().unsent = false;
+            {
+                let mut st = self.st.borrow_mut();
+                st.unsent = false;
+                st.sent.insert(key);
+            }
             let mut list = self.reminders();
             if let Some(at) = list.iter().position(|r| *r == item) {
                 // A daily one moves on to its next day; a one-off is done.
@@ -761,18 +803,16 @@ impl App {
         // The text is in the DM whatever happens next; now say it out loud too:
         // in the call she is in, or by ringing the owner for it. A wake-up
         // call rings first and the brief is gathered while the phone rings.
-        if !told.is_empty() && self.rings() && self.voice && self.user.as_ref().is_some_and(|u| u.ready.get()) {
-            if !self.tell_helper(json!({ "type": "announce", "items": told })) {
+        if !told.is_empty() && self.rings() && self.voice && self.user.as_ref().is_some_and(|u| u.ready.get())
+            && !self.tell_helper(json!({ "type": "announce", "items": told })) {
                 self.start_helper(json!({ "action": "announce", "items": told }));
             }
-        }
         if let Some(channel) = briefs.into_iter().next() {
             let brief = self.lookup("brief", &[]).await;
             if let Err(e) = self.post(&channel, &format!("**Your morning brief**\n{brief}"), true).await {
                 log!("could not post the morning brief: {e}");
             }
         }
-        self.st.borrow_mut().ringing = false;
     }
 
     // --------------------------------------------------------- call helper ----
@@ -791,7 +831,7 @@ impl App {
         }
         let order = base64::engine::general_purpose::STANDARD.encode(action.to_string());
         let mut command = tokio::process::Command::new(self.cfg.node());
-        command.arg(self.cfg.here.join("bridge.mjs")).arg("--helper").arg(order).current_dir(&self.cfg.here).stdin(Stdio::piped()).stdout(Stdio::null());
+        command.arg(self.cfg.here.join("bridge.mjs")).arg("--helper").arg(order).current_dir(&self.cfg.here).stdin(Stdio::piped()).stdout(Stdio::piped());
         // Whatever Node prints when it crashes goes to the log, through scrub().
         command.stderr(Stdio::piped());
         #[cfg(windows)]
@@ -819,25 +859,76 @@ impl App {
         }
         let what = action["action"].as_str().unwrap_or("call").to_string();
         log!("call helper started ({what}, process {})", child.id().unwrap_or(0));
-        let (tx, mut lines) = mpsc::unbounded_channel::<String>();
-        self.st.borrow_mut().helper = Some(tx);
-        let mut stdin = child.stdin.take();
+        let (tx, lines) = mpsc::unbounded_channel::<String>();
+        self.st.borrow_mut().helper = Some(tx.clone());
         let app = self.clone();
         let began = Instant::now();
+        let clear = move || {
+            let mut st = app.st.borrow_mut();
+            if st.helper.as_ref().is_some_and(|h| h.same_channel(&tx)) {
+                st.helper = None;
+            }
+        };
         spawn_local(async move {
-            let code = loop {
-                tokio::select! {
-                    exit = child.wait() => break exit.ok().and_then(|s| s.code()),
-                    line = lines.recv() => {
-                        if let (Some(line), Some(pipe)) = (line, stdin.as_mut()) {
-                            if pipe.write_all(format!("{line}\n").as_bytes()).await.is_err() { stdin = None; }
-                        }
-                    }
-                }
-            };
-            app.st.borrow_mut().helper = None;
-            log!("call helper finished after {} s{}", began.elapsed().as_secs(), match code { Some(0) | None => String::new(), Some(code) => format!(" (exit code {code})") });
+            let end = supervise_helper(child, lines, HELPER_EXIT_WAIT, clear.clone()).await;
+            clear();
+            if end.killed {
+                log!("call helper was still running {} s after its call was over; ended it", HELPER_EXIT_WAIT.as_secs());
+            }
+            // The helper ends itself outright (see quit() in bridge.mjs), so
+            // after "quitting" any exit code is a normal finish.
+            let normal = end.said_quitting || matches!(end.code, Some(0) | None);
+            log!("call helper finished after {} s{}", began.elapsed().as_secs(), if normal { String::new() } else { format!(" (exit code {})", end.code.unwrap_or(0)) });
         });
+    }
+
+    // ------------------------------------------------------ dead API keys ----
+    /// Read NetGuard's key list (loopback, free) and tell the owner about keys
+    /// that stopped working; see keywatch.rs. DISCORD_KEY_ALERTS=0 turns it
+    /// off, DISCORD_NETGUARD_URL moves it, DISCORD_KEY_ALERT_HOURS (default 9-22) is
+    /// when a message may go out.
+    async fn watch_keys(self: &Rc<Self>) {
+        if !self.on("DISCORD_KEY_ALERTS", true) {
+            return;
+        }
+        let base = match self.cfg.get("DISCORD_NETGUARD_URL") { "" => "http://127.0.0.1:7878", url => url };
+        let Ok(url) = reqwest::Url::parse(base).and_then(|u| u.join("/api/keys")) else { return };
+        if url.scheme() != "http" || url.host_str() != Some("127.0.0.1") {
+            return; // NetGuard only ever answers on loopback
+        }
+        let answer: Option<Value> = match self.web.get(url).timeout(Duration::from_secs(10)).send().await {
+            Ok(r) if r.status().is_success() => r.json().await.ok(),
+            _ => None,
+        };
+        let reachable = answer.is_some();
+        if std::mem::replace(&mut self.st.borrow_mut().netguard_seen, Some(reachable)) != Some(reachable) {
+            log!("{}", if reachable { "reading API key checks from NetGuard" } else { "NetGuard's key list cannot be read (is NetGuard running and up to date?)" });
+        }
+        let Some(answer) = answer else { return };
+        let file = self.cfg.work.join(if self.test.is_some() { "keyalerts.test.json" } else { "keyalerts.json" });
+        let mut told = std::fs::read_to_string(&file).ok().and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
+            .and_then(|v| v.as_object().cloned()).unwrap_or_default();
+        let before = told.clone();
+        let local = chrono::Local::now();
+        let hour = chrono::Timelike::hour(&local);
+        let window = crate::keywatch::hours(match self.cfg.get("DISCORD_KEY_ALERT_HOURS") { "" => "9-22", h => h });
+        let Some(message) = crate::keywatch::decide(&answer, &mut told, local.timestamp(), hour, window) else {
+            if told != before {
+                let _ = std::fs::write(&file, Value::Object(told).to_string());
+            }
+            return;
+        };
+        let Some(channel) = self.owner_channel("bot").await else { return }; // not signed in yet: told again next time
+        match self.post(&channel, &message, true).await {
+            Ok(()) => {
+                log!("told the owner about API keys: {}", message.lines().skip(1).filter(|l| l.starts_with("- ")).count());
+                let partial = file.with_extension("json.tmp");
+                if std::fs::write(&partial, Value::Object(told).to_string()).and_then(|_| std::fs::rename(&partial, &file)).is_err() {
+                    log!("could not save {}", file.display());
+                }
+            }
+            Err(e) => log!("could not post the API key check: {e}"),
+        }
     }
 
     // ------------------------------------------------------------ commands ----
@@ -853,15 +944,11 @@ impl App {
         );
         let answer: String;
         if shared && text::private_lookup(name, rest) {
-            answer = if name == "osint" {
-                "Use `!osint` in our DM; results can contain personal information and requests use paid credits.".to_string()
-            } else {
-                format!("Use `!{name}` in our DM; it reads information from Nova's PC.")
-            };
+            answer = format!("Use `!{name}` in our DM; it reads information from Nova's PC.");
         } else if name == "help" {
             answer = text::help_text(self.calls());
-        } else if let Some(question) = crate::gamelink::question(name) {
-            answer = crate::gamelink::ask(self.cfg.get("DISCORD_GAME_LINK"), question, rest).await;
+        } else if crate::gamelink::question(name).is_some() {
+            answer = crate::gamelink::ask(self.cfg.get(crate::gamelink::link_key(name)), name, rest).await;
         } else if name == "reverse" && !attachments.is_empty() && SUBMIT.is_match(rest) && u16len(rest) <= 4000 {
             let _typed = self.show_typing(channel, false);
             answer = self.attachment_reverse(attachments, rest).await;
@@ -923,25 +1010,20 @@ impl App {
                 Ok(_) if name == "records" && self.st.borrow().record_search_running => {
                     answer = "A public-record search is already running. Please wait for it to finish.".to_string();
                 }
-                Ok(_) if ["harvest", "osint"].contains(&name) && self.st.borrow().discovery_running => {
+                Ok(_) if name == "harvest" && self.st.borrow().discovery_running => {
                     answer = "A provider discovery search is already running. Please wait for it to finish.".to_string();
                 }
                 Ok(words) => {
                     let _typed = self.show_typing(channel, false);
-                    let discovery = ["harvest", "osint"].contains(&name);
+                    let discovery = name == "harvest";
                     {
                         let mut st = self.st.borrow_mut();
                         st.record_search_running |= name == "records";
                         st.discovery_running |= discovery;
                     }
+                    let _records = (name == "records").then(|| Busy::new(self, |st| &mut st.record_search_running));
+                    let _discovery = discovery.then(|| Busy::new(self, |st| &mut st.discovery_running));
                     answer = self.lookup(name, &words).await;
-                    let mut st = self.st.borrow_mut();
-                    if name == "records" {
-                        st.record_search_running = false;
-                    }
-                    if discovery {
-                        st.discovery_running = false;
-                    }
                 }
             }
         }
@@ -1114,16 +1196,21 @@ impl App {
         if let Some((name, rest)) = text::command_in(words) {
             return self.command(name, &rest, channel, via, false, shared).await; // leaves a question she is waiting on open
         }
+        // A yes or no to a question asked here first, even during a call: passed
+        // on to the call helper it would never reach the question, which would
+        // then lapse as a no.
+        let waiting = self.st.borrow().asking.is_some();
+        let answer = if waiting { text::yes_or_no(words) } else { None };
+        if let Some(answer) = answer {
+            self.settle(answer);
+            return;
+        }
         // In a call she answers aloud as well: that is the call helper's.
         if self.forward(channel, words, shared, None) {
             return;
         }
-        if self.st.borrow().asking.is_some() {
-            let answer = text::yes_or_no(words);
-            self.settle(answer == Some(true));
-            if answer.is_some() {
-                return;
-            }
+        if waiting {
+            self.settle(false); // something new takes the question back
         }
         if !shared.is_empty() {
             return self.showed(channel, words, shared).await;
@@ -1150,15 +1237,15 @@ impl App {
         if let Some((name, rest)) = text::command_in(&words) {
             return self.command(name, &rest, channel, via, true, shared).await;
         }
-        if self.forward(channel, written, shared, Some((me, called))) {
-            return;
-        }
         let asked_here = self.st.borrow().asking.as_ref().is_some_and(|a| a.place.is(channel));
         if asked_here {
             if let Some(answer) = text::yes_or_no(&words) {
                 self.settle(answer);
                 return;
             }
+        }
+        if self.forward(channel, written, shared, Some((me, called))) {
+            return;
         }
         if !mentioned {
             return;
@@ -1350,6 +1437,65 @@ impl App {
     }
 }
 
+/// How a call helper ended: its exit code, whether it had said it was
+/// quitting, and whether it had to be ended from here.
+struct HelperEnd {
+    code: Option<i32>,
+    said_quitting: bool,
+    killed: bool,
+}
+
+/// Run one call helper to its end: pass it the lines sent on `lines` (one
+/// JSON message each, on its stdin), and watch its stdout for the one line it
+/// prints as its call is over and it ends itself, {"type":"quitting"} (the
+/// rest of its stdout repeats its log, already in bridge.log, and is only
+/// drained). From that line on, `quitting` is called (the owner's messages
+/// are answered in writing again at once), and if the helper is still running
+/// `exit_wait` later it is ended from here. Until 2026-12-04 every reminder
+/// call left a helper that never exited (Node hung in its own exit), and her
+/// DMs went to it unanswered for hours.
+async fn supervise_helper(mut child: tokio::process::Child, mut lines: mpsc::UnboundedReceiver<String>, exit_wait: Duration, quitting: impl FnOnce()) -> HelperEnd {
+    let (quit_tx, mut quit_rx) = mpsc::unbounded_channel::<()>();
+    if let Some(out) = child.stdout.take() {
+        spawn_local(async move {
+            use tokio::io::AsyncBufReadExt;
+            let mut out = tokio::io::BufReader::new(out).lines();
+            while let Ok(Some(line)) = out.next_line().await {
+                if line.trim() == r#"{"type":"quitting"}"# {
+                    let _ = quit_tx.send(());
+                }
+            }
+        });
+    }
+    let mut stdin = child.stdin.take();
+    let mut quitting = Some(quitting);
+    let mut deadline: Option<Pin<Box<tokio::time::Sleep>>> = None;
+    let mut killed = false;
+    let mut lines_open = true;
+    let code = loop {
+        tokio::select! {
+            exit = child.wait() => break exit.ok().and_then(|s| s.code()),
+            Some(()) = quit_rx.recv(), if quitting.is_some() => {
+                if let Some(said) = quitting.take() { said(); }
+                deadline = Some(Box::pin(tokio::time::sleep(exit_wait)));
+            }
+            _ = async { deadline.as_mut().unwrap().await }, if deadline.is_some() => {
+                deadline = None;
+                killed = true;
+                let _ = child.start_kill();
+            }
+            line = lines.recv(), if lines_open => match (line, stdin.as_mut()) {
+                (None, _) => lines_open = false,
+                (Some(line), Some(pipe)) => {
+                    if pipe.write_all(format!("{line}\n").as_bytes()).await.is_err() { stdin = None; }
+                }
+                (Some(_), None) => {}
+            },
+        }
+    };
+    HelperEnd { code, said_quitting: quitting.is_none(), killed }
+}
+
 // -------------------------------------------------------------- starting ----
 fn process_runs(pid: u32) -> bool {
     let mut command = std::process::Command::new("tasklist");
@@ -1442,6 +1588,7 @@ pub async fn run(cfg: Cfg, test: Option<Test>) -> Result<()> {
             println!("(nothing to send: no words and no picture)");
         }
         app.ring().await; // reminders (kept apart, in reminders.test.json) that are due by now
+        app.watch_keys().await; // NetGuard's key list, remembered apart in keyalerts.test.json
         return Ok(());
     }
 
@@ -1490,7 +1637,7 @@ pub async fn run(cfg: Cfg, test: Option<Test>) -> Result<()> {
     }
     drop(events);
 
-    for (seconds, job) in [(5u64, 0u8), (5, 1), (600, 2)] {
+    for (seconds, job) in [(5u64, 0u8), (5, 1), (600, 2), (600, 3)] {
         let app = app.clone();
         spawn_local(async move {
             loop {
@@ -1498,6 +1645,7 @@ pub async fn run(cfg: Cfg, test: Option<Test>) -> Result<()> {
                 match job {
                     0 => app.ring().await,
                     1 => app.hand_over_sherlock().await,
+                    3 => app.watch_keys().await,
                     _ => app.sweep_shared(),
                 }
             }
@@ -1516,4 +1664,66 @@ pub async fn run(cfg: Cfg, test: Option<Test>) -> Result<()> {
         spawn_local(async move { app.event(account, event).await });
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A stand-in call helper: Node running `script`, piped as nova-bridge pipes the real one.
+    fn helper(script: &str) -> tokio::process::Child {
+        tokio::process::Command::new("node").arg("-e").arg(script).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null()).kill_on_drop(true).spawn().expect("node")
+    }
+
+    fn run<F: Future>(f: F) -> F::Output {
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        tokio::task::LocalSet::new().block_on(&rt, f)
+    }
+
+    #[test]
+    fn a_helper_that_hangs_after_quitting_is_ended() {
+        run(async {
+            // As on 2026-12-04: the call is over, it says so, and never exits.
+            let child = helper(r#"console.log('10:00:26 left the call'); console.log('{"type":"quitting"}'); setInterval(() => {}, 1000);"#);
+            let (_tx, lines) = mpsc::unbounded_channel();
+            let told = Rc::new(Cell::new(false));
+            let t = told.clone();
+            let began = Instant::now();
+            let end = tokio::time::timeout(Duration::from_secs(20), supervise_helper(child, lines, Duration::from_millis(500), move || t.set(true))).await.expect("it was never ended");
+            assert!(told.get(), "her messages were not taken back from it");
+            assert!(end.said_quitting && end.killed);
+            assert!(began.elapsed() < Duration::from_secs(10));
+        });
+    }
+
+    #[test]
+    fn a_helper_that_ends_itself_is_left_to() {
+        run(async {
+            // The new quit() in bridge.mjs: say so, then end the process outright.
+            let child = helper(r#"const end = () => process.kill(process.pid, 'SIGKILL'); setTimeout(end, 500); process.stdout.write('{"type":"quitting"}\n', end); setInterval(() => {}, 1000);"#);
+            let (_tx, lines) = mpsc::unbounded_channel();
+            let end = tokio::time::timeout(Duration::from_secs(20), supervise_helper(child, lines, Duration::from_secs(5), || {})).await.expect("it never ended");
+            assert!(end.said_quitting && !end.killed);
+        });
+    }
+
+    #[test]
+    fn what_the_owner_writes_reaches_the_helper_and_a_call_is_not_cut_short() {
+        run(async {
+            // It only quits when told the call ended; until then it is left alone.
+            let child = helper(r#"require('readline').createInterface({ input: process.stdin }).on('line', (l) => { if (JSON.parse(l).type === 'ended') { console.log('{"type":"quitting"}'); process.exit(0); } });"#);
+            let (tx, lines) = mpsc::unbounded_channel();
+            tx.send(json!({ "type": "wrote", "text": "hi" }).to_string()).unwrap();
+            let sender = tx.clone();
+            spawn_local(async move {
+                tokio::time::sleep(Duration::from_millis(1500)).await;
+                sender.send(json!({ "type": "ended" }).to_string()).unwrap();
+            });
+            let began = Instant::now();
+            let end = tokio::time::timeout(Duration::from_secs(20), supervise_helper(child, lines, Duration::from_millis(300), || {})).await.expect("it never ended");
+            assert!(began.elapsed() >= Duration::from_millis(1400), "ended before the call was over");
+            assert_eq!(end.code, Some(0));
+            assert!(!end.killed);
+        });
+    }
 }

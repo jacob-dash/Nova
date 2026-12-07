@@ -41,11 +41,12 @@ def wav_delivery(audio):
 
 
 def delivery_context(value):
-    """Allowlisted, transient prompt context; clients cannot inject instructions."""
+    """Allowlisted, transient prompt context; clients cannot inject instructions.
+    One paragraph, or "" when there is nothing to say (see server.system_prompt)."""
     movement = value.get("pitch_movement") if isinstance(value, dict) else None
     if movement not in ("varied", "steady", "moderate"):
         return ""
-    return (f"\n\nCurrent spoken turn: measured pitch movement is {movement}. "
+    return (f"Current spoken turn: measured pitch movement is {movement}. "
             "This is an uncertain acoustic cue, not an emotion diagnosis. Consider it "
             "alongside the words and conversation. Do not infer anger, sarcasm, intent "
             "or identity from pitch alone, and do not mention the measurement unprompted.")

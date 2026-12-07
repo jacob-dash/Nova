@@ -155,47 +155,6 @@ async def github_identity_links(args, ctx):
                              "Up to 30 links/keys; no recursive search. No findings does not establish absence."]})
 
 
-@toolkit.tool(
-    "osint_industries_lookup", "Query the official OSINT Industries API using a locally configured key. Uses paid credits.",
-    {"type": ("string", "email, phone, username, name or wallet"), "query": ("string", "One selector to look up")},
-    required=["type", "query"], approval="ask", keywords=["osint industries", "osint.industries"],
-    guide="OSINT Industries lookups use paid credits and send the selector to that provider. Premium modules are disabled. Report provenance, warnings and uncertainty from the response.",
-)
-async def osint_industries_lookup(args, ctx):
-    kind, query = args.get("type"), args.get("query")
-    if kind not in ("email", "phone", "username", "name", "wallet") or not isinstance(query, str) or not 1 <= len(query.strip()) <= 200 or any(ord(c) < 32 for c in query):
-        return "Give type email|phone|username|name|wallet and one query of 1-200 characters."
-    key = os.environ.get("OSINT_INDUSTRIES_API_KEY", "").strip()
-    if not key:
-        keyfile = Path(os.environ.get("LOCALAPPDATA", str(Path.home()))) / "waifu" / "osint-industries.key"
-        try:
-            key = keyfile.read_text(encoding="utf-8").strip()
-        except OSError:
-            pass
-    if not key:
-        return "OSINT Industries is not configured. Set OSINT_INDUSTRIES_API_KEY or %LOCALAPPDATA%\\waifu\\osint-industries.key on the PC. Requires API access and credits. Never send the key in Discord."
-    try:
-        async with httpx.AsyncClient(timeout=75, follow_redirects=False) as client:
-            async with client.stream("POST", "https://api.osint.industries/v2/request", headers={"api-key": key},
-                                     json={"type": kind, "query": query.strip(), "timeout": 60, "exact_match": True, "premium": False}) as response:
-                if response.status_code != 200:
-                    reasons = {401: "API key rejected", 402: "insufficient credits", 429: "rate limited"}
-                    return f"OSINT Industries: {reasons.get(response.status_code, 'request failed')} (HTTP {response.status_code})."
-                body = bytearray()
-                async for chunk in response.aiter_bytes():
-                    body.extend(chunk)
-                    if len(body) > 1_000_000:
-                        return "OSINT Industries response exceeded 1 MB; not displayed. Credits may have been used."
-                data = json.loads(body)
-        # Retain the provider response, including confidence, source and warning fields.
-        serialized = json.dumps(data, ensure_ascii=False).replace(key, "[REDACTED]")
-        if len(serialized) > 10000:
-            return "OSINT Industries response exceeded the 10,000-character display limit; not displayed to avoid dropping provenance. Credits may have been used."
-        return web.UNTRUSTED + "\nOSINT Industries provider results; candidate associations are not verified identity.\n" + serialized
-    except (httpx.HTTPError, ValueError):
-        return "OSINT Industries request failed or returned invalid JSON. Credits may have been used; check the provider before retrying."
-
-
 # Fixed passive sources only. Source keys, if required, remain in the tool's own configuration.
 HARVEST_SOURCES = {"crtsh", "certspotter", "commoncrawl", "duckduckgo", "baidu", "bing", "hunter", "github-code",
                    "hackertarget", "otx", "rapiddns", "subdomaincenter", "threatminer", "urlscan",

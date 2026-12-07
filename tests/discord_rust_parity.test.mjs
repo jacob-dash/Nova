@@ -48,6 +48,9 @@ test('every command and alias is read the same way', { skip: !built && 'nova-bri
   const texts = [];
   for (const alias of Object.keys(js.COMMANDS)) for (const rest of ['', ' x y', '\nmore']) texts.push(`!${alias}${rest}`);
   texts.push('!HELP', '!nonsense', 'hello !help', '! help', '!remind 20m a\nb', '!help   ', '!', '');
+  // A command word may be hyphenated (!claude-usage); nothing else about a hyphen is a command.
+  texts.push('!Claude-Usage', '!claude-usage\tnow', '!claude-', '!-limits', '!claude--usage', '!claude-usages', '!help-me', '!ip-geolocation 8.8.8.8',
+    '!constructor', '!toString x');
   const answers = rust(texts.map((text) => ({ fn: 'command', text })));
   texts.forEach((text, i) => assert.deepEqual(answers[i], plain(js.commandIn(text)), text));
 });
