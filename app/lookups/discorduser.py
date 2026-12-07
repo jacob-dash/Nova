@@ -6,7 +6,7 @@ DISCORD_BOT_TOKEN line of %LOCALAPPDATA%\\waifu\\discord.env. The token is
 never shown."""
 import os
 import re
-from datetime import datetime, timezone
+from datetime import datetime, UTC
 
 from .common import HOME, LookupError_, clean, failure, get_json, lines_text, rows
 
@@ -33,8 +33,8 @@ def normalize(text):
 
 def created(user_id, now=None):
     """(creation time in UTC, age in words) from the snowflake."""
-    when = datetime.fromtimestamp(((user_id >> 22) + EPOCH_MS) / 1000, tz=timezone.utc)
-    days = ((now or datetime.now(timezone.utc)) - when).days
+    when = datetime.fromtimestamp(((user_id >> 22) + EPOCH_MS) / 1000, tz=UTC)
+    days = ((now or datetime.now(UTC)) - when).days
     if days < 0:
         return when, "in the future (not a real ID)"
     years, rest = divmod(days, 365)
@@ -99,7 +99,7 @@ async def report(text, ctx=None):
     try:
         user_id = normalize(text)
         when, _ = created(user_id)
-        if when > datetime.now(timezone.utc):
+        if when > datetime.now(UTC):
             raise LookupError_("That ID would be created in the future, so it is not a real Discord ID.")
         token = bot_token()
         if not token:

@@ -13,7 +13,7 @@ in that investigation (app/research.py)."""
 import asyncio
 import ipaddress
 import re
-from datetime import datetime, timezone
+from datetime import datetime, UTC
 
 from .common import LONG_LIMIT, LookupError_, clean, failure, lines_text
 
@@ -242,7 +242,7 @@ def next_steps(found, deep):
     if found.get("email") and not deep:
         hints.append("`!oracle ... --deep` or `!accounts EMAIL` to check which sites have an account for the email")
     for email in found.get("email", [])[:2]:
-        hints.append(f"`!breaches {email}` for known breaches (HIBP key needed)")
+        hints.append(f"`!breaches {email}` for known breaches (XposedOrNot)")
     for domain in found.get("domain", [])[:2]:
         hints.append(f"`!subdomains {domain}` and `!hosts {domain}` for the wider infrastructure")
     if found.get("phone"):
@@ -252,7 +252,7 @@ def next_steps(found, deep):
 
 def brief(text, found, steps, answers, deep):
     counts = ", ".join(f"{len(v)} {k}" for k, v in found.items())
-    lines = [f"Oracle brief ({datetime.now(timezone.utc).strftime('%Y-%m-%d %H:%M UTC')})",
+    lines = [f"Oracle brief ({datetime.now(UTC).strftime('%Y-%m-%d %H:%M UTC')})",
              f"Identifiers found: {counts}"]
     for kind, values in found.items():
         lines.append(f"- {kind}: " + ", ".join(clean(v, 80) for v in values[:MAX_IDENTIFIERS]))
@@ -275,7 +275,7 @@ def save(ctx, investigation, text, body):
         return "Not saved: no data folder here."
     try:
         item = store(ctx).put("evidence", {
-            "title": "Oracle brief", "source_url": "", "retrieved_at": datetime.now(timezone.utc).isoformat(),
+            "title": "Oracle brief", "source_url": "", "retrieved_at": datetime.now(UTC).isoformat(),
             "confidence": "candidate", "status": "ok", "provider": "oracle", "target": clean(text, 200),
             "excerpt": body[:8000]}, investigation)
     except ValueError as e:

@@ -142,6 +142,9 @@ TOOLS = [
         {
             "project": ("string", "Project name or folder path"),
             "message": ("string", "The full request for the agent, in the user's own terms, with every detail they gave"),
+            "model": ("string", "Only when the user names a model to use: the name as they said it, such as "
+                                "'mythos', 'opus 5.5' or 'codex'. The newest model of that name is picked for "
+                                "you. Leave out otherwise."),
         },
         ["project", "message"],
     ),
@@ -364,7 +367,7 @@ def _path(p: str) -> Path:
 SECRET_SUFFIXES = {".key", ".pem", ".env", ".kdbx", ".ppk", ".pfx", ".p12"}
 SECRET_NAMES = {
     ".env", "discord.env", "credentials.json", ".credentials.json", ".git-credentials",
-    ".netrc", "_netrc", ".claude.json",
+    ".netrc", "_netrc", ".claude.json", "credentials",
 }
 _LOCAL = Path(os.environ.get("LOCALAPPDATA", HOME / "AppData" / "Local"))
 _ROAMING = Path(os.environ.get("APPDATA", HOME / "AppData" / "Roaming"))
@@ -372,7 +375,25 @@ SECRET_FOLDERS = [
     HOME / ".ssh", HOME / ".t3" / "userdata", ROOT / "data" / "cli",
     _LOCAL / "MessengerDock", _ROAMING / "librewolf", _ROAMING / "Mozilla",
     _LOCAL / "Google" / "Chrome" / "User Data", _LOCAL / "Microsoft" / "Edge" / "User Data",
+    # Cloud and developer sign-ins, the tunnel's token, and the Discord app's
+    # own session (its Local Storage holds the account token).
+    HOME / ".aws", HOME / ".azure", HOME / ".kube", HOME / ".docker", HOME / ".config" / "gh",
+    HOME / ".cloudflared", _LOCAL / "cloudflared", _ROAMING / "GitHub CLI", _ROAMING / "discord",
 ]
+# Nova's own folder outside the project holds every API key, the Discord tokens
+# and backups of both under names no list can guess. Only the pictures she makes
+# and takes, her Discord bridge's folder and log files there may be read.
+_HOME_DATA = _LOCAL / "waifu"
+_HOME_DATA_OPEN = ("images", "screenshots", "discord-bridge")
+
+
+def _backup_of_secret(name: str) -> bool:
+    """A copy of a key file under another name: discord.env.bak-gamelink,
+    config.json.before-cloudflare, x.key.old."""
+    parts = name.split(".")
+    if any(f".{p}" in SECRET_SUFFIXES for p in parts[1:-1]):
+        return True
+    return any(name.startswith(n + ".") for n in SECRET_NAMES)
 
 
 def _real(path: Path) -> str:
@@ -401,10 +422,16 @@ def secret_reason(path: Path) -> str | None:
         return "alternate data streams are not read"
     real = _real(path)
     name = os.path.basename(real)
-    if name in SECRET_NAMES or os.path.splitext(name)[1] in SECRET_SUFFIXES:
+    if name in SECRET_NAMES or os.path.splitext(name)[1] in SECRET_SUFFIXES or _backup_of_secret(name):
         return "it holds a key or password"
-    if real in _secret_files():
+    if real in _secret_files() or any(real.startswith(f + ".") for f in _secret_files()):
         return "it holds Nova's keys"
+    home = _real(_HOME_DATA).rstrip(os.sep) + os.sep
+    if real.startswith(home):
+        rest = real[len(home):]
+        first = rest.split(os.sep, 1)[0]
+        if first not in _HOME_DATA_OPEN and not (os.sep not in rest and rest.endswith(".log")):
+            return "Nova's own folder holds her keys and tokens"
     for folder in SECRET_FOLDERS:
         root = _real(folder)
         if real == root or real.startswith(root.rstrip(os.sep) + os.sep):
@@ -412,11 +439,59 @@ def secret_reason(path: Path) -> str | None:
     return None
 
 
+# Places where a written file becomes code or settings that run with no one
+# asked: her own program and plugins (loaded at the next start, and config.json
+# decides which tools ask first), and the folders Windows starts programs from.
+# write_file never writes there; her code is changed by a coding agent or by hand.
+CODE_FOLDERS = [
+    ROOT / "app", ROOT / "plugins", ROOT / "discord", ROOT / "web",
+    _ROAMING / "Microsoft" / "Windows" / "Start Menu" / "Programs" / "Startup",
+    Path(os.environ.get("PROGRAMDATA", "C:\\ProgramData")) / "Microsoft" / "Windows" / "Start Menu" / "Programs" / "Startup",
+]
+
+
+CODE_FOLDERS += [
+    _HOME_DATA / "discord-bridge",          # nova-bridge.exe and its Node packages
+    HOME / ".claude", HOME / ".t3",         # agent settings and hooks run commands
+    HOME / "Documents" / "WindowsPowerShell", HOME / "Documents" / "PowerShell",   # profiles
+    ROOT / "data" / "inbox",                # a file there becomes a full-access T3 team
+]
+# Names Python runs on its own at start-up, wherever they are.
+CODE_NAMES = {"sitecustomize.py", "usercustomize.py"}
+
+
+def _inside(real: str, folder: Path) -> bool:
+    root = _real(folder)
+    return real == root or real.startswith(root.rstrip(os.sep) + os.sep)
+
+
+def write_refusal(path: Path) -> str | None:
+    """Why write_file will not write this file, or None when it may."""
+    why = secret_reason(path)
+    if why:
+        return why
+    real = _real(path)
+    name = os.path.basename(real)
+    if name in CODE_NAMES or name.endswith(".pth"):
+        return "Python runs that file on its own"
+    if f"{os.sep}.git{os.sep}" in real + os.sep:
+        return "git runs the hooks kept there"
+    for folder in CODE_FOLDERS:
+        if _inside(real, folder):
+            return "that folder holds programs that run on their own"
+    # Her project: only data/ (her notes and outputs); the rest is code,
+    # tests and setup scripts that run later.
+    if _inside(real, ROOT) and not _inside(real, ROOT / "data"):
+        return "that folder holds programs that run on their own"
+    return None
+
+
 # PowerShell runs anything, so this is only a tripwire against an obvious
 # attempt, not a wall. A match is refused outright, even with auto-approve on.
 SECRET_COMMAND = re.compile(
     r"discord\.env|credentials\.json|\.git-credentials|\.kdbx|MessengerDock|[\\/]\.ssh\b"
-    r"|[\\/][^\\/\s'\"]*\.(?:key|pem|env|ppk|pfx)\b|(?:^|[\s'\"\\/])\.env\b",
+    r"|[\\/][^\\/\s'\"]*\.(?:key|pem|env|ppk|pfx)\b|(?:^|[\s'\"\\/])\.env\b"
+    r"|\*\.(?:key|pem|env|ppk|pfx)\b|[\\/]\.aws\b|cloudflared[\\/]|config\.json\.|\.env\.",
     re.I,
 )
 
@@ -435,6 +510,8 @@ RUNS_CODE = {
     ".bat", ".cmd", ".com", ".exe", ".msi", ".msc", ".scr", ".pif", ".cpl", ".hta", ".lnk", ".url",
     ".vbs", ".vbe", ".js", ".jse", ".wsf", ".wsh", ".ps1", ".psm1", ".reg", ".jar", ".py", ".pyw",
     ".appref-ms", ".application", ".library-ms", ".search-ms", ".settingcontent-ms",
+    ".chm", ".msp", ".wsc", ".xll", ".rdp", ".appinstaller", ".msix", ".msixbundle", ".appx",
+    ".diagcab", ".theme", ".themepack", ".inf", ".scf", ".gadget", ".mht", ".mhtml",
 }
 _SCHEME = re.compile(r"^([a-z][a-z0-9+.-]+):", re.I)
 
@@ -453,7 +530,8 @@ def builtin_risk(name: str, args) -> str | None:
             candidate = _path(target)
         except ValueError:
             return None  # refused when it runs
-        if candidate.suffix.lower() in RUNS_CODE and candidate.exists():
+        # Windows ignores trailing dots and spaces: "evil.exe." is evil.exe.
+        if Path(str(candidate).rstrip(" .")).suffix.lower() in RUNS_CODE and candidate.exists():
             return f"run the program or script {candidate.name}"
     return None
 
@@ -477,7 +555,7 @@ async def _powershell(command: str, timeout: float) -> str:
     )
     try:
         out, _ = await asyncio.wait_for(proc.communicate(), timeout)
-    except (asyncio.TimeoutError, asyncio.CancelledError):
+    except (TimeoutError, asyncio.CancelledError):
         proc.kill()
         raise
     text = out.decode("utf-8", errors="replace")
@@ -582,6 +660,14 @@ async def run_tool(name: str, args: dict, memory, cfg) -> str:
                 return f"Not run: {why}. The user edits those files by hand."
             return await _powershell(args["command"], cfg["command_timeout_seconds"])
         if name == "open":
+            target = str(args["target"]).strip().strip('"')
+            scheme = _SCHEME.match(target)
+            try:
+                why = None if scheme and len(scheme.group(1)) > 1 else secret_reason(_path(target))
+            except ValueError:
+                why = None   # _open gives the reason
+            if why:   # an editor would show it on screen, where look_at_screen reads it
+                return f"Not opened: {why}. The user opens those files by hand."
             return await _open(args["target"])
         if name == "read_file":
             path = _path(args["path"])
@@ -590,7 +676,11 @@ async def run_tool(name: str, args: dict, memory, cfg) -> str:
                 return f"That file is not read into the conversation: {why}."
             return await asyncio.to_thread(_read_file, path)
         if name == "write_file":
-            return await asyncio.to_thread(_write_file, _path(args["path"]), args["content"])
+            path = _path(args["path"])
+            why = write_refusal(path)
+            if why:
+                return f"Not written: {why}. That is changed by the user or by a coding agent in T3 Code."
+            return await asyncio.to_thread(_write_file, path, args["content"])
         if name == "list_directory":
             return await asyncio.to_thread(_list_directory, _path(args["path"]))
         if name == "t3_projects":
@@ -600,7 +690,7 @@ async def run_tool(name: str, args: dict, memory, cfg) -> str:
         if name == "t3_threads":
             return _clip(await t3.list_threads(args["project"]))
         if name == "t3_start":
-            return await t3.start_thread(args["project"], args["message"], cfg)
+            return await t3.start_thread(args["project"], args["message"], cfg, args.get("model") or "")
         if name == "t3_send":
             return await t3.send_to_thread(args["thread"], args["message"])
         if name == "t3_show":
@@ -644,7 +734,7 @@ async def run_tool(name: str, args: dict, memory, cfg) -> str:
                 for h in hits
             )
         return f"Unknown tool '{name}'."
-    except asyncio.TimeoutError:
+    except TimeoutError:
         return "The command timed out and was stopped."
     except KeyError as e:
         return f"Missing argument: {e}"

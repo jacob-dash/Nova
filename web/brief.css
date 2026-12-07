@@ -164,3 +164,44 @@ a{color:inherit;text-decoration:none}a:hover{text-decoration:underline}
 .mailactions button,.mailactions .button{background:var(--panel2);color:var(--ink);border:1px solid var(--line);border-radius:.4rem;padding:.45rem 1rem;font:inherit;cursor:pointer;text-decoration:none}
 .mailactions .primary{background:color-mix(in srgb,var(--info) 22%,var(--panel2));border-color:color-mix(in srgb,var(--info) 45%,transparent)}
 .mailactions button:hover,.mailactions .button:hover{border-color:var(--ink2)}
+
+#updated[role=button]:focus-visible{outline:2px solid var(--ink2);outline-offset:2px}
+
+/* TV browsers (html.tv, set by tv.js): about 20 px text at 1080p, read from across the room,
+   and a 48 px margin for overscan. Still one screen: cards that overflow drop rows as before. */
+html.tv{font-size:20px;--gap:16px;--pad:20px;--r:12px}
+html.tv body{padding:48px}
+html.tv .card>h2,html.tv .label,html.tv .mail .tag{font-size:.84rem}
+html.tv .item .meta,html.tv .chip,html.tv .sender .at,html.tv .story .at,html.tv .where,html.tv .day .rain,html.tv .hours div,html.tv .hours .wet,html.tv .sev{font-size:.84rem}
+html.tv #updated{font-size:.84rem}
+html.tv .mailbox{width:min(80vw,1500px);height:84vh}
+
+/* Phones: the columns stack and the page scrolls; nothing is dropped to fit. */
+@media (max-width:760px){
+html{font-size:15px}
+html,body{height:auto}
+body{display:block;overflow:auto;min-height:100%;padding:max(12px,env(safe-area-inset-top)) max(12px,env(safe-area-inset-right)) max(16px,env(safe-area-inset-bottom)) max(12px,env(safe-area-inset-left))}
+.top{grid-template-columns:minmax(0,1fr);gap:.6rem;align-items:start;padding:0}
+.hello h1{font-size:2rem}
+.since{justify-self:start;padding:0}
+.right{justify-content:space-between;align-items:center;flex-wrap:wrap;gap:.8rem}
+.grid{grid-template-columns:minmax(0,1fr);margin-top:12px}
+.grid,.col{gap:12px}
+.col+.col{margin-top:0}
+.card.fill,.card.snug{flex:none;max-height:none}
+.body{overflow:visible}
+.body.clipped{-webkit-mask-image:none;mask-image:none}
+.counts{grid-template-columns:repeat(2,minmax(0,1fr))}
+.wtop{grid-template-columns:auto 1fr;row-gap:.6rem}
+.wtop .wx{font-size:4rem}
+.wtop .temp{font-size:3.2rem}
+.facts{grid-column:1/-1;justify-self:start}
+.hours{grid-template-columns:repeat(4,1fr);row-gap:.5rem}
+.mail{padding:.6rem 0}
+.ticker{margin-top:12px;overflow-x:auto;-webkit-mask-image:none;mask-image:none}
+#updated{padding:.5rem 0}
+.shade{place-items:stretch}
+.mailbox{width:100%;height:100%;border-radius:0}
+.mailactions{flex-wrap:wrap}
+.mailactions button,.mailactions .button{min-height:44px}
+}

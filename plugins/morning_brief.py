@@ -11,7 +11,7 @@ import json
 import time
 from datetime import datetime
 
-from app import brief, toolkit
+from app import brief, presence, toolkit
 
 
 @toolkit.tool(
@@ -77,15 +77,5 @@ async def speak_brief(ctx):
 
 
 def _recent_input(seconds: float = 300) -> bool:
-    import ctypes
-
-    class LastInput(ctypes.Structure):
-        _fields_ = [("cbSize", ctypes.c_uint), ("dwTime", ctypes.c_uint)]
-
-    try:
-        info = LastInput(ctypes.sizeof(LastInput), 0)
-        if ctypes.windll.user32.GetLastInputInfo(ctypes.byref(info)):
-            return ((ctypes.windll.kernel32.GetTickCount() - info.dwTime) & 0xFFFFFFFF) / 1000 < seconds
-    except (AttributeError, OSError):
-        pass
-    return False
+    idle = presence.input_idle_seconds()
+    return idle is not None and idle < seconds

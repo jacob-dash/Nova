@@ -1,18 +1,44 @@
-"""Persistent T3 job graphs. No model calls or shell commands in the scheduler."""
+"""Persistent T3 job graphs. No model calls in the scheduler, and no shell
+commands except the checks the user lists in config.json (bot_team_checks).
+
+Besides ordering and limits, the scheduler:
+- holds a team until its start time (start_at, e.g. "tonight"),
+- holds new launches while the PC is busy (bot_team_host_limits) or the Claude
+  plan is nearly used up (bot_team_quota_hold_percent),
+- runs the user's checks on a finished job before calling it completed, and
+  gives the agent one more turn when they fail (bot_team_checks),
+- requeues a job whose thread failed on a temporary provider error
+  (overloaded, 429, 5xx), at most twice, with a growing wait."""
 import asyncio
 import json
 import os
 import re
 import sqlite3
+import subprocess
 import time
 import uuid
+from datetime import datetime, timedelta
 from pathlib import Path
 
 from app import t3
 
 LOCK = asyncio.Lock()
-ACTIVE = {"starting", "running", "waiting", "uncertain"}
-FAILED = t3.FINISHED - {"completed"}
+ACTIVE = {"starting", "running", "waiting", "uncertain", "verifying"}
+FAILED = (t3.FINISHED - {"completed"}) | {"failed_checks"}
+NO_WINDOW = 0x08000000
+
+# A failed thread whose last messages match this hit a temporary provider
+# problem, not a problem with the work. Usage-limit messages are left out on
+# purpose: retrying them only fails again until the limit resets.
+TRANSIENT = re.compile(r"overloaded|\b529\b|\b429\b|too many requests|api error:? 5\d\d|\b50[0234]\b[^.\n]{0,40}"
+                       r"(error|gateway|unavailable)|internal server error|service unavailable|bad gateway|"
+                       r"econnreset|socket hang up|network error|connection (reset|closed|error)", re.I)
+AUTO_RETRIES = 2
+RETRY_WAIT = 120          # seconds before the first automatic retry; doubles after
+CHECK_SECONDS = 900       # default time limit for each check command
+CHECK_ROUNDS = 1          # follow-up turns an agent gets after failing the checks
+HOLD = {"reason": ""}     # why launches are held right now, for status
+_checks = {}              # (team id, job id) -> running asyncio task
 
 
 class Teams:
@@ -57,7 +83,7 @@ class Teams:
             raise ValueError("Unknown team id")
         return json.loads(row[0])
 
-    def create(self, title, project, request, plan, limit, origin):
+    def create(self, title, project, request, plan, limit, origin, start_after=0.0, integration=True, extra=None):
         if not isinstance(plan, list) or not 1 <= len(plan) <= 12:
             raise ValueError("A team needs 1–12 jobs")
         if not str(request).strip() or len(request) > 20000:
@@ -98,7 +124,7 @@ class Teams:
             if not ready:
                 raise ValueError("Dependencies contain a cycle or an unknown job id")
             visited |= ready
-        if any(j["mode"] == "worktree" for j in jobs):
+        if integration and any(j["mode"] == "worktree" for j in jobs):
             def ancestors(key):
                 found = set(graph[key])
                 for dep in graph[key]:
@@ -106,8 +132,51 @@ class Teams:
                 return found
             if not any(j["mode"] == "shared" and ancestors(j["id"]) == ids - {j["id"]} for j in jobs):
                 raise ValueError("Worktree teams need a final shared integration/test job depending on all other jobs (directly or transitively)")
-        return self.put(dict(id=team_id, title=str(title)[:200], request=request, jobs=jobs,
-                             max_parallel=limit, paused=False, origin=origin, notified=False))
+        team = dict(id=team_id, title=str(title)[:200], request=request, jobs=jobs,
+                    max_parallel=limit, paused=False, origin=origin, notified=False,
+                    start_after=float(start_after or 0))
+        team.update(extra or {})
+        return self.put(team)
+
+
+def start_time(value, cfg, now=None):
+    """When a team may start, as epoch seconds (0 = now). value is "", "now",
+    "tonight" (the night start in config, default 01:00), "HH:MM" (its next
+    occurrence) or an ISO date and time."""
+    value = str(value or "").strip().lower()
+    if value in {"", "now", "asap"}:
+        return 0.0
+    now = now or datetime.now()
+    if value in {"tonight", "overnight", "night", "off-hours", "off hours"}:
+        value = str(cfg.get("bot_team_night_start") or "01:00")
+    found = re.fullmatch(r"(\d{1,2}):(\d{2})", value)
+    if found:
+        hour, minute = int(found.group(1)), int(found.group(2))
+        if hour > 23 or minute > 59:
+            raise ValueError("start_at time must be HH:MM on a 24-hour clock")
+        when = now.replace(hour=hour, minute=minute, second=0, microsecond=0)
+        if when <= now:
+            when += timedelta(days=1)
+        return when.timestamp()
+    try:
+        when = datetime.fromisoformat(value.upper() if "t" in value else value)
+    except ValueError:
+        raise ValueError('start_at must be "now", "tonight", HH:MM or an ISO date and time') from None
+    if when.tzinfo is not None:
+        when = when.astimezone().replace(tzinfo=None)
+    if when > now + timedelta(days=14):
+        raise ValueError("start_at must be within the next 14 days")
+    return max(0.0, when.timestamp()) if when > now else 0.0
+
+
+def requeue(team, job, wait=0.0):
+    """Queue a confirmed failed job again. Its old thread, branch and report
+    stay in its history; a worktree job gets a new branch."""
+    job.setdefault("attempts", []).append(dict(thread_id=job["thread_id"], branch=job["branch"], summary=job["summary"]))
+    if job["branch"]:
+        job["branch"] = f"{job['branch'].split('-retry')[0]}-retry{len(job['attempts'])}"
+    job.update(state="queued", thread_id=None, summary="", error="", folder="", check_rounds=0,
+               not_before=time.time() + wait if wait else 0.0)
 
 
 def state(team):
@@ -116,6 +185,8 @@ def state(team):
         return "completed"
     if team["paused"]:
         return "paused"
+    if team.get("start_after", 0) > time.time() and all(j["state"] == "queued" for j in jobs):
+        return "scheduled"
     if any(j["state"] in ACTIVE for j in jobs):
         return "running" if not any(j["state"] == "uncertain" for j in jobs) else "needs_attention"
     if any(j["state"] in FAILED for j in jobs):
@@ -126,11 +197,21 @@ def state(team):
 def describe(team):
     by_id = {j["id"]: j for j in team["jobs"]}
     result = dict(id=team["id"], title=team["title"], state=state(team), max_parallel=team["max_parallel"], jobs=[])
+    if team.get("start_after", 0) > time.time():
+        result["starts_at"] = datetime.fromtimestamp(team["start_after"]).isoformat(timespec="minutes")
+    if HOLD["reason"] and state(team) in {"queued", "running"}:
+        result["launches_held"] = HOLD["reason"]
+    if team.get("issue"):
+        result["issue"] = team["issue"]
     for job in team["jobs"]:
         item = {k: job[k] for k in ("id", "state", "project", "mode", "branch", "depends_on", "thread_id", "summary", "error")}
         item["attempts"] = job.get("attempts", [])
+        if job.get("checks"):
+            item["checks"] = job["checks"]
         if job["state"] == "queued":
             item["waiting_for"] = [d for d in job["depends_on"] if by_id[d]["state"] != "completed"]
+            if job.get("not_before", 0) > time.time():
+                item["retry_at"] = datetime.fromtimestamp(job["not_before"]).isoformat(timespec="minutes")
         result["jobs"].append(item)
     return result
 
@@ -144,6 +225,9 @@ def prompt(team, job):
     elif job["mode"] == "worktree":
         lines.append(f"Work in your isolated T3 worktree on branch {job['branch']}. Commit your changes there, "
                      "report commit ids, and do not merge into or modify the original project folder.")
+        if team.get("issue"):
+            lines.append("Do not push and do not open a pull request: Nova runs the project's checks, then pushes "
+                         "the branch and opens a draft pull request herself.")
     else:
         lines.append("Work in the project folder. Preserve existing user changes. Review and integrate dependency branches "
                      "only when your assignment explicitly requests it; never reset or discard local work.")
@@ -168,6 +252,123 @@ def conflicts(job, other):
     return same and job["mode"] != "worktree" and other["mode"] != "worktree" and "shared" in {job["mode"], other["mode"]}
 
 
+def check_commands(cfg, project):
+    """The user's own check commands for a project folder, from
+    bot_team_checks in config.json: {"project name or folder": ["command", ...]}.
+    Only config.json supplies these; never a model, an issue or a task file."""
+    checks = cfg.get("bot_team_checks") or {}
+    if not isinstance(checks, dict):
+        return []
+    folder = os.path.normcase(os.path.abspath(project))
+    for key, commands in checks.items():
+        try:
+            path = t3._project_path(key) if not os.path.isabs(key) else key
+        except Exception:
+            continue
+        if os.path.normcase(os.path.abspath(path)) == folder:
+            if isinstance(commands, str):
+                commands = [commands]
+            return [str(c) for c in commands if str(c).strip()][:10]
+    return []
+
+
+def run_checks(folder, commands, seconds=CHECK_SECONDS):
+    """Run each command in the folder, in order, stopping at the first
+    failure. Returns (passed, report)."""
+    if not folder or not os.path.isdir(folder):
+        return False, f"The job's folder was not found: {folder or '(unknown)'}"
+    lines = []
+    for command in commands:
+        child = subprocess.Popen(command, shell=True, cwd=folder, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                 stdin=subprocess.DEVNULL, creationflags=NO_WINDOW)
+        try:
+            stdout, stderr = child.communicate(timeout=seconds)
+        except subprocess.TimeoutExpired:
+            # Killing cmd.exe alone would leave what it started (npm, pytest) running.
+            subprocess.run(["taskkill", "/F", "/T", "/PID", str(child.pid)], capture_output=True,
+                           creationflags=NO_WINDOW)
+            child.kill()
+            child.communicate()
+            return False, "\n".join(lines + [f"FAILED (over {seconds} s): {command}"])
+        output = (stdout + b"\n" + stderr).decode("utf-8", "replace").strip()
+        if child.returncode != 0:
+            return False, "\n".join(lines + [f"FAILED (exit {child.returncode}): {command}", output[-3000:]])
+        lines.append(f"passed: {command}")
+    return True, "\n".join(lines)
+
+
+def host_busy(cfg):
+    """Why new launches should wait because the PC is busy, or "".
+    bot_team_host_limits: {"cpu": percent, "memory": percent}; 0 or missing = no limit."""
+    limits = cfg.get("bot_team_host_limits") or {}
+    if not isinstance(limits, dict) or not any(limits.get(k) for k in ("cpu", "memory")):
+        return ""
+    import psutil
+    if limits.get("memory"):
+        used = psutil.virtual_memory().percent
+        if used >= float(limits["memory"]):
+            return f"memory is {used:.0f}% used (limit {limits['memory']}%)"
+    if limits.get("cpu"):
+        used = psutil.cpu_percent(interval=1.0)
+        if used >= float(limits["cpu"]):
+            return f"CPU is {used:.0f}% busy (limit {limits['cpu']}%)"
+    return ""
+
+
+async def quota_held(cfg):
+    """Why new launches should wait because the Claude plan is nearly used up, or ""."""
+    limit = cfg.get("bot_team_quota_hold_percent") or 0
+    if not limit:
+        return ""
+    from app import plan_usage
+    usage = await plan_usage.claude()
+    for window in usage.get("windows", []):
+        if window["percent"] >= float(limit):
+            return f"Claude {window['name']} usage is {window['percent']:.0f}% (hold at {limit}%)"
+    return ""
+
+
+async def _check_job(team_id, job_id, folder, commands, seconds):
+    return await asyncio.to_thread(run_checks, folder, commands, seconds)
+
+
+async def _finish_checks(team, job, cfg):
+    """Settle a job whose checks are running or have finished."""
+    key = (team["id"], job["id"])
+    task = _checks.get(key)
+    if task is None:
+        # Nova restarted while the checks ran: run them again (they only read and test).
+        commands = check_commands(cfg, job["project"])
+        if not commands:
+            job.update(state="completed", checks="no checks configured")
+            return
+        _checks[key] = asyncio.ensure_future(_check_job(*key, job.get("folder") or job["project"], commands,
+                                                        int(cfg.get("bot_team_check_seconds") or CHECK_SECONDS)))
+        return
+    if not task.done():
+        return
+    del _checks[key]
+    try:
+        passed, report = task.result()
+    except Exception as exc:
+        passed, report = False, f"The checks could not run: {type(exc).__name__}: {str(exc)[:300]}"
+    job["checks"] = report[-4000:]
+    if passed:
+        job.update(state="completed", error="")
+        return
+    if job.get("check_rounds", 0) < CHECK_ROUNDS:
+        job["check_rounds"] = job.get("check_rounds", 0) + 1
+        try:
+            await t3.send_to_thread(job["thread_id"],
+                                    "Nova ran the project's checks on your work and they failed. Fix the cause (do not "
+                                    "weaken or skip the checks), commit again, and report what you changed.\n\n" + report[-3000:])
+            job.update(state="running", error="")
+        except Exception as exc:
+            job.update(state="failed_checks", error=f"Checks failed, and the follow-up could not be sent: {type(exc).__name__}: {str(exc)[:200]}")
+        return
+    job.update(state="failed_checks", error="The project's checks still fail after a follow-up turn. See checks.")
+
+
 async def tick(db, cfg):
     """Reconcile known jobs first, then launch eligible jobs. Caller holds LOCK."""
     teams = list(reversed(db.list()))
@@ -175,6 +376,9 @@ async def tick(db, cfg):
         for job in team["jobs"]:
             if job["state"] == "starting":
                 job.update(state="uncertain", error="Nova stopped during launch. Find the thread in T3 Code and attach its id; do not blindly retry.")
+            if job["state"] == "verifying":
+                await _finish_checks(team, job, cfg)
+                continue
             if job["state"] not in {"running", "waiting"}:
                 continue
             try:
@@ -183,25 +387,49 @@ async def tick(db, cfg):
                 status = info.get("status")
                 job["error"] = ""
                 if status in t3.FINISHED:
-                    job["state"] = status
                     reports = [m.get("text", "") for m in detail.get("messages", []) if m.get("role") == "assistant"]
                     job["summary"] = str(reports[-1] if reports else "")[:4000]
+                    job["folder"] = info.get("worktreePath") or job["project"]
+                    seen = " ".join(str(m.get("text", "")) for m in detail.get("messages", [])[-4:])
+                    commands = check_commands(cfg, job["project"]) if job["mode"] != "read_only" else []
+                    if status == "completed" and commands:
+                        job["state"] = "verifying"
+                        await _finish_checks(team, job, cfg)
+                    elif status == "failed" and job.get("auto_retries", 0) < AUTO_RETRIES and TRANSIENT.search(seen):
+                        job["auto_retries"] = job.get("auto_retries", 0) + 1
+                        requeue(team, job, RETRY_WAIT * 2 ** (job["auto_retries"] - 1))
+                        job["error"] = "The thread failed on a temporary provider error; Nova will start it again."
+                    else:
+                        job["state"] = status
                 else:
                     job["state"] = "waiting" if info.get("pendingRequestCount") else "running"
             except Exception as exc:
                 job["error"] = f"Could not read T3 status: {type(exc).__name__}: {str(exc)[:300]}"
         db.put(team)
     active = [j for team in teams for j in team["jobs"] if j["state"] in ACTIVE]
+    now = time.time()
+    ready = [team for team in teams if not team["paused"] and team.get("start_after", 0) <= now
+             and any(j["state"] == "queued" and j.get("not_before", 0) <= now for j in team["jobs"])]
+    if not ready:
+        HOLD["reason"] = ""
+        return
+    try:
+        HOLD["reason"] = await asyncio.to_thread(host_busy, cfg) or await quota_held(cfg)
+    except Exception as exc:
+        HOLD["reason"] = ""
+        print(f"[bot_teams] load check skipped: {type(exc).__name__}: {exc}")
+    if HOLD["reason"]:
+        return
     # Global cap across teams prevents submitting many teams from multiplying the limit.
     cap = max(1, min(4, int(cfg.get("bot_team_max_parallel", 3))))
-    for team in teams:
-        if team["paused"]:
-            continue
+    for team in ready:
         by_id = {j["id"]: j for j in team["jobs"]}
         for job in team["jobs"]:
             if len(active) >= cap or sum(j["state"] in ACTIVE for j in team["jobs"]) >= team["max_parallel"]:
                 break
             if job["state"] != "queued" or any(by_id[d]["state"] != "completed" for d in job["depends_on"]):
+                continue
+            if job.get("not_before", 0) > now:
                 continue
             if any(conflicts(job, other) for other in active):
                 continue

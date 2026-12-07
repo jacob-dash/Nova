@@ -23,15 +23,15 @@ Discord mentions and include source/coverage notes.
   recursive search or automatic following of discovered accounts.
 - `!harvest example.com` or `!harvest example.com crtsh,certspotter` →
   `harvest_domain`: optional local theHarvester. Alias `!theharvester`.
-- `!osint email user@example.com` or `!osint name Example Person` →
-  `osint_industries_lookup`: official OSINT Industries API. Alias
-  `!osintindustries`. Types: `email`, `phone`, `username`, `name`, `wallet`.
-  **DM only; each explicit command authorizes a request using paid credits.**
+- `!blackbird EMAIL` or `!blackbird USERNAME` → `blackbird_account_search`:
+  Blackbird in its own venv. Emails use Blackbird's own sign-up checks (about
+  15 sites); usernames use the WhatsMyName list (about 650 sites, a different
+  source from Sherlock and maigret). DM only. Its AI features are never used.
 
 Native search, DNS and GitHub tools use the toolkit's `safe` approval level.
-theHarvester and OSINT Industries use `ask`, following Nova's existing
+theHarvester and Blackbird use `ask`, following Nova's existing
 Auto-approve setting. Explicit owner Discord commands run directly. The bridge
-allows only one theHarvester/OSINT Industries command at a time.
+allows only one theHarvester command at a time.
 
 Matches are candidates, not proof that accounts, addresses or names belong to
 the same person. Search indexes, public keys and commits can be stale or
@@ -50,9 +50,8 @@ email discovery, original-file metadata and public-record search.
   It does not install or run Sylva, recursively merge identities, or copy its
   password/leak and person-data modules. Existing `!github` and `!sherlock`
   remain available for explicit follow-up.
-- **OSINT Industries:** adds a direct official API integration for all five
-  documented selector types. Authentication, credits and provider coverage
-  remain external requirements; Nova does not reproduce the provider's dataset.
+- **OSINT Industries:** removed on 6 December 2026 (paid credits). holehe,
+  Blackbird, Sherlock and maigret cover email and username account searches.
 - **theHarvester:** adds an optional multi-source passive runner with a
   100-result per-source request, a 150-second time limit and local reports.
   Default sources are `crtsh,certspotter`. Allowed sources: `crtsh`,
@@ -102,29 +101,9 @@ Reference documentation:
 
 - [Sylva repository](https://github.com/ppfeister/sylva)
 - [Sylva commands](https://sylva.pfeister.dev/)
-- [OSINT Industries POST API](https://docs.osint.industries/reference/search-1)
+- [Blackbird repository](https://github.com/p1ngul1n0/blackbird)
 - [theHarvester README](https://github.com/laramies/theHarvester)
 - [Original Infoga repository](https://github.com/m4ll0k/Infoga)
-
-## OSINT Industries configuration
-
-Set `OSINT_INDUSTRIES_API_KEY` in the environment inherited by Nova and the
-bridge, or save the key as a single line in
-`%LOCALAPPDATA%\waifu\osint-industries.key`. An environment key takes priority.
-Keep keys on the PC, outside Discord and source control. API access requires
-an eligible provider subscription and credits.
-
-The integration POSTs to `https://api.osint.industries/v2/request` with a
-60-second provider timeout, `exact_match=true` and `premium=false`. It does not
-retry paid requests automatically. A timeout or display-limit failure may
-still consume credits. HTTP failures report status without echoing the server
-body or key. The full provider response, including provenance/confidence and
-warnings, is preserved when it fits the 10,000-character display cap. Larger
-responses are withheld rather than partially displayed without their context;
-the download itself is capped at 1 MB. No raw API result is saved by this
-plugin. Discord retains posted messages; conversational Nova results follow
-Nova's existing history behavior. The bridge omits the selector from its command
-log.
 
 ## Optional theHarvester installation
 

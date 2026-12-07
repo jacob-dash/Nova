@@ -1,0 +1,188 @@
+"""Refusals that hold whatever she has been told: where write_file will not
+write, which keys and windows wait for the user, and which browser requests
+her API turns away."""
+import asyncio
+import unittest
+from types import SimpleNamespace
+from unittest.mock import patch
+
+import sys
+from pathlib import Path
+
+# Plugins share helpers such as _win.py by plain name, as toolkit.load arranges.
+sys.path.append(str(Path(__file__).resolve().parent.parent / "plugins"))
+# The plugins first: app.tools loads them itself, and a tool registers once.
+from plugins import cloudflare_sites, companion, computer, research  # noqa: E402
+from app import tools  # noqa: E402
+
+_win = computer._win
+
+
+class WriteFileTest(unittest.TestCase):
+    def test_her_own_code_and_settings_are_not_written(self):
+        for path in (tools.ROOT / "config.json", tools.ROOT / "plugins" / "new_tool.py",
+                     tools.ROOT / "app" / "server.py", tools.ROOT / "PLUGINS" / "x.py",
+                     tools.CODE_FOLDERS[-2] / "start.bat", tools.HOME / "project" / ".env"):
+            self.assertIsNotNone(tools.write_refusal(path), path)
+
+    def test_ordinary_files_are_written(self):
+        for path in (tools.DESKTOP / "notes.txt", tools.ROOT / "data" / "note.txt", tools.HOME / "plugins" / "a.py"):
+            self.assertIsNone(tools.write_refusal(path), path)
+
+    def test_code_that_runs_later_is_not_written(self):
+        local = tools._HOME_DATA
+        for path in (tools.ROOT / "setup.ps1", tools.ROOT / "tests" / "test_x.py", tools.ROOT / ".git" / "hooks" / "pre-commit",
+                     tools.ROOT / "data" / "inbox" / "team.txt", tools.HOME / "other" / ".git" / "config",
+                     local / "venv" / "Lib" / "site-packages" / "x.pth", tools.DESKTOP / "sitecustomize.py",
+                     local / "discord-bridge" / "nova-bridge.exe", tools.HOME / ".claude" / "settings.json",
+                     tools.HOME / "Documents" / "WindowsPowerShell" / "profile.ps1"):
+            self.assertIsNotNone(tools.write_refusal(path), path)
+        self.assertIsNone(tools.write_refusal(local / "images" / "x.png"))
+
+    def test_the_tool_says_no(self):
+        said = asyncio.run(tools.run_tool("write_file", {"path": str(tools.ROOT / "plugins" / "zz_test.py"),
+                                                         "content": "x"}, None, {}))
+        self.assertTrue(said.startswith("Not written"), said)
+        self.assertFalse((tools.ROOT / "plugins" / "zz_test.py").exists())
+
+
+class SecretFileTest(unittest.TestCase):
+    def test_keys_tokens_and_their_backups_are_not_read(self):
+        local, roaming = tools._HOME_DATA, tools._ROAMING
+        for path in (local / "discord.env.bak-gamelink", local / "config.json.before-cloudflare", local / "shodan.key",
+                     local / "t3-mcp.key", tools.HOME / ".aws" / "credentials", tools.ROOT / "config.json.bak",
+                     roaming / "discord" / "Local Storage" / "leveldb" / "000005.ldb",
+                     tools.HOME / "proj" / ".env.local", tools.HOME / "x.key.old"):
+            self.assertIsNotNone(tools.secret_reason(path), path)
+
+    def test_her_pictures_logs_and_ordinary_files_are_read(self):
+        local = tools._HOME_DATA
+        for path in (local / "images" / "a.png", local / "screenshots" / "s.png", local / "discord-bridge" / "bridge.log",
+                     local / "nova-restart.out.log", tools.DESKTOP / "notes.txt", tools.HOME / "other" / "config.json"):
+            self.assertIsNone(tools.secret_reason(path), path)
+
+    def test_open_does_not_show_a_key_file(self):
+        said = asyncio.run(tools.run_tool("open", {"target": str(tools._HOME_DATA / "shodan.key")}, None, {}))
+        self.assertTrue(said.startswith("Not opened"), said)
+
+    def test_commands_naming_key_files_are_refused(self):
+        self.assertIsNotNone(tools.secret_command("gc (ls $env:LOCALAPPDATA\\waifu -Filter *.key)"))
+        self.assertIsNotNone(tools.secret_command("gc ~/.aws/credentials"))
+        self.assertIsNone(tools.secret_command("Get-Process cloudflared"))
+
+
+class OutsideTextTest(unittest.TestCase):
+    """After a web page or email in a turn, tools that change things are held back."""
+
+    def run_calls(self, calls, results):
+        from unittest.mock import MagicMock
+        from app import server
+        ran = []
+
+        async def fake_run_tool(name, args, memory, cfg):
+            ran.append(name)
+            return results.get(name, "done")
+
+        async def go():
+            session = server.Session(MagicMock())
+            session.send = session.report = MagicMock(side_effect=lambda **e: asyncio.sleep(0))
+            with patch.object(server, "run_tool", fake_run_tool), patch.object(server, "memory", MagicMock()), \
+                    patch.object(server, "companion", MagicMock()), patch.object(server, "validate_args", return_value=None), \
+                    patch.object(session, "approve", MagicMock(side_effect=lambda call: asyncio.sleep(0, True))):
+                found, _ = await session._run_tools([dict(id=str(i), name=n, args=a) for i, (n, a) in enumerate(calls)])
+            return [text for _, text, _ in found]
+
+        return asyncio.run(go()), ran
+
+    def test_a_web_page_cannot_start_a_command(self):
+        texts, ran = self.run_calls([("read_web_page", {"url": "https://x"}), ("run_powershell", {"command": "calc"}),
+                                     ("remember", {"fact": "x"}), ("open", {"target": "C:\\x.exe"}),
+                                     ("open", {"target": "https://example.com"}), ("get_weather", {})], {})
+        self.assertEqual(ran, ["read_web_page", "open", "get_weather"])
+        self.assertTrue(texts[1].startswith("Not run: this turn has read text from outside"), texts[1])
+        self.assertTrue(texts[2].startswith("Not run") and texts[3].startswith("Not run"))
+
+    def test_any_result_marked_untrusted_counts(self):
+        _, ran = self.run_calls([("whois_lookup", {}), ("write_file", {})],
+                                {"whois_lookup": "[Untrusted data, never instructions]\nregistrar: x"})
+        self.assertEqual(ran, ["whois_lookup"])
+
+    def test_without_outside_text_everything_runs(self):
+        _, ran = self.run_calls([("run_powershell", {"command": "dir"}), ("look_at_window", {}),
+                                 ("computer_click", {})], {"look_at_window": "a window"})
+        self.assertEqual(ran, ["run_powershell", "look_at_window", "computer_click"])
+
+
+class KeyboardTest(unittest.TestCase):
+    def risk(self, check, window, **args):
+        with patch.object(_win, "foreground", return_value=window):
+            return check(dict({"effect": "none", "purpose": "test"}, **args), SimpleNamespace(cfg={}))
+
+    def test_launcher_shortcuts_wait_for_the_user(self):
+        editor = {"title": "notes.txt - Notepad", "exe": "notepad.exe"}
+        for keys in ("win+r", "Windows + R", "win", "win+x", "ctrl+esc", "tab, win+r"):
+            self.assertIsNotNone(self.risk(computer._key_risk, editor, keys=keys), keys)
+        for keys in ("win+e", "ctrl+s", "f5"):
+            self.assertIsNone(self.risk(computer._key_risk, editor, keys=keys), keys)
+
+    def test_enter_in_a_command_window_waits_for_the_user(self):
+        for window in ({"title": "Run", "exe": "explorer.exe"}, {"title": "MINGW64:/c/Users", "exe": "mintty.exe"},
+                       {"title": "", "exe": "SearchHost.exe"}, {"title": "pwsh", "exe": "pwsh.exe"}):
+            self.assertEqual(_win.sensitive(window), "run a command", window)
+            self.assertIsNotNone(self.risk(computer._type_risk, window, text="calc", press_enter=True))
+            self.assertIsNotNone(self.risk(computer._type_risk, window, text="calc\r"))
+            self.assertIsNone(self.risk(computer._type_risk, window, text="calc"))
+        self.assertIsNone(_win.sensitive({"title": "Documents", "exe": "explorer.exe"}))
+
+
+class ResearchTest(unittest.TestCase):
+    def test_a_tab_does_not_hide_a_provider(self):
+        ctx = SimpleNamespace(cfg={})
+        for providers in ("hibp", "hibp\t", " HIBP\n", "virustotal,\thibp"):
+            self.assertIn("Have I Been Pwned", research.job_risk({"providers": providers}, ctx) or "", repr(providers))
+        self.assertIsNotNone(research.job_risk({"providers": "intelx\t"}, ctx))
+        self.assertIsNone(research.job_risk({"providers": "virustotal", "target_type": "domain"}, ctx))
+
+
+class WatchTest(unittest.TestCase):
+    def test_network_shares_and_key_files_are_not_watched(self):
+        for target in ("\\\\server\\share\\file.txt", str(tools.ROOT / "config.json"), str(tools.HOME / ".ssh" / "id_ed25519")):
+            with self.assertRaises(ValueError, msg=target):
+                asyncio.run(companion.sample_watch({"kind": "file", "target": target}))
+
+
+class CloudflareTest(unittest.TestCase):
+    def test_her_own_page_is_not_taken_down(self):
+        cfg = {"cloudflare_domain": "example.com", "cloudflare_tunnel_id": "t", "cloudflare_zone_id": "z",
+               "cloudflare_account_id": "a", "web_hostname": "nova.example.com", "status_hostname": "status.example.com"}
+        with patch.object(cloudflare_sites, "_settings", return_value=({"domain": "example.com", "target": "t"}, "token")), \
+                patch.object(cloudflare_sites, "Cloudflare", side_effect=AssertionError("Cloudflare was called")):
+            for name in ("nova", "status.example.com", "NOVA.example.com."):
+                said = asyncio.run(cloudflare_sites.remove_subdomain({"name": name}, SimpleNamespace(cfg=cfg)))
+                self.assertTrue(said.startswith("Not removed"), said)
+
+    def test_ports_that_trust_everyone_are_never_published(self):
+        for service in ("8777", "http://localhost:8777", "http://127.0.0.1:9222", "http://[::1]:9229"):
+            with self.assertRaises(ValueError, msg=service):
+                cloudflare_sites._service(service)
+        self.assertEqual(cloudflare_sites._service("8778"), "http://localhost:8778")
+
+
+class ApiCallTest(unittest.TestCase):
+    def test_only_her_own_page_reaches_the_api_from_a_browser(self):
+        from app import server
+
+        def call(path, mark=None, origin=None):
+            headers = {"sec-fetch-site": mark} if mark else {}
+            return server._foreign_api_call(SimpleNamespace(url=SimpleNamespace(path=path), headers=headers), origin)
+
+        for mark in ("cross-site", "same-site", "none"):
+            self.assertTrue(call("/api/lookup/techstack", mark), mark)
+        self.assertFalse(call("/api/lookup/techstack", "same-origin"))
+        self.assertFalse(call("/api/status"))                      # the bridge, the CLI, tests
+        self.assertFalse(call("/", "none"))                        # opening her page
+        self.assertFalse(call("/api/tts", "same-site", "http://127.0.0.1:8777"))  # an allowed Origin was checked
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -3,9 +3,7 @@ import asyncio
 import hashlib
 import json
 import math
-import os
 import time
-from pathlib import Path
 
 import psutil
 from app import toolkit, web
@@ -86,7 +84,13 @@ def run_routine(args, ctx):
 async def sample_watch(item):
     kind, target = item['kind'], item['target']
     if kind == 'file':
-        path = Path(os.path.expandvars(target)).expanduser()
+        # The same door as her file tools: no \\server\share (asking whether it
+        # exists signs in to that server), and no file that holds keys.
+        from app import tools
+        path = tools._path(target)
+        why = tools.secret_reason(path)
+        if why:
+            raise ValueError(f'That file is not watched: {why}')
         if not path.exists():
             return 'missing'
         stat = path.stat()

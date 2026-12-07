@@ -418,7 +418,7 @@ pub async fn run_gateway(account: Rc<Account>, intents: Option<u64>, status: Str
         match closed {
             Some(4004) => return Fatal::Token("the token was refused".into()),
             Some(4013) | Some(4014) => return Fatal::Intents,
-            Some(code @ (4010 | 4011 | 4012)) => return Fatal::Token(format!("Discord closed the connection for good ({code})")),
+            Some(code @ (4010..=4012)) => return Fatal::Token(format!("Discord closed the connection for good ({code})")),
             Some(4007) | Some(4009) => fresh = true,
             _ => {}
         }

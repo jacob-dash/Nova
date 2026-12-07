@@ -271,7 +271,7 @@ class _Reader(HTMLParser):
 
 
 def _tidy(text: str) -> str:
-    text = re.sub(r"[\x00-\x08\x0b-\x1f\x7f​-‏ -‮﻿]", "", text)
+    text = re.sub(r"[\x00-\x08\x0b-\x1f\x7f\u200b-\u200f\u2028-\u202e\ufeff]", "", text)
     lines = [re.sub(r"[ \t\xa0]+", " ", line).strip() for line in text.split("\n")]
     return re.sub(r"\n{3,}", "\n\n", "\n".join(lines)).strip()
 
@@ -459,7 +459,7 @@ async def search(query: str) -> str:
             "Web search is not installed. The 'ddgs' package from requirements.txt "
             "needs to be installed (run setup.ps1) and Nova restarted."
         )
-    except asyncio.TimeoutError:
+    except TimeoutError:
         return f"The search took longer than {SEARCH_SECONDS} seconds, so I stopped waiting."
     except Exception as e:
         return f"The search did not work ({type(e).__name__}: {str(e)[:200]})."

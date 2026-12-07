@@ -1,6 +1,8 @@
 """Local companion server: chat loop, tool use, memory, and voice endpoints."""
 import asyncio
+import faulthandler
 import json
+import os
 import re
 import socket
 import subprocess
@@ -22,7 +24,8 @@ from fastapi.staticfiles import StaticFiles
 from .llm import LLMError, Refused, check, complete_once, make_turn, model_label, on_usage
 from .memory import Memory
 from .companion import Companion, quiet_status
-from . import cli, ipgeo, lookups, mcp_lookups, models, statuspage, toolkit, vision, weblogin, whois
+from . import (cli, ipgeo, lookups, mcp_lookups, mcp_tasks, models, plan_usage, statuspage, toolkit, vision,
+               taint, weblogin, whois)
 from .tools import DESKTOP, HOME, IMAGE_TOOLS, NO_WINDOW, approval_level, builtin_risk, catalog, run_tool, validate_args
 from .voice import FISH_RATE, SOUNDS, Voice
 from .hearing import wav_delivery, delivery_context
@@ -45,7 +48,9 @@ on_usage(memory.add_usage)  # every model call logs its tokens and estimated cos
 voice = Voice(CFG)
 recent_images = vision.Recent()  # pictures of the last few messages; memory only, never stored
 turn_lock = asyncio.Lock()
-app = FastAPI()
+# No /docs, /redoc or /openapi.json: the docs page loads scripts from a CDN into
+# the trusted 8777 origin, and the schema maps every route.
+app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None)
 from .research_api import router as research_router
 app.include_router(research_router)
 
@@ -70,9 +75,14 @@ STATUS = statuspage.StatusPort(CFG)
 
 
 # ---------------------------------------------------------------- prompt ----
-def system_prompt():
+def system_prompt(spoken=""):
     """Returns (stable instructions, changing context). Kept separate so the
-    stable part can be cached and stays identical from turn to turn."""
+    stable part can be cached and stays identical from turn to turn.
+
+    spoken is a note about this one turn (hearing.delivery_context). It goes in
+    the first paragraph, with the time: the Claude CLI is sent that paragraph
+    every turn and the rest only when it changes (cli.CliTurn._content), so a
+    note placed after the memories had them all sent again whenever it changed."""
     stable = "\n\n".join([
         f"You are {CFG['name']}, an AI companion who lives on the user's Windows PC. "
         + CFG["persona"]
@@ -129,7 +139,11 @@ def system_prompt():
         "from independent assignments, use t3_team_start when available to coordinate a small "
         "team of jobs, with dependencies and a final integration/test job. Check it with "
         "t3_team_status; do not call a team done just because individual branches finished. "
-        "Use a single t3_start for simple requests. You can also create new "
+        "Use a single t3_start for simple requests. When they say which model to "
+        "use (Mythos, Opus, Codex and so on), pass that name as t3_start's model "
+        "and leave it out of the message; the newest model of that name is chosen, "
+        "and the result says which, so tell them. Never pick a model they did not "
+        "ask for. You can also create new "
         "projects yourself: when they want a new or separate project, or t3_start "
         "says the project does not exist and they meant a new one, make it with "
         "t3_create_project (a name, plus a folder path only if they gave one), then "
@@ -215,6 +229,7 @@ def system_prompt():
         "## Environment\n"
         f"Now: {datetime.now().strftime('%A, %B %d, %Y, %I:%M %p')}\n"
         f"User's home folder: {HOME}\nUser's desktop: {DESKTOP}"
+        + (f"\n{spoken}" if spoken else "")
     ]
     facts = memory.facts()
     if facts:
@@ -312,6 +327,30 @@ def ready_cli(delay=0.0):
     task.add_done_callback(_cli_tasks.discard)
 
 
+KEEP_WARM_EVERY_SECONDS = 50 * 60   # the service forgets a cached prompt an hour after its last use
+
+
+def keeping_warm() -> bool:
+    """Whether the models' cached prompt is worth keeping right now: with
+    "backend": "cli", and only for a while after the user was last heard
+    ("claude_keep_warm_minutes" in config.json, 120 unless set; 0 is never)."""
+    try:
+        minutes = float(CFG.get("claude_keep_warm_minutes", 120))
+    except (TypeError, ValueError):
+        minutes = 120.0
+    return cli.enabled(CFG) and time.time() - toolkit.ctx.last_heard < minutes * 60
+
+
+async def keep_cli_warm():
+    """So that her first reply after a quiet hour, and the first job that
+    needs the tool model, do not wait for the whole prompt to be read again
+    (see cli.keep_warm). Costs two one-word answers every fifty minutes."""
+    while True:
+        await asyncio.sleep(KEEP_WARM_EVERY_SECONDS)
+        if keeping_warm() and not turn_lock.locked():
+            await cli.keep_warm(CFG, turn_lock.locked)
+
+
 # ------------------------------------------------------------ claude api ----
 def claude_problem(e):
     """What to tell the user about an error from the Claude API, or None when
@@ -348,6 +387,7 @@ class Session:
         self.successful_steps = []
         self.turn_id = None
         self.sequence_failed = False
+        self.tainted = False
         self.last_screen_at = 0
 
     async def send(self, **event):
@@ -395,6 +435,7 @@ class Session:
                 self.successful_steps = []
                 self.turn_id = uuid.uuid4().hex
                 self.sequence_failed = False
+                self.tainted = False   # set once outside text comes in (app/taint.py)
                 if user_text and images:
                     if screens:
                         self.last_screen_at = time.time()
@@ -429,8 +470,7 @@ class Session:
     async def _respond(self, nudge, tools=True, shared_images=(), delivery=None):
         # The nudge (unprompted chatter) is shown to the model but never stored.
         rows = memory.context_rows()
-        stable, context = system_prompt()
-        turn = make_turn(CFG, (stable, context + delivery_context(delivery)), rows, nudge, recent_images.for_rows(rows))
+        turn = make_turn(CFG, system_prompt(delivery_context(delivery)), rows, nudge, recent_images.for_rows(rows))
         for round_number in range(MAX_TOOL_ROUNDS + 1):
             partial = []
 
@@ -511,9 +551,14 @@ class Session:
             shots = None
             try:
                 toolkit.ctx.origin = self.remote  # known before the OK is asked for: a risk check may name where the result goes
+                toolkit.ctx.web = self.web
                 problem = validate_args(call["name"], call["args"])
+                held = taint.refusal(call["name"], call["args"]) if self.tainted else None
                 if problem:
                     text, ok = problem, False
+                elif held:   # outside text earlier in this turn (see app/taint.py)
+                    text, ok = held, False
+                    print(time.strftime("%H:%M:%S"), f"[taint] held back {call['name']} after outside text", flush=True)
                 elif not await self.approve(call):
                     text, ok = "The user declined this action.", False
                 elif call["name"] in IMAGE_TOOLS:
@@ -545,6 +590,7 @@ class Session:
                         text, ok = 'Error: ' + str(error), False
                 else:
                     toolkit.ctx.origin = self.remote  # None: asked on the page (see toolkit.py)
+                    toolkit.ctx.web = self.web
                     toolkit.ctx.current_sequence = dict(steps=self.successful_steps, failed=self.sequence_failed)
                     toolkit.ctx.shared_images = shared_images
                     try:
@@ -566,6 +612,8 @@ class Session:
                 raise
             except Exception as error:
                 text, ok = f'Error: {type(error).__name__}: {error}', False
+            if not self.tainted and taint.brings_outside_text(call["name"], text):
+                self.tainted = True
             record(call, text, ok, shots)
             await self.report(type="tool_result", id=call["id"], ok=results[-1][2], result=text)
         return results, pictures
@@ -656,7 +704,12 @@ async def websocket(ws: WebSocket):
     sessions.append(session)
     try:
         while True:
-            msg = await ws.receive_json()
+            try:
+                msg = await ws.receive_json()
+            except ValueError:   # not JSON: ignored rather than closing her page
+                continue
+            if not isinstance(msg, dict) or not isinstance(msg.get("type"), str):
+                continue
             kind = msg.get("type")
             if kind in ("user", "touch", "approval"):
                 toolkit.ctx.last_heard = time.time()  # they are here (see plugins/reminders.py)
@@ -698,14 +751,15 @@ async def websocket(ws: WebSocket):
             elif kind == "touch":
                 # A quick spoken reaction: saved like anything else the user does, no tools.
                 free = not quiet_status(companion, CFG)['active'] and not (session.task and not session.task.done()) and not turn_lock.locked()
-                if free and msg.get("kind") in TOUCHES:
+                if free and isinstance(msg.get("kind"), str) and msg["kind"] in TOUCHES:
                     session.task = asyncio.create_task(
                         session.run_turn(TOUCHES[msg["kind"]], tools=False)
                     )
                 else:
                     await session.send(type="done")  # the page is waiting on a reply
             elif kind == "approval":
-                future = session.pending.get(msg.get("id"))
+                key = msg.get("id")
+                future = session.pending.get(key) if isinstance(key, (str, int)) else None
                 if future and not future.done():
                     future.set_result(bool(msg.get("allow")))
             elif kind == "stop":
@@ -724,6 +778,20 @@ async def websocket(ws: WebSocket):
 
 
 # ------------------------------------------------------------------ http ----
+def _foreign_api_call(request, origin) -> bool:
+    """True for a browser request to /api/ that did not come from her own page.
+    A GET carries no Origin, whether it is an <img> on some web page, a page on
+    another local port, or a link opened from a chat app that redirects here,
+    but the browser marks where it came from. Several GET routes act (a lookup
+    visits the host it is given), so only "same-origin" passes, or a request
+    that names an allowed Origin. Programs that are not browsers (the Discord
+    bridge, the CLI, tests) send no such mark and are not affected."""
+    if not request.url.path.startswith("/api/"):
+        return False
+    mark = request.headers.get("sec-fetch-site")
+    return mark is not None and mark != "same-origin" and origin is None
+
+
 @app.middleware("http")
 async def local_only(request: Request, call_next):
     if GATE.remote(request.scope):
@@ -741,6 +809,8 @@ async def local_only(request: Request, call_next):
         refused = await GATE.guard(request)
         if refused is not None:
             return refused
+        if _foreign_api_call(request, request.headers.get("origin")):
+            return JSONResponse({"error": "forbidden"}, status_code=403)
         response = await call_next(request)
         # Cloudflare must keep no copy of a signed-in answer, and must not tell the
         # browser to keep her files for hours (it did: a phone ran a stale page).
@@ -758,10 +828,9 @@ async def local_only(request: Request, call_next):
         origin is not None and origin not in ALLOWED_ORIGINS
     ):
         return JSONResponse({"error": "forbidden"}, status_code=403)
-    # A cross-site GET (an <img> on some web page) carries no Origin, but the
-    # browser marks it, so the API refuses it. Pages themselves stay loadable:
-    # the Market Wall frames her from another site (localhost vs 127.0.0.1).
-    if request.url.path.startswith("/api/") and request.headers.get("sec-fetch-site") == "cross-site":
+    # Pages themselves stay loadable: the Market Wall frames her from another
+    # site (localhost vs 127.0.0.1). The API is for her own pages only.
+    if _foreign_api_call(request, origin):
         return JSONResponse({"error": "forbidden"}, status_code=403)
     response = await call_next(request)
     # The page's files are checked against the disk each load, never served stale.
@@ -857,6 +926,30 @@ async def mcp_lookup_server(request: Request):
 
 if mcp_lookups.enabled(CFG):
     mcp_lookups.token(create=True)   # the bearer token, made once, kept in %LOCALAPPDATA%\waifu
+
+
+@app.post(mcp_tasks.PATH)
+async def mcp_tasks_endpoint(request: Request):
+    """Other agents on this PC queue work for her teams (app/mcp_tasks.py).
+    Off unless mcp_tasks is true; never through the tunnel, token or not."""
+    if GATE.remote(request.scope) or not mcp_tasks.authorized(CFG, request.headers.get("authorization")):
+        return JSONResponse({"error": "unauthorized"}, status_code=401)
+    try:
+        body = await request.json()
+    except ValueError:
+        return JSONResponse({"error": "not JSON"}, status_code=400)
+    return await mcp_tasks.respond(body, toolkit.ctx)
+
+
+if mcp_tasks.enabled(CFG):
+    mcp_tasks.token(create=True)
+
+
+@app.get("/api/plan-usage")
+async def plan_usage_endpoint():
+    """How much of the Claude subscription is used (app/plan_usage.py)."""
+    usage = await plan_usage.claude()
+    return {**usage, "text": plan_usage.describe(usage)}
 
 
 @app.get("/reports/{name}")
@@ -999,7 +1092,7 @@ async def test_model(request: Request):
         return JSONResponse({"error": "unknown role"}, status_code=400)
     try:
         said = await asyncio.wait_for(check(CFG, role), 90)
-    except asyncio.TimeoutError:
+    except TimeoutError:
         return {"ok": False, "message": "No answer within 90 seconds."}
     except Exception as e:
         text = str(e) if isinstance(e, (LLMError, cli.CliError)) else f"{type(e).__name__}: {e}"
@@ -1019,11 +1112,24 @@ async def mcp(request: Request):
     only waits for the result Session._run_tools produces after approval."""
     if not cli.authorized(request.headers.get("authorization")):
         return JSONResponse({"error": "forbidden"}, status_code=403)
-    return await cli.mcp_response(await request.json())
+    try:
+        body = await request.json()
+    except ValueError:
+        return JSONResponse({"jsonrpc": "2.0", "id": None, "error": {"code": -32700, "message": "Parse error"}}, status_code=400)
+    return await cli.mcp_response(body)
 
 
 async def start_cli():
     ready_cli(delay=1.0)  # once the server is listening: the CLI connects back to /mcp
+    task = asyncio.create_task(keep_cli_warm())
+    _cli_tasks.add(task)
+    task.add_done_callback(_cli_tasks.discard)
+
+
+async def stop_cli():
+    for task in list(_cli_tasks):
+        task.cancel()
+    cli.shutdown()
 
 
 _plugin_jobs = []
@@ -1051,18 +1157,22 @@ async def stop_plugins():
 app.router.on_startup.append(start_cli)
 app.router.on_startup.append(start_plugins)
 app.router.on_shutdown.append(stop_plugins)
-app.router.on_shutdown.append(cli.shutdown)
+app.router.on_shutdown.append(stop_cli)
 
 
 @app.post("/api/stt")
 async def stt(request: Request):
     audio = await request.body()
     try:
-        text = await asyncio.to_thread(voice.transcribe, audio)
+        # How it was said is worked out while the words are, not after them.
+        observing = asyncio.create_task(asyncio.to_thread(wav_delivery, audio))
         try:
-            observation = await asyncio.to_thread(wav_delivery, audio)
-        except (ValueError, EOFError, OSError):
-            observation = {}
+            text = await asyncio.to_thread(voice.transcribe, audio)
+        finally:
+            try:
+                observation = await observing
+            except (ValueError, EOFError, OSError):
+                observation = {}
         return {"text": text, "delivery": observation}
     except Exception as e:
         return JSONResponse({"error": str(e)}, status_code=503)
@@ -1073,12 +1183,18 @@ async def stt_ready():
     """Speech is on its way (the mic was switched on, or you started talking):
     load Whisper now, so it is ready by the time the words arrive."""
     await asyncio.to_thread(voice.warm_up)
-    return {"ready": voice.stt_loaded}
+    # fast: it is on the graphics card, quick enough for the page to guess early.
+    return {"ready": voice.stt_loaded, "fast": voice.fast.ready}
 
 
 @app.post("/api/tts")
 async def tts(request: Request):
-    body = await request.json()
+    try:
+        body = await request.json()
+    except ValueError:
+        body = None
+    if not isinstance(body, dict):
+        return JSONResponse({"error": "send a JSON object with text"}, status_code=400)
     try:
         spoken = await asyncio.to_thread(
             voice.speak, str(body.get("text", "")), str(body.get("emotion", "neutral"))
@@ -1109,6 +1225,8 @@ from .dashboard import make_router
 app.include_router(make_router(CFG))
 from .brief import make_router as brief_router
 app.include_router(brief_router())
+from .t3_jobs import make_router as t3_jobs_router
+app.include_router(t3_jobs_router())  # the T3 Code jobs sheet on her page (web/jobs.js)
 from .screenshots import make_router as screenshots_router
 app.include_router(screenshots_router())  # the files send_screenshots saved, for the page
 from .companion_api import make_router as companion_router
@@ -1137,7 +1255,10 @@ def ensure_ollama():
             print("Could not start Ollama. Install it from https://ollama.com")
 
 
-MARKET_WALL = "http://127.0.0.1:8792"  # its window on the right monitor can show her page
+# Its window on the right monitor can show her page. The same address that may
+# frame her ("market_wall_url" in config.json): the two used to be set apart, and
+# a wall moved to another port would have been allowed to frame her but not found.
+MARKET_WALL = str(CFG.get("market_wall_url") or "http://127.0.0.1:8792").rstrip("/")
 
 
 def appear(url):
@@ -1154,7 +1275,133 @@ def appear(url):
         webbrowser.open(url)
 
 
+# Windows errors AcceptEx returns when the client hung up before the accept
+# finished: netname deleted, connection aborted, reset, aborted (WSA).
+_GONE_CLIENT = {64, 1236, 10053, 10054}
+
+
+def survive_dropped_accepts():
+    """On Windows, asyncio's accept loop closes the LISTENING socket when one
+    client resets mid-accept (WinError 64), so port 8777 went dark while the
+    process stayed up. Retry the accept instead: one lost client, not the port."""
+    if sys.platform != "win32":
+        return
+    from asyncio import windows_events
+    original = windows_events.IocpProactor.accept
+    if getattr(original, "_nova_retry", False):
+        return
+
+    def accept(self, listener):
+        outer = self._loop.create_future()
+        current = []
+
+        def attempt():
+            try:
+                inner = original(self, listener)
+            except OSError as e:
+                outer.set_exception(e)
+                return
+            current[:] = [inner]
+            inner.add_done_callback(done)
+
+        def done(inner):
+            if outer.done():
+                return
+            if inner.cancelled():
+                outer.cancel()
+                return
+            exc = inner.exception()
+            if (isinstance(exc, OSError) and getattr(exc, "winerror", None) in _GONE_CLIENT
+                    and listener.fileno() != -1):
+                attempt()
+            elif exc is not None:
+                outer.set_exception(exc)
+            else:
+                outer.set_result(inner.result())
+
+        outer.add_done_callback(lambda f: f.cancelled() and current and current[0].cancel())
+        attempt()
+        return outer
+
+    accept._nova_retry = True
+    windows_events.IocpProactor.accept = accept
+
+
+def share_tls_context():
+    """httpx builds a new SSL context from certifi's bundle for every client,
+    about 0.2 s of blocking work each, even for plain-http calls to this PC.
+    Nova makes a client per request (dashboard every 5 s, brief, NewsMap,
+    plugins), so that alone kept her event loop busy most of the time and her
+    port timed out (2026-12-07). The default verifying context never changes,
+    so build it once and hand every client the same one."""
+    from httpx._transports import default as transports
+    original = transports.create_ssl_context
+    if getattr(original, "_nova_shared", False):
+        return
+    made = {}
+    lock = threading.Lock()
+
+    def create_ssl_context(verify=True, cert=None, trust_env=True):
+        if verify is not True or cert is not None:
+            return original(verify=verify, cert=cert, trust_env=trust_env)
+        key = (trust_env, os.environ.get("SSL_CERT_FILE"), os.environ.get("SSL_CERT_DIR")) if trust_env else (False,)
+        with lock:
+            if key not in made:
+                made[key] = original(verify=True, cert=None, trust_env=trust_env)
+            return made[key]
+
+    create_ssl_context._nova_shared = True
+    transports.create_ssl_context = create_ssl_context
+
+
+LOOP_DUMP_AFTER = 10      # seconds without a tick: write every thread's stack to the log
+LOOP_GIVE_UP_AFTER = 180  # seconds without a tick: exit, so NewsMap starts a fresh copy
+
+
+async def watch_the_loop():
+    """A thread that checks the event loop still runs. A stuck loop leaves the
+    port open but answering nothing, and NewsMap only restarts her when the
+    port closes, so she stayed dead for 20 minutes at a time (2026-12-07).
+    A stall gets its stacks logged once; one that never ends ends the process."""
+    loop = asyncio.get_running_loop()
+    beat = [time.monotonic()]
+
+    def tick():
+        beat[0] = time.monotonic()
+
+    def watch():
+        dumped = False
+        while True:
+            time.sleep(1)
+            try:
+                loop.call_soon_threadsafe(tick)
+            except RuntimeError:   # the loop is closed: she is shutting down
+                return
+            stalled = time.monotonic() - beat[0]
+            if stalled < LOOP_DUMP_AFTER:
+                dumped = False
+                continue
+            if not dumped:
+                dumped = True
+                print(f"[watchdog] the event loop has not run for {stalled:.0f} s; stacks follow", flush=True)
+                try:
+                    faulthandler.dump_traceback(file=sys.stderr, all_threads=True)
+                    sys.stderr.flush()
+                except Exception as e:
+                    print(f"[watchdog] could not write the stacks: {e}", flush=True)
+            if stalled >= LOOP_GIVE_UP_AFTER:
+                print(f"[watchdog] stuck for {stalled:.0f} s; exiting so she is started again", flush=True)
+                os._exit(3)
+
+    threading.Thread(target=watch, name="loop-watchdog", daemon=True).start()
+
+
+app.router.on_startup.append(watch_the_loop)
+
+
 def main():
+    survive_dropped_accepts()
+    share_tls_context()
     if str(CFG["host"]).strip().lower() not in LOOPBACK:
         # Nothing but two headers guards her port, and any program can send
         # those: on a network address anyone on the network could drive her.
@@ -1176,7 +1423,10 @@ def main():
         print(f"[plugins] {problem}")
     if "--no-browser" not in sys.argv:
         threading.Timer(1.2, appear, [url]).start()
-    config = uvicorn.Config(STATUS.wrap(app), host=CFG["host"], port=CFG["port"], log_level="warning")
+    # proxy_headers off: cloudflared connects from loopback, which uvicorn would
+    # otherwise trust to rewrite the client address and scheme (X-Forwarded-*).
+    config = uvicorn.Config(STATUS.wrap(app), host=CFG["host"], port=CFG["port"], log_level="warning",
+                            proxy_headers=False)
     listen = [config.bind_socket()]
     if GATE.enabled:
         # The tunnel's port: loopback too, and everything on it has to sign in.

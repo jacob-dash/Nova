@@ -12,15 +12,14 @@ memory, no files. The report export is left out because it writes files.
 A call is answered as a stream with a keep-alive comment every 15 seconds,
 so a slow lookup (oracle, holehe) is not cut off by Cloudflare's 100 s limit."""
 import asyncio
-import hmac
 import json
-import secrets
 import time
 from collections import deque
 
 from fastapi.responses import JSONResponse, Response, StreamingResponse
 
 from . import lookups
+from .mcp_common import bearer_matches, read_token, rpc as _rpc
 from .lookups.common import HOME
 
 PATH = "/mcp/lookups"
@@ -36,23 +35,12 @@ def enabled(cfg):
 
 def token(create=False):
     """The bearer token, made once when create is set. '' when there is none."""
-    try:
-        value = KEY_FILE.read_text(encoding="utf-8-sig").strip()
-    except OSError:
-        value = ""
-    if not value and create:
-        KEY_FILE.parent.mkdir(parents=True, exist_ok=True)
-        value = secrets.token_urlsafe(32)
-        KEY_FILE.write_text(value + "\n", encoding="utf-8")
-    return value
+    return read_token(KEY_FILE, create)
 
 
 def authorized(cfg, header):
     """True for a request carrying the right bearer token while this is on."""
-    if not enabled(cfg) or not header or not header.lower().startswith("bearer "):
-        return False
-    expected = token()
-    return bool(expected) and hmac.compare_digest(header[7:].strip().encode(), expected.encode())
+    return enabled(cfg) and bearer_matches(header, token())
 
 
 def offered():
@@ -65,12 +53,6 @@ def tool_list():
                              "required": ["query"]},
              "annotations": {"readOnlyHint": True, "openWorldHint": True}}
             for item in offered()]
-
-
-def _rpc(request_id, result=None, error=None):
-    body = {"jsonrpc": "2.0", "id": request_id}
-    body.update({"error": error} if error else {"result": result})
-    return body
 
 
 def _allowed_now():
@@ -91,7 +73,8 @@ async def _call(params, ctx):
     if not _allowed_now():
         return {"content": [{"type": "text", "text": f"More than {PER_MINUTE} lookups in a minute; wait a little."}],
                 "isError": True}
-    query = str((params.get("arguments") or {}).get("query") or "")[:4000]
+    arguments = params.get("arguments")
+    query = str((arguments if isinstance(arguments, dict) else {}).get("query") or "")[:4000]
     text = await lookups.run(item.name, query, ctx)
     print(f"[mcp-lookups] {item.name} answered ({len(text)} characters)")
     return {"content": [{"type": "text", "text": text}]}
@@ -101,7 +84,9 @@ async def respond(body, ctx):
     if not isinstance(body, dict):
         return JSONResponse({"error": "one request at a time"}, status_code=400)
     method, request_id = body.get("method"), body.get("id")
-    params = body.get("params") or {}
+    params = body.get("params")
+    if not isinstance(params, dict):
+        params = {}
     if request_id is None:
         return Response(status_code=202)   # a notification
     if method == "initialize":

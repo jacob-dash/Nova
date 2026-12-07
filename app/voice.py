@@ -6,10 +6,15 @@ model decides what she says; the voices only perform it."""
 import gc
 import importlib.util
 import io
+import json
 import os
+import queue
 import re
+import subprocess
+import sys
 import threading
 import time
+from pathlib import Path
 
 from .local_voice import LocalVoice, detect_language, language_name
 
@@ -36,6 +41,7 @@ SOUNDS = {
 # After a failure Fish Audio is skipped for a while, so a dead key or an empty
 # balance costs one failed request rather than a delay on every sentence.
 FISH_RETRY_SECONDS = 60
+FISH_KEEPALIVE_SECONDS = 120    # how long the connection to Fish Audio stays open between lines
 FISH_RETRY_REFUSED_SECONDS = 600
 FISH_REFUSALS = {
     401: "Fish Audio rejected the API key",
@@ -82,9 +88,141 @@ def _release_freed_memory():
         pass
 
 
+class FastHearing:
+    """Whisper on the graphics card, in a process of its own.
+
+    On the CPU a sentence takes about a second and a half to recognise however
+    short it is, the largest single wait between speaking to her page and
+    hearing her answer; on the graphics card it takes a fraction of that. The
+    work is done by discord/stt.py, the helper the Discord bridge already uses
+    in calls, with the NVIDIA libraries the bridge keeps beside its packages.
+    It is a separate process because a missing library takes the whole process
+    down rather than raising an error. Whenever it is not there, not ready or
+    has failed, transcribe() returns None and the CPU model is used as before.
+
+    "whisper_device" in config.json: "auto" (the default) uses it when it can
+    start, "cpu" never does. It holds about a gigabyte of video memory while
+    loaded, and is unloaded with the CPU model after "whisper_idle_minutes".
+    """
+    RETRY_SECONDS = 600     # after a failure, how long before it is tried again
+    ANSWER_SECONDS = 30
+
+    def __init__(self, cfg, log):
+        self.cfg, self._log = cfg, log
+        self._child = None
+        self._answers = None
+        self._lock = threading.Lock()
+        self._retry_at = 0.0
+        self.ready = False
+
+    def _paths(self):
+        root = Path(__file__).resolve().parent.parent
+        home = Path(os.environ.get("LOCALAPPDATA") or Path.home()) / "waifu"
+        return root / "discord" / "stt.py", home / "discord-bridge" / "cuda"
+
+    @property
+    def wanted(self) -> bool:
+        if str(self.cfg.get("whisper_device") or "auto").strip().lower() == "cpu":
+            return False
+        script, libraries = self._paths()
+        return script.is_file() and libraries.is_dir()
+
+    @property
+    def running(self) -> bool:
+        return self._child is not None
+
+    def start(self):
+        """Begin loading, if it is wanted and not already there. Returns at
+        once: ready turns True when the model is on the card."""
+        with self._lock:
+            if self._child is not None or not self.wanted or time.monotonic() < self._retry_at:
+                return
+            script, libraries = self._paths()
+            try:
+                child = subprocess.Popen(
+                    [sys.executable, str(script), str(self.cfg["whisper_model"]), str(libraries)],
+                    stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                    creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+                )
+            except OSError as e:
+                self._retry_at = time.monotonic() + self.RETRY_SECONDS
+                self._log(f"fast speech recognition could not start ({e}); using the CPU")
+                return
+            self._child, self._answers = child, queue.Queue()
+            threading.Thread(target=self._read, args=(child, self._answers), daemon=True).start()
+
+    def _read(self, child, answers):
+        first = True
+        try:
+            for line in child.stdout:
+                try:
+                    message = json.loads(line)
+                except ValueError:
+                    continue
+                if first:   # how loading went: {"ready": true} or {"error": ...}
+                    first = False
+                    if self._child is not child:
+                        return
+                    if not message.get("ready"):
+                        return self._failed(str(message.get("error") or "it did not load"))
+                    self.ready = True
+                    continue
+                answers.put(message)
+        except (OSError, ValueError):
+            pass
+        finally:
+            try:
+                child.stdout.close()
+            except OSError:
+                pass
+        answers.put(None)   # it has gone
+        if first and self._child is child:
+            self._failed("it stopped while loading")
+
+    def _failed(self, why):
+        self._log(f"fast speech recognition is off ({why}); using the CPU")
+        self._retry_at = time.monotonic() + self.RETRY_SECONDS
+        self.stop()
+
+    def transcribe(self, audio: bytes):
+        """The words in a WAV clip, or None when the CPU has to do it."""
+        child, answers = self._child, self._answers
+        if not self.ready or child is None:
+            return None
+        try:
+            child.stdin.write(len(audio).to_bytes(4, "little") + audio)
+            child.stdin.flush()
+            message = answers.get(timeout=self.ANSWER_SECONDS)
+        except (OSError, ValueError, queue.Empty) as e:
+            self._failed(type(e).__name__)
+            return None
+        if not message or "text" not in message:
+            self._failed(str((message or {}).get("error") or "it stopped"))
+            return None
+        return str(message["text"]).strip()
+
+    def stop(self):
+        with self._lock:
+            child, self._child, self._answers, self.ready = self._child, None, None, False
+        if child is not None:
+            try:
+                child.stdin.close()     # stt.py leaves when its input ends
+            except OSError:
+                pass
+            try:
+                child.wait(timeout=3)
+            except Exception:
+                child.kill()
+                try:
+                    child.wait(timeout=3)
+                except Exception:
+                    pass
+
+
 class Voice:
     def __init__(self, cfg):
         self.cfg = cfg
+        self.fast = FastHearing(cfg, _log)
         self._whisper = None
         self._stt_used = 0.0        # when Whisper last did anything
         self._idle_watch = None     # the thread that unloads it once idle
@@ -124,19 +262,33 @@ class Voice:
 
     @property
     def stt_loaded(self):
-        return self._whisper is not None
+        return self._whisper is not None or self.fast.ready
 
     def warm_up(self):
         """Have Whisper loaded before the words arrive: called when the mic is
-        switched on and when speech starts, so loading overlaps the talking."""
+        switched on and when speech starts, so loading overlaps the talking.
+        The copy on the graphics card is started as well (it loads in its own
+        process); until that one is ready the CPU model does the work."""
         try:
+            self.fast.start()
             with self._stt_lock:
-                self._model()
+                if self.fast.ready:
+                    self._touch()
+                else:
+                    self._model()
         except Exception as e:
             _log(f"speech recognition failed to load: {e}")
 
+    def _touch(self):
+        """Speech recognition was just used, or is about to be: idle time is
+        counted from here. Call with _stt_lock held."""
+        self._stt_used = time.monotonic()
+        if self.idle_seconds and self._idle_watch is None:
+            self._idle_watch = threading.Thread(target=self._unload_when_idle, daemon=True)
+            self._idle_watch.start()
+
     def _model(self):
-        """The loaded model. Call with _stt_lock held."""
+        """The loaded CPU model. Call with _stt_lock held."""
         if self.stt_error is not None:
             raise RuntimeError(self.stt_error)
         if self._whisper is None:
@@ -149,10 +301,7 @@ class Voice:
             except Exception as e:
                 self.stt_error = str(e)
                 raise
-        self._stt_used = time.monotonic()
-        if self.idle_seconds and self._idle_watch is None:
-            self._idle_watch = threading.Thread(target=self._unload_when_idle, daemon=True)
-            self._idle_watch.start()
+        self._touch()
         return self._whisper
 
     def _unload_when_idle(self):
@@ -160,7 +309,7 @@ class Voice:
             with self._stt_lock:
                 idle = self.idle_seconds
                 left = self._stt_used + idle - time.monotonic()
-                if not idle or self._whisper is None:
+                if not idle or (self._whisper is None and not self.fast.running):
                     self._idle_watch = None
                     return
                 if left <= 0:
@@ -170,6 +319,7 @@ class Voice:
             time.sleep(left)
 
     def _unload(self):
+        self.fast.stop()
         self._whisper = None
         try:   # the voice-activity filter keeps its own model alive otherwise
             from faster_whisper.vad import get_vad_model
@@ -181,13 +331,16 @@ class Voice:
         _release_freed_memory()
 
     def transcribe(self, audio: bytes) -> str:
+        self.fast.start()   # no wait: it is used from the first clip it is ready for
         with self._stt_lock:
-            segments, _ = self._model().transcribe(
-                io.BytesIO(audio), language="en", vad_filter=True, beam_size=5,
-                condition_on_previous_text=False,
-            )
-            text = " ".join(s.text.strip() for s in segments).strip()
-            self._stt_used = time.monotonic()   # idle is counted from the end of the work
+            text = self.fast.transcribe(audio)
+            if text is None:
+                segments, _ = self._model().transcribe(
+                    io.BytesIO(audio), language="en", vad_filter=True, beam_size=5,
+                    condition_on_previous_text=False,
+                )
+                text = " ".join(s.text.strip() for s in segments).strip()
+            self._touch()   # idle is counted from the end of the work
             return text
 
     # ---- speaking ---------------------------------------------------------
@@ -273,7 +426,11 @@ class Voice:
             if self._fish_http is None:   # kept open: reconnecting costs more than a short line
                 seconds = float(self.cfg.get("fish_timeout_seconds") or 6)
                 self._fish_http = httpx.Client(
-                    timeout=httpx.Timeout(seconds, connect=min(seconds, 5))
+                    timeout=httpx.Timeout(seconds, connect=min(seconds, 5)),
+                    # httpx lets go of a connection after 5 s unused, which is
+                    # every pause in a conversation: her next line then began by
+                    # connecting again, up to a quarter of a second (measured).
+                    limits=httpx.Limits(keepalive_expiry=FISH_KEEPALIVE_SECONDS),
                 )
         model = self.cfg.get("fish_model") or "s2.1-pro-free"
         cue = FISH_CUE.get(emotion) if model != "s1" else None

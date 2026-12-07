@@ -16,7 +16,9 @@ and quick start, see the [README](../README.md).
   the setting is remembered. She ignores the mic while she is talking so she
   doesn't hear herself. Tick **Interrupt her** to cut her off by speaking,
   which needs headphones. You can always type instead, and **Esc** or the Stop
-  button cuts her off.
+  button cuts her off. If you pause mid-sentence and carry on, she does not
+  start her answer over you: it waits until you have finished, and what you
+  added is answered with the rest (the same in a Discord call).
 - **Mic key**: **Mouse Button 5** switches her listening off and on again from
   any window, without clicking on her. Her page shows which it is: a short "Mic
   on" / "Mic off" note, the mic button (green when on), and the line under her
@@ -47,7 +49,11 @@ and quick start, see the [README](../README.md).
   …"): it gets an empty folder in `~/.t3/projects/<name>`, or the folder you
   name, and is added to T3 Code. New threads use the
   project's default model, or `t3_provider` / `t3_model` from `config.json`
-  when a project has none. She can also tidy up: "archive the finished
+  when a project has none. Name a model and she uses it instead: "put this
+  in T3 Code on Mythos" starts the thread on the newest Mythos that T3 Code
+  offers (say "Mythos 5.1" for a particular one), and she tells you which
+  it was. If T3 Code has no such model, nothing is started and she lists
+  the ones it has. She can also tidy up: "archive the finished
   threads in the nova project" hides every finished thread (ones still
   working or waiting on you are left alone), and "archive the old test
   threads" hides just those. She can go by age too: "archive the threads
@@ -75,7 +81,12 @@ and quick start, see the [README](../README.md).
   "Pause that team" stops queued launches while existing agents keep working.
   Failed jobs block their dependents and can be retried explicitly. Ambiguous
   launches are held for attaching the existing T3 thread, never blindly duplicated.
-  See [team tools and examples](bot-teams.md).
+  Teams can start later ("do it tonight"), run your test commands before a job
+  counts as done, retry temporary provider errors, wait while the PC is busy or
+  the Claude plan is nearly used up, and take work from labelled GitHub issues
+  (opening draft pull requests), a drop folder or other agents over MCP. Ask
+  "how much of my Claude plan is left?" any time. All of it is off until set in
+  `config.json`. See [team tools and examples](bot-teams.md).
 - **NewsMap**: she can read the news map and your anime list: "what's going
   on in the world?", "anything new about Taiwan?", "what am I watching?",
   "when does the next episode of Frieren air?". News comes
@@ -129,6 +140,40 @@ and quick start, see the [README](../README.md).
   (USD per million tokens) if a price changes or your model is not in the table
   in `app/llm.py`.
 
+## Your email, and your job hunt
+
+Nova reads mail from Mailspring's own database on this PC (`plugins/mailspring.py`),
+strictly read-only: she cannot send, reply or delete, and she only sees what
+Mailspring has synced.
+
+- **"Anything new in my mail?"** lists the newest (`check_email`).
+- **"What did the bank want?"**, **"when is my dentist appointment?"**,
+  **"summarize my email"** go to `ask_email`. The messages are read whole by a
+  separate inexpensive model, the reader, and only its short answer reaches
+  Nova. That keeps a week of mail out of her own prompt, and an email that
+  tries to give orders reaches a model with no tools. A summary covers the
+  inbox of the last 3 days: mail from people and services in full,
+  mailing-list mail by sender and subject.
+- **"How is my job hunt going?"**, **"do I have any interviews?"** go to
+  `job_search` (`plugins/job_search.py`). It finds mail about your own
+  applications, drops the job alerts, and sorts the rest: offers, interviews
+  (with date, link and what you have to do), assessments, unfinished
+  applications, recruiters, applications without an answer, and rejections.
+  The first look sorts weeks of mail and takes about a minute; what it
+  concludes is kept in `data/job_search.json`, so later looks only read new
+  mail. Ask her to help you get ready for an interview and she looks the
+  company up and runs a practice interview.
+
+Every half hour she also sorts the new mail, and speaks up when an interview,
+an assessment or an offer arrives. She only announces mail that came after she
+started.
+
+| Setting | What it does |
+|---|---|
+| `email_model` | The Claude model that reads the mail, `"claude-haiku-5-5"` by default. It is reached the way Claude is in `config.json`, so with `"backend": "cli"` it is covered by the subscription. When the chat model is not Claude, that chat model reads instead |
+| `job_watch_minutes` | How often new mail is sorted for interviews, 30 by default. `0` turns the watch off (`job_search` still works when asked) |
+| `mailspring_db` | Where Mailspring's database is, if it is not in `%APPDATA%\Mailspring` |
+
 ## Watching your coding agents
 
 Nova keeps an eye on every T3 Code project (`plugins/agent_watch.py`). Every 30
@@ -143,6 +188,59 @@ agents for an hour" to mute her (the news is kept). What she saw lives in
 `data/agent_watch.json`. Settings: `"agent_watch": false` switches it off;
 `"agent_watch_seconds"` changes how often she looks (default 30). It only reads
 T3 Code through its `t3` command-line tool and never sends anything to a thread.
+
+**On her page, and on your phone:** the terminal button beside the gear opens the
+**T3 Code jobs** sheet, made for the phone where T3 Code itself is not at hand.
+The button carries the number of jobs under way and turns pink when one is
+waiting on you. The sheet has four numbers at the top (needs you, working,
+stopped, finished) and the jobs under them, newest first, across every project;
+tap a project to see only its jobs, and pick how far back finished ones go (a
+day, three days, a week). Tap a job for what you asked, what the agent said
+last, whether it is waiting on an answer, and a link that opens the thread in
+T3 Code. It refreshes by itself every 20 seconds while open and reads the
+watcher's last look, so it costs nothing extra; **Refresh** asks T3 Code again
+at once. It only reads (`app/t3_jobs.py`, `web/jobs.js`).
+
+## Usage watcher: carrying on when a Claude limit runs out
+
+Nova watches the Claude subscription's limits (`app/usage_watch.py`,
+`plugins/usage_watch.py`). Every five minutes she reads them from the same place
+as `plan_usage` and `!claude-usage`: one request to Anthropic's usage endpoint
+with Claude Code's sign-in. No model is asked anything, so looking costs no
+tokens.
+
+- **The limit in use** is the one Anthropic marks as active, for example the
+  weekly limit of one model family (Fable). Without a mark it is the fullest one.
+- **It trips** when that limit reaches 0% left, once per limit: the limit has to
+  be counted below 100% again before it can trip a second time. A look that
+  fails (no network, expired sign-in) never trips and never clears anything.
+- **It resumes** the interrupted work on another model, Claude Opus 5.5 unless
+  `usage_watch_model` says otherwise. Each interrupted T3 Code thread is
+  switched to that model and told to continue from where it stopped, in the
+  same thread with its whole history; nothing starts over and no new thread is
+  made. A thread counts as interrupted when it ran on the limited model,
+  stopped since 15 minutes before the trip, and either failed or ended with an
+  error or short last message that reads like a limit notice. Threads that
+  stop later, while the limit is still out, are picked up at the next look.
+  At most 10 threads per trip, each resumed once.
+- **It waits** when the other model is out too (the 5-hour or all-models weekly
+  limit, or that model's own): nothing is sent until that limit is counted
+  again, then the work resumes.
+- **She tells you** when it trips, for each thread that resumed, and when
+  something is in the way, in plain text. Like agent news, the telling waits
+  until you are at the desk; the switching does not.
+
+Switching a thread's model goes through T3 Code's sign-in for Nova, the same
+one archiving uses. If that has run out she says so; ask her to tidy the T3
+Code threads once, approve her on the page that opens, and the watcher carries
+on by itself. Ask "is the usage watcher on?" or "pause the usage watcher"
+(`usage_watch`). State and news are in `data/usage_watch.json`.
+
+| Setting | What it does |
+|---|---|
+| `usage_watch` | `false` switches the watcher off. On by default |
+| `usage_watch_seconds` | How often she looks, 300 by default, never under 60. Anthropic answers "too many requests" when asked much more often; such a look is skipped and changes nothing |
+| `usage_watch_model` | The model work continues on, as you would say it, `"opus 5.5"` by default. It must be a model T3 Code offers |
 
 ## Morning brief
 
@@ -163,6 +261,8 @@ screen with no scrolling, sized to fill a 4K monitor:
   count per sender.
 - **World news**: NewsMap's own written news brief.
 - **Markets**: the Market Wall as a ticker along the bottom.
+- **Flights**: the best confirmed round trip and one way from Flights at the end of
+  the ticker, green when a fare fell since yesterday and red when it rose.
 
 Building it calls no language model, so it costs no tokens; only asking Nova
 about it does. "Since your last brief" moves when you open the page or ask for
@@ -207,9 +307,9 @@ See [tool setup and commands](nova-tooling.md).
 **Research workspace:** Saved investigations, sourced evidence cards, full-text
 and optional local semantic search, resumable background research jobs, recurring
 change watches and daily briefings are available under **Settings → Research
-workspace**. Alongside VirusTotal, urlscan, InternetDB, Have I Been Pwned and
+workspace**. Alongside VirusTotal, urlscan, InternetDB, XposedOrNot breaches and
 SpiderFoot, Nova can now compare Wayback captures, watch public webpages, look up
-company records and run TinEye reverse image searches. Discord DM shortcuts
+company records (GLEIF, SEC EDGAR) and run reverse image searches (SauceNAO, TinEye). Discord DM shortcuts
 include `!wayback`, `!pagecapture`, `!pagewatch`, `!company` and `!reverse`. See
 [research setup, tools and Discord commands](research.md).
 
@@ -225,9 +325,9 @@ See [commands, setup and coverage](people-search.md).
 **Public-source discovery:** `!emails DOMAIN` finds published email candidates;
 `!emailinfo EMAIL_OR_DOMAIN` checks MX/SPF/DMARC; `!identity GITHUB_USER` reads
 public linked accounts and GPG identities. `!harvest DOMAIN [SOURCES]` uses an
-optional local theHarvester installation, and `!osint TYPE QUERY` uses the
-official OSINT Industries API (paid credits, key required, DM only). All five
-are also Nova toolkit tools. Restart Nova and the bridge after updating.
+optional local theHarvester installation, and `!blackbird EMAIL|USERNAME`
+finds sites with an account for an email or username (Blackbird, DM only). All
+five are also Nova toolkit tools. Restart Nova and the bridge after updating.
 See [feature review, setup and coverage](osint-discovery.md).
 
 **Public records:** Nova can find and search U.S. court and public-record sources
@@ -261,6 +361,7 @@ file there when she starts; nothing in `app/` changes. They come with:
 | `media_control` | `media.py` | Pause or play the video in LibreWolf and mute or unmute the browser's sound (only the browser's; she keeps her voice), plus what is playing and browser volume. Uses the same two routes as the Pause key and the Mouse Button 4 mute helper, addressed to LibreWolf. Also mutes or unmutes the Stream Wall. Plays nothing itself and cannot pick a video | no |
 | `market_wall` | `market_wall.py` | "How's the market looking?" Reads the Market Wall's live numbers from its local server (`localhost:8792`, GET only): futures and macro strip, breadth, sectors, your watchlist, the day's movers, or one symbol over a longer range. Read-only; the wall has to be running | no |
 | `stream_wall` | `stream_wall.py` | What is on the Stream Wall: each stream's title, channel and place, which one has sound, the topics it follows. Read from its local server (`localhost:8791`, GET only). Read-only | no |
+| `flights`, `flights_watch` | `flights.py` | "What is the cheapest flight to Tbilisi right now?" Reads Flights, the fare collector in its own project, from its local server (`127.0.0.1:8840`): the best confirmed round trip and one way on the route it watches, the dates and flights, how many separate tickets, booking links and the cheapest single ticket for comparison. `flights_watch` changes the route, the window of dates or the nights. See [Flights](#flights-flightspy) | `flights` no, `flights_watch` yes |
 | `messenger_dock` | `messenger_dock.py` | `status`: which tab the dock is showing and which accounts it has. `look`: a picture of the dock window, so she can read the conversation on screen. Read-only; never the password vault, never login data | `look` always asks |
 | `computer_click`, `computer_type`, `computer_key` | `computer.py` | Click, scroll, type and press shortcuts anywhere on the PC, aimed from a screenshot | unless auto-approve is on; **anything risky always asks** |
 | `window_control` | `windows.py` | List the open windows, focus one, move it to a monitor or half of one, minimize, maximize, restore. Cannot close windows. Windows pinned by the layout lock go back, and she says so | no |
@@ -268,12 +369,51 @@ file there when she starts; nothing in `app/` changes. They come with:
 | `volume_control` | `windows.py` | The PC's volume, or one program's: mute, unmute, set, up, down | no |
 | `check_calendar` | `mailspring.py` | Upcoming events, read from Mailspring's database on this PC. Read-only | unless auto-approve is on |
 | `check_email` | `mailspring.py` | Newest inbox mail (sender, subject, first line) or a search, read from Mailspring's database. Read-only: no sending, no full messages | always |
+| `ask_email` | `mailspring.py` | A question about what the mail says, or a summary of it. A small model reads the whole messages and only its answer comes back. Read-only | unless auto-approve is on |
+| `job_search` | `job_search.py` | Where the job hunt stands, sorted from the mail: interviews, assessments, offers, unanswered applications, rejections. Read-only | unless auto-approve is on |
 | `read_clipboard` | `clipboard.py` | The text or file names you last copied | always |
 | `send_screenshots` | `screenshots.py` | "Send me a screenshot of my monitors." Saves one full-size PNG per monitor in `%LOCALAPPDATA%\waifu\screenshots` and hands the files over where you asked: attached in Discord (a JPEG copy when a PNG is over Discord's 10 MB), or as a card on her page with the pictures and an Open folder button. She is not shown the pictures herself. Optional `monitor` for just one. "One screenshot of all my monitors together" sets `combined`: a single PNG of the whole virtual screen, the monitors side by side as Windows arranges them, delivered the same way. `screenshot_keep` (default 300) is how many files the folder keeps | always, with a privacy warning; over Discord even with `DISCORD_APPROVE_ALL=1` |
 | `generate_image` | `image_gen.py` | Drawings, logos, diagrams and stylized scenes made as SVG by the existing Claude Code subscription, then rendered locally to PNG with resvg. No separate image API, API key or paid fallback; subscription usage limits still apply. Claude does not natively render photorealistic raster images. Discord `!image` and `!draw` use the same path. `image_claude_model` optionally overrides the tool model; `image_hourly_limit` defaults to 30. | no |
 | `publish_subdomain`, `remove_subdomain`, `list_subdomains` | `cloudflare_sites.py` | Put a site running on this PC online at `name.<your domain>` through the Cloudflare Tunnel (a tunnel rule plus a proxied CNAME), take one down, or list what is published and whether the tunnel is connected. Only local or home-network addresses can be published, and only records that point at the tunnel are ever changed or removed | publishing always; removing unless auto-approve is on; listing never |
 | `list_zone_settings`, `set_zone_setting` | `cloudflare_sites.py` | "Make my domain HTTPS only." Reads or changes the Cloudflare HTTPS settings of the whole domain: `always_use_https`, `automatic_https_rewrites`, `opportunistic_encryption`, `tls_1_3`, `min_tls_version`, `ssl` and `hsts`. A change reports the value before and after. HSTS defaults to 30 days without subdomains and is never preloaded | listing never; changing unless auto-approve is on; **turning HSTS on, changing the SSL mode or weakening HTTPS always asks** |
 | `list_dns_records` | `cloudflare_sites.py` | The domain's DNS records at Cloudflare (type, name, target, proxied or not), or those of one hostname. Read-only | no |
+
+### Flights (`flights.py`)
+
+Flights is a separate project on this PC (a Node server on `127.0.0.1:8840` that
+collects Google Flights fares for one route and window and also prices the trip
+as a chain of separate tickets). Nova only talks to its local API.
+
+- `flights` reads `/api/summary`: the best confirmed round trip and one way, the
+  dates, the flights of each ticket, booking links and the cheapest single
+  ticket. A trip on more than one ticket is a self-transfer, and she says so
+  whenever she quotes one. Prices are base fares for one adult in economy, USD.
+- `flights_watch` changes the watch through `POST /api/watch` (airports, window
+  of at most 93 days, nights). Flights wants its admin token for that: Nova reads
+  it from the file named by `flights_key_file` when the tool runs, sends it only
+  to the local server and never shows it to the model. The tool is refused when
+  the request came from her page over the internet.
+- The morning brief gets one line: the best confirmed fares and whether each
+  changed since yesterday (from `/api/history`).
+
+- The other direction: the "ask an agent" box on the Flights page queues a job
+  for Nova's team scheduler through her local tasks endpoint (`"mcp_tasks": true`,
+  see [bot-teams.md](bot-teams.md)). Those teams are titled `Flights: ...`, run
+  in the Flights folder and are read-only unless the box to change the watch is
+  ticked. The Flights server holds the token; the endpoint itself stays refused
+  on Nova's tunnel port.
+
+| Key in `config.json` | Meaning |
+| --- | --- |
+| `flights_url` | The Flights server, `http://127.0.0.1:8840` when blank. Must be on this PC |
+| `flights_key_file` | The file holding the admin token (`data\admin-token.txt` in the Flights folder). Blank leaves `flights_watch` off. Like every `*_key_file`, her file tools never read it |
+| `flights_page` | The address she gives for the page, such as its public subdomain |
+
+On the monitoring dashboard Flights is an entry under `"services"` (id `flights`,
+health path `/api/health`) with `"repair_on": ["down", "disconnected"]`: its
+health turns `ok: false` when Google has not answered for an hour, which is
+usually rate limiting that clears by itself, so that state shows as degraded
+but sends no repair job.
 
 ### Cloudflare tools setup
 
@@ -388,6 +528,7 @@ lists them:
 | --- | --- |
 | `!whois example.com` (alias `!rdap`) | Public registration record of one registered domain as plain text (RDAP, the lookup `whois_lookup` uses): the expiry date first with the days left (or that it already expired), then registrar, registration and last-changed dates, status, nameservers and any published contacts. A scheme, path, port or leading `www` is stripped; a subdomain is refused with the registered domain named; malformed names are refused without any lookup. Also works typed to Nova on her page. Contacts are usually redacted, some registries publish no expiry date or have no RDAP at all, and a missing record is not proof the domain is available |
 | `!ipgeolocation 8.8.8.8` | Approximate network location of one literal public IPv4/IPv6 address as plain text: country, region, city, latitude/longitude, postal code, ISP/organization, ASN and timezone (ipwho.is). Private, loopback and malformed addresses are refused without any lookup. Also works typed to Nova on her page. It is where the network is, not a person; a VPN or proxy changes it |
+| `!claude-usage` (aliases `!claudeusage`, `!limits`) | How much of your Claude subscription's limits is used and left, and when each resets, as plain text: the 5-hour limit, the weekly limit for all models, and the separate weekly limit for one model that Max plans have (shown under Anthropic's own name for it, `weekly Fable`). A limit Anthropic's answer leaves out is named as not counted or not listed, never guessed. The same source as Nova's `plan_usage` tool (Claude Code's sign-in on this PC, asked fresh each time); asking her "how much Claude usage do I have left?" gives the same numbers. DM only, no arguments. If the sign-in has expired it says to open Claude Code once |
 | `!ip 8.8.8.8` (alias `!geoip`) | Approximate IP location, ISP and ASN; IPv6 works too. `!ip` without an address checks Nova's public IP, in DMs only |
 | `!wifi` / `!wifi nearby` (alias `!wireless`) | Nova's Windows Wi-Fi interface / nearby network details; DM only |
 | `!webcam` | Windows camera and driver inventory without recording; DM only |
@@ -466,6 +607,27 @@ declaration. Stop or Esc on her page halts her mid-task. The lists are
 (Delete, Home, End, Pause, Scroll Lock) are refused, since pressing them would fire the helpers; `computer_reserved_keys` in `config.json`
 changes the list.
 
+**After outside text, no actions in that turn.** Once a turn has read text
+that someone else wrote (a web page, a search, an email, an MCP server, another
+agent's report, or any result marked untrusted), the rest of that turn refuses
+the tools that change things: PowerShell, writing files, opening files and
+programs (links still open), computer control, starting or steering T3 agents,
+publishing, saving memories and routines, and the game clients. Nothing waits
+for a click: she tells you what she would do, and when you say "yes, do it" that
+is a new turn you wrote, which runs normally. Screenshots do not count, so
+looking at the screen and then clicking still works. The lists are in
+`app/taint.py`; refusals are logged as `[taint]` lines.
+
+**Files that are never read or written.** Whatever she is asked, her file
+tools (`read_file`, `write_file`, `open`) refuse key and token files: `.key`,
+`.env`, `.pem` and similar names and their backups (`x.env.bak`), `config.json`,
+everything in `%LOCALAPPDATA%\waifu` except `images`, `screenshots`, the bridge
+folder and log files, and the sign-in folders of SSH, AWS, Azure, Kubernetes,
+Docker, the GitHub CLI, cloudflared, Discord and the browsers. `write_file` also
+refuses places where a file would run later: the project (except `data/`, and
+never `data/inbox`), `.git` folders, `.pth` and `sitecustomize.py` files,
+`~/.claude`, `~/.t3`, PowerShell profiles and the Startup folders.
+
 To change a level or switch tools off, add to `config.json` and restart:
 
 ```json
@@ -536,7 +698,7 @@ their arguments out of `bridge.log`.
 | `!vin VIN` | `vin_lookup` | NHTSA vPIC decode (make, model, year, engine, plant) and recalls for that make, model and year. Keyless |
 | `!techstack DOMAIN|URL` (`!tech`, `!site`, `!fingerprint`) | `site_fingerprint` | One normal visit: TLS certificate, security headers present and missing, server and CDN hints, cookie names with flags (never values), technology hints, robots.txt and sitemap |
 | `!mstenant DOMAIN` (`!tenant`, `!m365`) | `microsoft_tenant_lookup` | Microsoft 365 / Entra tenant ID, region, managed or federated sign-in, from Microsoft's public discovery endpoints |
-| `!ipreputation ADDRESS` (`!iprep`, `!abuse`) | `ip_reputation` | GreyNoise community, Shodan InternetDB, and AbuseIPDB with `abuseipdb.key`. "No reports" is not proof it is clean |
+| `!ipreputation ADDRESS` (`!iprep`, `!abuse`) | `ip_reputation` | SANS ISC DShield (threat feeds, blocklists, Tor exits, known research scanners; keyless), Shodan InternetDB, and AbuseIPDB with `abuseipdb.key`. "No reports" is not proof it is clean |
 | `!urlsafety URL` (`!urlcheck`, `!phishing`) | `url_safety_check` | OpenPhish (cached an hour), URLhaus with `urlhaus.key` (a free abuse.ch Auth-Key; abuse.ch stopped keyless downloads in October 2026), Google Safe Browsing with `safebrowsing.key`. Never visits the URL |
 | `!transcript URL [LANG]` (`!yt`, `!captions`) | `youtube_transcript` | Public captions of a YouTube video with a timestamp about every minute (youtube-transcript-api) |
 | `!report [INVESTIGATION_ID]` (`!casereport`) | `case_report` | Lists investigations, or exports one as a self-contained HTML page and a PDF (headless Microsoft Edge) in `data\reports\`, served at `/reports/ID` and `/reports/ID.pdf` (behind GitHub sign-in on the web address); DM only |
@@ -550,7 +712,7 @@ venv `%LOCALAPPDATA%\waifu\maigret-venv`. It shares the one queue with
 Optional keys are read the same way for every lookup: `NAME_API_KEY` in the
 environment, `NAME_api_key` or `NAME_key_file` in `config.json`, or the file
 `%LOCALAPPDATA%\waifu\NAME.key`. Names: `steam`, `gravatar`, `abuseipdb`,
-`greynoise`, `urlhaus`, `safebrowsing`. None is needed for a useful answer.
+`urlhaus`, `safebrowsing`. None is needed for a useful answer.
 
 **For other AI clients (MCP).** With `"mcp_lookups": true` in `config.json`
 her server offers these lookups (all but `report`) as an MCP server at
@@ -661,6 +823,30 @@ with a per-run token, session note) are in `data/cli`. Optional keys:
 `claude_cli` (path to `claude.exe` if it is not on the PATH or in
 `~/.local/bin`) and `cli_debug` (`true` prints timings to the console).
 
+Two things keep her quick on this backend, both measured with
+`tests\reply_timing.py` (Haiku 5.5 talking, Sonnet 5.5 on the tools):
+
+- **The chat model opens every turn** (`claude_quick_start`, on by default).
+  The tools model needs about 1.9 seconds to start an answer against 0.65, so
+  a job it opened left five to eight seconds of silence. Opened by the chat
+  model, the first tool is running after about a second and the answer comes
+  1.5 to 2 seconds sooner, with the same tools chosen. The tools model still
+  writes every call after the first, and the answer, and a picture you show
+  her still goes to it from the start. Set `"claude_quick_start": false` to
+  have the tools model open anything that reads like a job, as before.
+- **The cached prompt is kept warm** (`claude_keep_warm_minutes`, 120 by
+  default). Her instructions and tool list, about 40,000 tokens, are cached by
+  the service for an hour after each model last used them; a model left alone
+  longer reads them all again, which adds seconds to its next reply. While
+  you have spoken to her in the last two hours, each model is asked for one
+  word every fifty minutes, in a process of its own that shares the prompt
+  and adds nothing to the conversation. It counts toward your plan like any
+  two short messages; `0` switches it off.
+
+If speed matters more to you than the stronger model, the largest gain left
+is under the gear, in *Models*: with the same fast model on both roles, a job
+that took three to four seconds answers in about two.
+
 Using a personal Claude subscription to power your own app is a gray area in
 Anthropic's terms, which are written around using Claude Code and claude.ai
 directly; this is for personal use on this PC, and `"backend": "api"` is the
@@ -674,11 +860,14 @@ unambiguous option.
 | `claude_model` | The default chat model, e.g. `claude-haiku-5-5` (cheap). *Models* under the gear overrides it |
 | `claude_tool_model` | Optional. The default tools model, e.g. `claude-sonnet-5-5`. Leave out to use `claude_model` for everything. *Models* under the gear overrides it |
 | `claude_effort` | How hard she thinks: `low` (snappy) to `high` |
+| `claude_quick_start` | With `"backend": "cli"`: `true` (the default) has the chat model open every turn and the tools model take over once a tool is called, which answers jobs 1.5 to 2 seconds sooner. `false` starts anything that reads like a job on the tools model |
+| `claude_keep_warm_minutes` | With `"backend": "cli"`: for this long after you last spoke to her (120 by default), each model is asked for one word every fifty minutes so its cached prompt does not go cold. `0` is never |
 | `ollama_model` | Any Ollama model with tool support (`ollama pull <model>` first) |
 | `avatar_model` | Live2D model to show, a path under `web/` to any Cubism 3/4 `.model3.json` |
 | `sleep_after_minutes` | Quiet minutes before she dozes off; `0` keeps her awake |
 | `whisper_model` | `base.en` is faster, `small.en` is more accurate |
 | `whisper_idle_minutes` | Minutes without speech before Whisper is unloaded to free its memory (about 260 MB for `small.en`). It reloads in about a second when the mic is switched on or you start talking. `0` keeps it loaded from startup |
+| `whisper_device` | `auto` (the default) recognises speech on the graphics card when it can, which takes about a third of a second a sentence instead of a second and a half on the CPU. It needs an NVIDIA card and the libraries the Discord bridge installs (`%LOCALAPPDATA%\waifu\discord-bridge\cuda`), holds about a gigabyte of video memory while the mic is in use, and is unloaded with the rest after `whisper_idle_minutes`. Whenever it cannot start or fails, the CPU does the work as before. `cpu` never uses the card |
 
 To wipe her memory, close her and delete `data/memory.db`.
 

@@ -17,6 +17,15 @@ const $ = id => document.getElementById(id);
 const state = {data: null, failed: false};
 // The phone layout (see the end of dashboard.css; keep the two queries in step).
 const MOBILE = window.matchMedia?.('(max-width:640px) and (orientation:portrait),(pointer:coarse) and (max-width:1000px)') ?? {matches: false};
+// Short, wide windows (not phones), chiefly the Stream Wall's tile (laid out at 960x540, then shrunk): the tiles
+// give way to one row per service in the health panel, so every service's uptime strip, status, response
+// time and stats fit on one screen. Set as html.compact so the stylesheet follows the same decision.
+const SHORT = window.matchMedia?.('(max-height:640px) and (min-width:720px)') ?? {matches: false};
+function compact() {
+  const root = document.documentElement, on = SHORT.matches && !MOBILE.matches && !root.classList.contains('tv');
+  root.classList.toggle('compact', on);
+  return on;
+}
 
 function el(tag, attrs = {}, ...kids) {
   const node = tag.startsWith('svg:') ? document.createElementNS(SVG, tag.slice(4)) : document.createElement(tag);
@@ -53,7 +62,7 @@ function stats(app) {
   if (app.id === 'newsmap') return [[compact(m.events_24h ?? m.events), 'events 24h'], [compact(m.queued), 'queued'], [d.triage || '-', 'triage']];
   if (app.id === 'marketwall') return [[num(m.priced) ? `${m.priced}/${m.tracked}` : '-', 'priced'], [signed(m.average_change), 'avg change'],
     [num(m.advancing) ? `${m.advancing} / ${m.declining}` : '-', 'up / down']];
-  if (app.id === 'hytale') return [[num(m.tps) ? `${m.tps.toFixed(1)} TPS` : '-', 'connection'], [num(m.online) ? String(m.online) : '-', 'online'], [duration(m.connected_seconds), 'connected']];
+  if (app.id === 'hytale') return [[num(m.tps) ? m.tps.toFixed(1) : '-', 'TPS'], [num(m.online) ? String(m.online) : '-', 'online'], [duration(m.connected_seconds), 'connected']];
   if (app.id === 'nova') return [[compact(m.calls_today), 'calls today'], [compact(m.tokens_today), 'tokens today'], [duration(m.uptime_seconds), 'uptime']];
   if (app.id !== 'streamwall') return [[app.detail || '-', 'check'], [num(m.http) ? String(m.http) : '-', 'http status'], [STATUS[app.status] || '-', 'now']];
   return [[num(m.live) ? `${m.live}/${m.capacity}` : num(m.filled) ? `${m.filled}/${m.capacity}` : '-', num(m.live) ? 'live' : 'filled'],
@@ -137,9 +146,30 @@ const hideAll = () => { for (const hide of scrubHide) hide(); };
 document.addEventListener('pointerdown', e => { if (!e.target.closest?.('[data-scrub]')) hideAll(); });
 window.addEventListener('scroll', () => { if (lastTip !== 'mouse') hideAll(); }, {passive: true});
 
+// The last cell of a compact health row: [text, class, hover text]. What needs attention (a degraded
+// check, a repair under way or held, a repair that failed in the last day) takes the place of the stats.
+function rowInfo(app) {
+  const fix = repairLine(app), line = stats(app).map(([v, l]) => `${v} ${l}`).join(' · ');
+  if (!state.failed && app.status === 'degraded' && app.detail) return [app.detail, 'detail', app.detail];
+  if (fix && (fix[1] === 'busy' || fix[1] === 'held')) return [fix[0], `repair ${fix[1]}`, fix[2] || fix[0]];
+  if (fix && fix[1] === 'bad' && state.data.time - app.repair.last.closed < 86400) return [fix[0], 'repair bad', fix[2] || fix[0]];
+  if (app.id !== 'streamwall' && !['newsmap', 'marketwall', 'hytale', 'nova'].includes(app.id)) {
+    const m = app.metrics || {}, text = [app.detail, num(m.http) ? `HTTP ${m.http}` : null].filter(Boolean).join(' · ') || '-';
+    return [text, 'info', fix ? fix[0] : text];
+  }
+  return [line, 'info', fix ? `${line}\n${fix[0]}` : line];
+}
+
 function renderHealth(data) {
   const times = slots(data), n = times.length, size = data.bucket_seconds || 300;
-  const rows = [];
+  const rows = [], small = compact(), apps = data.apps || [];
+  if (small) {
+    let up = 0, bad = 0;
+    for (const id of APPS) { const s = apps.find(a => a.id === id)?.status; if (s === 'up') up++; else if (s === 'down' || s === 'degraded') bad++; }
+    const worst = state.failed ? 'neutral' : apps.some(a => a.status === 'down') ? 'down' : bad ? 'degraded' : 'up';
+    $('overall').replaceChildren(el('i', {class: `shape ${worst}`}),
+      el('span', {text: state.failed ? 'Connection lost' : up === APPS.length ? `All ${up} up` : `${up} of ${APPS.length} up`}));
+  }
   for (const id of APPS) {
     const map = indexed(data.series?.[id]);
     const svg = el('svg:svg', {class: 'strip', viewBox: `0 0 ${n} 1`, preserveAspectRatio: 'none', role: 'img', 'aria-label': `${NAMES[id]} health, last 24 hours`});
@@ -151,10 +181,20 @@ function renderHealth(data) {
         [null, 'Up checks', `${r[1]} of ${total}`], [null, 'Degraded', String(r[2])], [null, 'Down', String(r[3])], [null, 'Avg response', `${ms(r[4])} ms`]]
         : [[null, 'No measurement', 'Nova was not sampling']]);
     }, hideTip);
-    rows.push(el('span', {class: 'name', text: NAMES[id]}), svg, el('span', {class: 'pct', text: pct(uptime(data.series?.[id]))}));
+    const share = el('span', {class: 'pct', text: pct(uptime(data.series?.[id]))});
+    if (!small) { rows.push(el('span', {class: 'name', text: NAMES[id]}), svg, share); continue; }
+    const app = apps.find(a => a.id === id) || {id, status: 'unknown', metrics: {}, data: {}};
+    const status = state.failed ? 'unknown' : app.status, fault = !state.failed && app.repair && FAULT[app.repair.fault];
+    const [info, kind, hover] = rowInfo(app);
+    rows.push(el('span', {class: 'name', style: {'--c': color(id)}, title: NAMES[id]}, el('i', {class: 'dot'}), el('span', {text: NAMES[id]})),
+      el('span', {class: 'now'}, el('i', {class: `shape ${status === 'unknown' ? 'neutral' : status}`}), el('span', {text: fault || STATUS[status] || status})),
+      el('span', {class: 'ms'}, el('b', {text: state.failed ? '-' : String(ms(app.latency_ms))}), el('small', {text: ' ms'})),
+      svg, share, el('span', {class: `info ${kind}`, text: info, title: hover}));
   }
   const axis = el('div', {class: 'axis-row'}, ...[24, 18, 12, 6].map(h => el('span', {text: `-${h}h`})), el('span', {text: 'now'}));
-  $('health-chart').replaceChildren(...rows, el('span'), axis, el('span'));
+  const pad = k => Array.from({length: k}, () => el('span'));
+  $('health-chart').classList.toggle('rows', small);
+  $('health-chart').replaceChildren(...rows, ...pad(small ? 3 : 1), axis, ...pad(small ? 2 : 1));
 }
 
 function niceMax(v) {
@@ -164,7 +204,10 @@ function niceMax(v) {
 }
 
 function renderLatency(data) {
-  const box = $('latency-chart'), W = box.clientWidth, H = box.clientHeight, phone = MOBILE.matches;
+  // Compact: the health rows' colour dots and response times stand in for the legend and end labels.
+  const box = $('latency-chart'), W = box.clientWidth, H = box.clientHeight, phone = MOBILE.matches, small = compact();
+  // A TV (tv.js) draws the chart's labels at 16 px instead of 11: wider margins and spacing to match.
+  const tv = !!document.documentElement?.classList.contains('tv'), line = tv ? 20 : 13, lift = tv ? 6 : 4;
   const times = slots(data), maps = Object.fromEntries(APPS.map(id => [id, indexed(data.series?.[id])]));
   // The latest bucket with a value, per app: right-edge labels, or in the legend on a phone.
   const latest = id => { for (let i = times.length - 1; i >= 0; i--) { const v = maps[id].get(times[i])?.[4]; if (num(v)) return v; } return null; };
@@ -172,20 +215,20 @@ function renderLatency(data) {
     phone && num(latest(id)) ? el('b', {text: `${ms(latest(id))}`}) : null)));
   const values = APPS.flatMap(id => [...maps[id].values()].map(r => r[4]).filter(num));
   if (!values.length || W < 50 || H < 50) { box.replaceChildren(el('div', {class: 'empty', text: 'Collecting response times'})); return; }
-  const L = phone ? 34 : 40, R = phone ? 6 : 84, T = 6, B = 20, pw = W - L - R, ph = H - T - B;
+  const L = phone ? 34 : tv ? 58 : 40, R = phone ? 6 : small ? 10 : tv ? 150 : 84, T = 6, B = tv ? 28 : 20, pw = W - L - R, ph = H - T - B;
   // Scale to the 99th percentile so one timeout spike cannot flatten the rest; spikes pin to the top edge.
   const sorted = values.slice().sort((a, b) => a - b), top = niceMax(sorted[Math.min(sorted.length - 1, Math.floor(sorted.length * 0.99))] * 1.1);
   const X = i => L + i / (times.length - 1) * pw, Y = v => T + ph - Math.min(v, top) / top * ph;
   const svg = el('svg:svg', {width: W, height: H, 'data-h': H, role: 'img', 'aria-label': 'Response time per app, last 24 hours'});
   for (let k = 0; k <= 4; k++) {
     const v = top * k / 4, y = Y(v);
-    svg.append(el('svg:line', {class: k ? 'grid' : 'base', x1: L, x2: L + pw, y1: y, y2: y}), el('svg:text', {x: L - 6, y: y + 4, 'text-anchor': 'end', text: v >= 10 || !v ? String(Math.round(v)) : v.toFixed(1)}));
+    svg.append(el('svg:line', {class: k ? 'grid' : 'base', x1: L, x2: L + pw, y1: y, y2: y}), el('svg:text', {x: L - 6, y: y + lift, 'text-anchor': 'end', text: v >= 10 || !v ? String(Math.round(v)) : v.toFixed(1)}));
   }
   // Time ticks on whole hours of buckets, spaced so the labels never run into each other or 'now'.
   const perHour = Math.max(1, Math.round(3600 / (data.bucket_seconds || 300))), gap = pw / Math.max(1, times.length - 1);
-  const step = perHour * ([1, 2, 3, 4, 6, 8, 12].find(h => h * perHour * gap >= 64) || 12);
+  const step = perHour * ([1, 2, 3, 4, 6, 8, 12].find(h => h * perHour * gap >= (tv ? 100 : 64)) || 12);
   for (let i = 0; i < times.length; i += step) {
-    if (X(times.length - 1) - X(i) < 48) break;
+    if (X(times.length - 1) - X(i) < (tv ? 80 : 48)) break;
     svg.append(el('svg:text', {x: X(i), y: H - 4, 'text-anchor': i ? 'middle' : 'start', text: clock(times[i])}));
   }
   svg.append(el('svg:text', {x: X(times.length - 1), y: H - 4, 'text-anchor': 'end', text: 'now'}));
@@ -204,9 +247,9 @@ function renderLatency(data) {
   }
   // Direct labels at the right edge, nudged apart so they never overlap.
   ends.sort((a, b) => a.y - b.y);
-  for (let i = 1; i < ends.length; i++) ends[i].y = Math.max(ends[i].y, ends[i - 1].y + 13);
-  for (let i = ends.length - 1; i >= 0; i--) ends[i].y = Math.min(ends[i].y, T + ph - (ends.length - 1 - i) * 13);
-  if (!phone) for (const e of ends) svg.append(el('svg:text', {class: 'end', x: L + pw + 8, y: e.y + 4, text: `${NAMES[e.id]} ${ms(e.v)}`}));
+  for (let i = 1; i < ends.length; i++) ends[i].y = Math.max(ends[i].y, ends[i - 1].y + line);
+  for (let i = ends.length - 1; i >= 0; i--) ends[i].y = Math.min(ends[i].y, T + ph - (ends.length - 1 - i) * line);
+  if (!phone && !small) for (const e of ends) svg.append(el('svg:text', {class: 'end', x: L + pw + 8, y: e.y + lift, text: `${NAMES[e.id]} ${ms(e.v)}`}));
   const cross = el('svg:line', {class: 'cross', y1: T, y2: T + ph, x1: L, x2: L, visibility: 'hidden'});
   const hit = el('svg:rect', {x: L, y: T, width: pw, height: ph, fill: 'transparent'});
   svg.append(cross, hit);
@@ -268,6 +311,7 @@ async function loop() { clearTimeout(timer); await refresh(); timer = setTimeout
 let resizing;
 const redraw = () => { clearTimeout(resizing); resizing = setTimeout(() => state.data && renderLatency(state.data), 80); };
 window.addEventListener('resize', redraw);
-MOBILE.addEventListener?.('change', redraw);
+SHORT.addEventListener?.('change', () => render());  // switches between tiles and compact rows
+MOBILE.addEventListener?.('change', () => render());
 if (typeof ResizeObserver === 'function') new ResizeObserver(redraw).observe($('latency-chart'));
 loop();

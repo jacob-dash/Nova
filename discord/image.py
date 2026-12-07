@@ -21,7 +21,7 @@ def main(args):
     if len(args) < 3:
         return {"error": "Say what the picture should show."}
     try:
-        from app import tools, toolkit
+        from app import tools, toolkit  # noqa: F401  (tools: importing it registers the plugins)
         provider = toolkit.registry['generate_image'].handler.__globals__
         try:
             cfg = json.loads((ROOT / "config.json").read_text(encoding="utf-8-sig"))

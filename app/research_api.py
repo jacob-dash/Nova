@@ -71,6 +71,6 @@ async def action(request: Request):
         import asyncio
         raw = await entry.handler(args, toolkit.ctx) if inspect.iscoroutinefunction(entry.handler) else await asyncio.to_thread(entry.handler, args, toolkit.ctx)
         # Plugin text includes an untrusted-content prefix, followed by the JSON envelope.
-        return json.loads(str(raw).split("\n", 1)[1])
+        return json.loads(str(raw).split("\n", 1)[-1])
     except (ValueError, TypeError, KeyError) as exc:
         raise HTTPException(400, str(exc))

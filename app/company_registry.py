@@ -1,4 +1,5 @@
-"""Structured company records from GLEIF and OpenCorporates."""
+"""Structured company records from GLEIF, SEC EDGAR and OpenCorporates (paid key)."""
+import asyncio
 import re
 from urllib.parse import quote, urlencode
 
@@ -11,6 +12,10 @@ from .public_fetch import source_link
 GLEIF = "https://api.gleif.org/api/v1/lei-records"
 OPEN = "https://api.opencorporates.com/v0.4"
 OPEN_WEB = "https://opencorporates.com"
+EDGAR_SEARCH = "https://efts.sec.gov/LATEST/search-index"
+EDGAR_SUBMISSIONS = "https://data.sec.gov/submissions/CIK{:010d}.json"
+EDGAR_WEB = "https://www.sec.gov/cgi-bin/browse-edgar?action=getcompany&CIK={:010d}"
+EDGAR_MAX = 8_000_000   # the largest filers' submission records run to several MB
 
 
 def _field(value, limit=240):
@@ -42,6 +47,39 @@ def _gleif_card(row):
             "url": GLEIF + "/" + lei}
 
 
+def _edgar_card(cik, data):
+    """One SEC filer from its submissions record: identity, addresses and the latest filings."""
+    address = (data.get("addresses") or {}).get("business") or {}
+    recent = (data.get("filings") or {}).get("recent") or {}
+    filings = []
+    for i, form in enumerate((recent.get("form") or [])[:5]):
+        accession = str((recent.get("accessionNumber") or [""] * 5)[i] or "")
+        document = str((recent.get("primaryDocument") or [""] * 5)[i] or "")
+        link = (f"https://www.sec.gov/Archives/edgar/data/{cik}/{accession.replace('-', '')}/{quote(document)}"
+                if re.fullmatch(r"\d{10}-\d{2}-\d{6}", accession) and document else "")
+        filings.append({"form": _field(form, 20), "date": _field((recent.get("filingDate") or [""] * 5)[i], 12), "url": link})
+    return {"name": _field(data.get("name")), "cik": f"{cik:010d}",
+            "tickers": [_field(t, 12) for t in (data.get("tickers") or [])[:6]],
+            "exchanges": [_field(e, 20) for e in (data.get("exchanges") or [])[:6]],
+            "entity_type": _field(data.get("entityType"), 40), "industry": _field(data.get("sicDescription"), 120),
+            "state_of_incorporation": _field(data.get("stateOfIncorporation"), 10),
+            "business_address": ", ".join(_field(address.get(k), 80) for k in ("city", "stateOrCountryDescription") if address.get(k)),
+            "former_names": [_field(n.get("name")) for n in (data.get("formerNames") or [])[:4] if isinstance(n, dict)],
+            "recent_filings": filings, "url": EDGAR_WEB.format(cik)}
+
+
+async def _edgar(query, limit):
+    """US SEC filers by CIK (digits) or by name or ticker. Free, no key."""
+    if re.fullmatch(r"\d{1,10}", query):
+        ciks = [int(query)]
+    else:
+        found = await osint.request_json(EDGAR_SEARCH, params={"keysTyped": query})
+        hits = (((found or {}).get("hits") or {}).get("hits")) or []
+        ciks = [int(h["_id"]) for h in hits if str(h.get("_id", "")).isdigit()][:limit]
+    records = await asyncio.gather(*(osint.request_json(EDGAR_SUBMISSIONS.format(c), max_bytes=EDGAR_MAX) for c in ciks))
+    return [_edgar_card(c, r) for c, r in zip(ciks, records) if isinstance(r, dict)]
+
+
 async def lookup(ctx, args):
     query = _field(args.get("query"), 201)
     number = _field(args.get("registration_number"), 81)
@@ -50,10 +88,12 @@ async def lookup(ctx, args):
     provider = _field(args.get("provider"), 30).lower()
     opencorporates_key = osint.key(ctx, "opencorporates") if number or provider == "opencorporates" else ""
     provider = provider or ("opencorporates" if number and opencorporates_key else "gleif")
-    if provider not in ("gleif", "opencorporates"):
-        raise ValueError("Choose GLEIF or OpenCorporates.")
+    if provider not in ("gleif", "edgar", "opencorporates"):
+        raise ValueError("Choose GLEIF, EDGAR or OpenCorporates.")
     if sum(bool(v) for v in (query, number, lei)) != 1 or len(query) > 200 or len(number) > 80:
         raise ValueError("Give one company name, registration number, or LEI.")
+    if provider == "edgar" and (not query or jurisdiction):
+        raise ValueError("EDGAR takes one US SEC filer's name, ticker or CIK number, without a jurisdiction.")
     if lei and (provider != "gleif" or not re.fullmatch(r"[A-Z0-9]{20}", lei) or jurisdiction):
         raise ValueError("Give a 20-character LEI by itself for an exact GLEIF lookup.")
     if number and (not jurisdiction or number in (".", "..") or not re.fullmatch(r"[\w. /-]+", number)):
@@ -87,6 +127,11 @@ async def lookup(ctx, args):
             note = "GLEIF covers entities with an LEI. Entity status and LEI registration status are separate fields."
             if number:
                 note += " Exact company-number lookup uses GLEIF's OpenCorporates cross-reference."
+        elif provider == "edgar":
+            source = "https://www.sec.gov/edgar/search/#/entityName=" + quote(query, safe="")
+            cards = await _edgar(query, limit)
+            note = ("SEC EDGAR covers companies and people that file with the US SEC (public companies, funds, "
+                    "some private offerings), not every registered business. Check a state registry for others.")
         else:
             path = "/companies/" + jurisdiction + "/" + quote(number, safe="") if number else "/companies/search"
             params = {} if number else {"q": query, "per_page": limit}

@@ -2,7 +2,7 @@
 import asyncio
 import json
 
-from app import bot_teams as teams, t3, toolkit
+from app import bot_teams as teams, issue_worker, plan_usage, t3, task_inbox, toolkit
 
 
 @toolkit.tool(
@@ -15,7 +15,8 @@ from app import bot_teams as teams, t3, toolkit
                    '"mode":"worktree","base":"HEAD","depends_on":[],"project":"optional override"}. '
                    'mode: shared (project folder; serialized), read_only (instruction only), worktree (isolated Git branch). '
                    'Add a shared integration/test job depending on all worktree jobs; branches are never merged automatically.'),
-     "max_parallel": ("integer", "1–4 jobs per team, default 3; also subject to global cap")},
+     "max_parallel": ("integer", "1–4 jobs per team, default 3; also subject to global cap"),
+     "start_at": ("string", 'When to start: "now" (default), "tonight" (off-hours), HH:MM or an ISO date and time')},
     required=["title", "project", "request", "plan_json"], approval="ask",
     keywords=["team", "teams", "bots", "parallel", "t3", "jobs"],
     guide="For substantial coding requests that benefit from independent assignments, use t3_team_start. "
@@ -24,7 +25,9 @@ from app import bot_teams as teams, t3, toolkit
           "Worktrees start at the specified Git ref and do not include uncommitted project changes; use shared when those changes are needed. "
           "Always add a final shared review/integration/test job depending on every worktree job before calling the overall request done. "
           "Include the full user request and stay within its scope. Tell the user the split briefly; then use t3_team_status to check progress. "
-          "Failures block dependents, approvals remain for the user in T3, and ambiguous launches must be reconciled rather than duplicated.",
+          "Failures block dependents, approvals remain for the user in T3, and ambiguous launches must be reconciled rather than duplicated. "
+          "When the user wants it done overnight or later, pass start_at (\"tonight\" or a time). "
+          "Nova runs the project's configured checks on each finished job before marking it completed.",
 )
 async def t3_team_start(args, ctx):
     raw = args["plan_json"]
@@ -33,8 +36,10 @@ async def t3_team_start(args, ctx):
     async with teams.LOCK:
         db = teams.Teams(ctx.data_dir)
         team = db.create(args["title"], args["project"], args["request"], json.loads(raw),
-                         args.get("max_parallel", 3), ctx.origin)
-    return json.dumps(teams.describe(team)) + "\nTeam queued; Nova's background scheduler starts eligible jobs."
+                         args.get("max_parallel", 3), ctx.origin,
+                         start_after=teams.start_time(args.get("start_at", ""), ctx.cfg))
+    when = f" It starts at {teams.describe(team)['starts_at']}." if team["start_after"] else ""
+    return json.dumps(teams.describe(team)) + f"\nTeam queued; Nova's background scheduler starts eligible jobs.{when}"
 
 
 @toolkit.tool("t3_team_status", "List teams or read a team's jobs, dependencies, thread ids, reports and blockers.",
@@ -48,9 +53,9 @@ async def t3_team_status(args, ctx):
     return json.dumps([dict(id=t["id"], title=t["title"], state=teams.state(t)) for t in db.list()[:30]])
 
 
-@toolkit.tool("t3_team_manage", "Pause/resume queued team launches, retry a failed job, or attach a recovered T3 thread. "
-    "Pause does not stop running T3 agents. Retry never repeats completed or uncertain launches.",
-    {"team_id": ("string", "Team id"), "action": ("string", "pause, resume, retry, attach"),
+@toolkit.tool("t3_team_manage", "Pause/resume queued team launches, start a scheduled team now, retry a failed job, "
+    "or attach a recovered T3 thread. Pause does not stop running T3 agents. Retry never repeats completed or uncertain launches.",
+    {"team_id": ("string", "Team id"), "action": ("string", "pause, resume, start_now, retry, attach"),
      "job_id": ("string", "Required for retry/attach"), "thread_id": ("string", "Existing T3 thread id for attach")},
     required=["team_id", "action"], approval="ask", keywords=["team", "teams", "bots"],
 )
@@ -61,6 +66,8 @@ async def t3_team_manage(args, ctx):
         action = args["action"]
         if action in {"pause", "resume"}:
             team["paused"] = action == "pause"
+        elif action == "start_now":
+            team["start_after"] = 0.0
         elif action in {"retry", "attach"}:
             job = next((j for j in team["jobs"] if j["id"] == args.get("job_id")), None)
             if job is None:
@@ -69,10 +76,9 @@ async def t3_team_manage(args, ctx):
                 if job["state"] not in teams.FAILED:
                     raise ValueError("Only a confirmed failed/interrupted/cancelled job can be retried; attach uncertain launches")
                 # A new worktree attempt must get a distinct branch; keep old branch and thread visible in history.
-                job.setdefault("attempts", []).append(dict(thread_id=job["thread_id"], branch=job["branch"], summary=job["summary"]))
-                if job["branch"]:
-                    job["branch"] = f"nova/{team['id']}/{job['id']}-retry{len(job['attempts'])}"
-                job.update(state="queued", thread_id=None, summary="", error="")
+                teams.requeue(team, job)
+                if team.get("issue"):
+                    team["issue"].update(reported=False, error="")
             else:
                 if job["state"] != "uncertain":
                     raise ValueError("Attach is only for an uncertain launch")
@@ -89,6 +95,34 @@ async def t3_team_manage(args, ctx):
         return json.dumps(teams.describe(team))
 
 
+@toolkit.tool("plan_usage", "How much of the Claude subscription's 5-hour and weekly limits is used, and when they reset.",
+    {}, approval="safe", keywords=["quota", "plan", "usage", "limit", "limits", "rate limit", "subscription", "claude"],
+    guide="When the user asks how much Claude usage, quota or subscription they have left, how much of their limits "
+          "(5-hour, weekly, rate limit) is used or left, or when a limit resets, call plan_usage and answer from its "
+          "result with the percent left and the reset time; never guess or answer from memory. The result has the "
+          "5-hour limit, the weekly limit for all models and any weekly limit for one model (such as weekly Fable); "
+          "give each one it lists, and if it says a limit is not listed, say that. That is plan_usage, "
+          "not usage_report, which is only for tokens used and what they cost.",
+)
+async def plan_usage_tool(args, ctx):
+    return plan_usage.describe(await plan_usage.claude(fresh=True))
+
+
+async def _intake(db, ctx):
+    """Work handed over without a chat: labelled GitHub issues and the drop folder."""
+    news = []
+    async with teams.LOCK:
+        news += await issue_worker.step(db, ctx.cfg)
+        if task_inbox.enabled(ctx.cfg):
+            for name, team, error in task_inbox.take(db, ctx.cfg, ctx.data_dir):
+                news.append(f"Queued {name} from the inbox as team {team['id']}" if team
+                            else f"Could not queue {name} from the inbox: {error}")
+    for line in news:
+        print(f"[bot_teams] {line}")
+        await ctx.say(f"(Background work news, from Nova's own scheduler, not from the user: {line}. "
+                      "Tell the user in one short line.)", notice=line[:120])
+
+
 @toolkit.background
 async def team_scheduler(ctx):
     db = teams.Teams(ctx.data_dir)
@@ -96,6 +130,7 @@ async def team_scheduler(ctx):
         try:
             # Disabling the submission tool also prevents previously queued actions from launching.
             if "t3_team_start" in toolkit.registry:
+                await _intake(db, ctx)
                 async with teams.LOCK:
                     await teams.tick(db, ctx.cfg)
             for team in db.list():

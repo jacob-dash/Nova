@@ -55,4 +55,37 @@ foreach ($tool in 'holehe', 'maigret') {
     if ($LASTEXITCODE -ne 0) { Write-Warning "Installing $tool failed; !$(if ($tool -eq 'holehe') { 'accounts' } else { 'maigret' }) will say it is not installed." }
 }
 
+# Blackbird (!blackbird) is not on PyPI: a checkout plus its own venv with its
+# pinned requirements. Nova runs it through app/lookups/blackbird_runner.py.
+$blackbird = Join-Path $root 'blackbird'
+if (Get-Command git -ErrorAction SilentlyContinue) {
+    if (Test-Path (Join-Path $blackbird '.git')) { git -C $blackbird pull --quiet --ff-only }
+    else { git clone --quiet --depth 1 https://github.com/p1ngul1n0/blackbird.git $blackbird }
+    $blackbirdPy = Join-Path $root 'blackbird-venv\Scripts\python.exe'
+    if (-not (Test-Path $blackbirdPy)) { & $py -m venv (Join-Path $root 'blackbird-venv') }
+    & $blackbirdPy -m pip install --quiet --disable-pip-version-check -r (Join-Path $blackbird 'requirements.txt')
+    if ($LASTEXITCODE -ne 0) { Write-Warning 'Installing Blackbird failed; !blackbird will say it is not installed.' }
+} else {
+    Write-Warning 'git is not installed, so Blackbird was skipped; !blackbird will say it is not installed.'
+}
+
+# SpiderFoot (osint_lookup provider "spiderfoot", passive modules only): a
+# checkout plus its own venv. Its lxml<5 pin has no Python 3.13 wheel, so that
+# one pin is relaxed to lxml 5; everything else installs as pinned. Nova finds
+# it here without any config (app/osint.py spiderfoot_paths).
+$spiderfoot = Join-Path $root 'spiderfoot'
+if (Get-Command git -ErrorAction SilentlyContinue) {
+    if (Test-Path (Join-Path $spiderfoot '.git')) { git -C $spiderfoot pull --quiet --ff-only }
+    else { git clone --quiet --depth 1 https://github.com/smicallef/spiderfoot.git $spiderfoot }
+    $spiderfootPy = Join-Path $root 'spiderfoot-venv\Scripts\python.exe'
+    if (-not (Test-Path $spiderfootPy)) { & $py -m venv (Join-Path $root 'spiderfoot-venv') }
+    $req = Join-Path $env:TEMP 'nova-spiderfoot-requirements.txt'
+    (Get-Content (Join-Path $spiderfoot 'requirements.txt')) -replace '^lxml.*', 'lxml>=5.3,<6' | Set-Content -Encoding ascii $req
+    & $spiderfootPy -m pip install --quiet --disable-pip-version-check --prefer-binary -r $req
+    if ($LASTEXITCODE -ne 0) { Write-Warning 'Installing SpiderFoot failed; the spiderfoot provider will say it is not installed.' }
+    Remove-Item -Force -ErrorAction SilentlyContinue $req
+} else {
+    Write-Warning 'git is not installed, so SpiderFoot was skipped.'
+}
+
 Write-Host 'Setup complete. Start her with run.bat'

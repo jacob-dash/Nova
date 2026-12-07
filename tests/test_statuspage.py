@@ -1,12 +1,15 @@
 """The public, read-only App Monitor port (app/statuspage.py)."""
+import asyncio
 import json
 import unittest
 
+import httpx
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 from starlette.websockets import WebSocketDisconnect
 
 from app import statuspage
+from app.dashboard import Monitor
 
 HOST = "status.example.com"
 PORT = 8779
@@ -64,7 +67,7 @@ class StatusPortTest(unittest.TestCase):
         self.local = TestClient(Scoped(served, 8777), base_url="http://127.0.0.1:8777")
 
     def test_serves_the_page_and_its_files(self):
-        for path in ("/", "/dashboard", "/dashboard.css", "/dashboard.js"):
+        for path in ("/", "/dashboard", "/dashboard.css", "/dashboard.js", "/tv.js"):
             r = self.public.get(path)
             self.assertEqual(r.status_code, 200, path)
             self.assertIn("frame-ancestors 'none'", r.headers["content-security-policy"])
@@ -161,6 +164,35 @@ class StatusPortTest(unittest.TestCase):
         self.assertFalse(off.enabled)
         self.assertIsNone(off.bind())
         self.assertFalse(off.remote({"server": ("127.0.0.1", PORT)}))
+
+
+class ServiceHeadersTest(unittest.TestCase):
+    """A service from config.json can send headers with its health check, for an app that
+    answers by host name (the sphere-auth gateway's /healthz is 404 without its Host)."""
+
+    def test_config_headers_reach_the_health_check(self):
+        monitor = Monitor({"game_link": "", "discord_env": "no-such-file.env", "services": [
+            {"id": "auth", "url": "http://127.0.0.1:8700", "health_path": "/healthz",
+             "headers": {"Host": "auth.example.com", "Bad Name": "x", "X-Split": "a\r\nInjected: 1"}},
+            {"id": "plain", "url": "http://127.0.0.1:8701", "health_path": "/healthz", "headers": "junk"}]})
+        services = {s["id"]: s for s in monitor.services()}
+        self.assertEqual(services["auth"]["headers"], {"Host": "auth.example.com"})
+        self.assertEqual(services["plain"]["headers"], {})
+        seen = []
+
+        def respond(request):
+            seen.append(request.headers["host"])
+            ok = request.headers["host"] == "auth.example.com"
+            return httpx.Response(200, json={"ok": True}) if ok else httpx.Response(404)
+
+        async def run():
+            async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
+                return [await monitor.check(client, services[i]) for i in ("auth", "plain")]
+
+        auth, plain = asyncio.run(run())
+        self.assertEqual(seen, ["auth.example.com", "127.0.0.1:8701"])
+        self.assertEqual((auth["status"], plain["status"], plain["detail"]), ("up", "degraded", "HTTP 404"))
+        self.assertNotIn("headers", auth)   # results (and so the public page) never carry them
 
 
 if __name__ == "__main__":

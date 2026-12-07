@@ -1,6 +1,6 @@
 :root{color-scheme:dark;--page:#0d0d0d;--panel:#1a1a19;--line:#2c2c2a;--axis:#383835;--ink:#f0efec;--ink2:#c3c2b7;--muted:#898781;--ring:rgba(255,255,255,.10);
 --up:#0ca30c;--degraded:#fab219;--down:#d03b3b;--none:#383835;
---newsmap:#3987e5;--marketwall:#d95926;--nova:#199e70;--streamwall:#c98500;--hytale:#b04cc8;
+--newsmap:#3987e5;--marketwall:#d95926;--nova:#199e70;--streamwall:#c98500;--hytale:#b04cc8;--flights:#2aa7d6;
 --pad:clamp(8px,.9vw,16px);--gap:clamp(6px,.6vw,12px)}
 *{box-sizing:border-box}
 html,body{height:100%}
@@ -89,3 +89,45 @@ padding:max(12px,env(safe-area-inset-top)) max(12px,env(safe-area-inset-right)) 
 .tip{max-width:calc(100vw - 16px);font-size:13px}
 }
 @media (pointer:coarse) and (orientation:landscape) and (max-width:1000px){.tiles{grid-template-columns:repeat(2,minmax(0,1fr))}}
+/* TV browsers (html.tv, set by tv.js): text that reads from across the room, a 48 px margin
+   for overscan, four tiles to a row and a page that scrolls (the remote's Down scrolls it).
+   The focus ring is repeated here because this page's CSP keeps tv.js from adding its own <style>. */
+html.tv{--tv-ring:#fff}
+html.tv *:focus{outline:none}
+html.tv *:focus-visible{outline:4px solid var(--tv-ring)!important;outline-offset:3px!important;box-shadow:0 0 0 8px rgba(0,0,0,.55)!important;z-index:5}
+html.tv ::-webkit-scrollbar{width:0;height:0}
+html.tv body{font-size:20px;--pad:20px;--gap:16px;padding:48px;height:auto;min-height:100%;overflow:auto;grid-template-rows:auto auto 460px}
+html.tv .tiles{grid-template-columns:repeat(4,minmax(0,1fr))}
+html.tv .tile{border-radius:10px}
+html.tv .stat span,html.tv .detail,html.tv .repair,html.tv .axis-row{font-size:.84em}
+html.tv .strip{height:22px}
+html.tv .health{row-gap:8px}
+html.tv .chart text{font-size:16px}
+html.tv .chart .end{font-size:16px}
+html.tv .tip{font-size:16px}
+/* Compact (html.compact, set by dashboard.js for short, wide non-phone windows such as the Stream Wall's
+   960x540 tile): no tiles; the health panel is one row per service (name, status, response time,
+   24 h strip, uptime, stats) and the response-time chart takes what is left. */
+#overall{display:none}
+html.compact body{font-size:12px;--pad:9px;--gap:7px;grid-template-rows:auto minmax(96px,1fr);min-height:0}
+html.compact .tiles{display:none}
+html.compact .panel-head{flex-wrap:nowrap;gap:10px;white-space:nowrap}
+html.compact .panel-head .sub{overflow:hidden;text-overflow:ellipsis;min-width:0}
+html.compact #overall{display:flex;font-weight:600;color:var(--ink)}
+html.compact .key{gap:10px;flex-shrink:0}
+html.compact .latency-panel .legend{display:none}
+html.compact .health.rows{grid-template-columns:max-content max-content max-content minmax(150px,1fr) max-content minmax(0,.9fr);column-gap:10px;row-gap:4px}
+html.compact .health.rows .name{display:flex;align-items:center;gap:6px;color:var(--ink);max-width:9.5em;overflow:hidden}
+html.compact .health.rows .name span{overflow:hidden;text-overflow:ellipsis}
+html.compact .health.rows .dot{width:8px;height:8px;border-radius:2px;background:var(--c);flex-shrink:0}
+html.compact .health.rows .now{display:flex;align-items:center;gap:5px;color:var(--ink2);white-space:nowrap;min-width:5.6em}
+html.compact .health.rows .ms{text-align:right;white-space:nowrap;font-variant-numeric:tabular-nums;min-width:4.6em}
+html.compact .health.rows .ms b{font-weight:500}
+html.compact .health.rows .ms small{color:var(--muted)}
+html.compact .health.rows .pct{min-width:3.9em;color:var(--ink)}
+html.compact .health.rows .info{white-space:nowrap;overflow:hidden;text-overflow:ellipsis;color:var(--ink2);font-size:.92em;font-variant-numeric:tabular-nums}
+html.compact .health.rows .info.detail{color:var(--degraded)}
+html.compact .health.rows .info.busy{color:var(--degraded)}
+html.compact .health.rows .info.bad{color:#ec6a6a}
+html.compact .health.rows .axis-row{grid-column:4}
+html.compact .strip{height:13px}

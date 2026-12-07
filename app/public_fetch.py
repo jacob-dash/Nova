@@ -56,7 +56,8 @@ async def addresses(url):
             type=socket.SOCK_STREAM)
     except OSError:
         raise ValueError("The destination could not be resolved.") from None
-    ips = [_public_ip(ipaddress.ip_address(item[4][0])) for item in resolved]
+    # An IPv6 link-local answer carries a %scope suffix ip_address() rejects.
+    ips = [_public_ip(ipaddress.ip_address(str(item[4][0]).split("%", 1)[0])) for item in resolved]
     if not ips:
         raise ValueError("The destination could not be resolved.")
     # Try IPv4 first on hosts that advertise IPv6 without working IPv6 routing.

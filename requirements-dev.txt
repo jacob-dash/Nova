@@ -1,0 +1,2 @@
+# For working on Nova, not for running her. tests\run_all.py uses what is here.
+ruff>=0.8      # the "lint" suite (settings in pyproject.toml)

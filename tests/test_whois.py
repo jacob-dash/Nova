@@ -3,7 +3,7 @@
 import importlib.util
 import json
 import unittest
-from datetime import datetime, timezone
+from datetime import datetime, UTC
 from pathlib import Path
 from unittest.mock import AsyncMock, patch
 
@@ -16,7 +16,7 @@ spec = importlib.util.spec_from_file_location(
 lookup = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(lookup)
 
-NOW = datetime(2026, 12, 3, 6, 0, tzinfo=timezone.utc)
+NOW = datetime(2026, 12, 3, 6, 0, tzinfo=UTC)
 REGISTRY = "https://rdap.nixiregistry.in/rdap/domain/shitsta.in"
 HIDDEN = {"remarks": [{"title": "REDACTED FOR PRIVACY", "type": "object redacted due to authorization"}],
           "vcardArray": ["vcard", [["version", {}, "text", "4.0"], ["adr", {}, "text", ["", "", "", "", "", "", ""]],
@@ -157,9 +157,9 @@ class WhoisTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(text.startswith("No RDAP service covers .de domains"), text)
         self.assertIn("says nothing about whether it is registered", text)
         self.assertEqual(get.await_count, 1)
-        for text in (text, deep):
-            self.assertNotIn("\n", text)
-            self.assertNotRegex(text.replace(whois.NOT_AVAILABLE, "").lower(), r"available|free|unregistered")
+        for answer in (text, deep):
+            self.assertNotIn("\n", answer)
+            self.assertNotRegex(answer.replace(whois.NOT_AVAILABLE, "").lower(), r"available|free|unregistered")
 
     async def test_service_errors_and_timeouts_are_one_plain_line(self):
         failures = [

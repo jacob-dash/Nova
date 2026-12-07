@@ -103,7 +103,7 @@ async def _search(username, sites, reports: Path, seconds):
     )
     try:
         output, _ = await asyncio.wait_for(proc.communicate(), timeout=seconds)
-    except (asyncio.TimeoutError, asyncio.CancelledError) as exc:
+    except (TimeoutError, asyncio.CancelledError) as exc:
         if proc.returncode is None:
             proc.kill()
         await proc.communicate()
@@ -148,7 +148,7 @@ async def _search_maigret(username, sites, reports: Path, seconds):
         )
         try:
             output, _ = await asyncio.wait_for(proc.communicate(), timeout=seconds)
-        except (asyncio.TimeoutError, asyncio.CancelledError) as exc:
+        except (TimeoutError, asyncio.CancelledError) as exc:
             if proc.returncode is None:
                 proc.kill()
             await proc.communicate()

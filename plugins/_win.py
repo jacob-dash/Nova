@@ -146,8 +146,21 @@ SENSITIVE = (
 )
 
 
+# Programs where typed text is run as a command, whatever their title says: the
+# shells and terminals, and the Start menu and search box, which launch what
+# is typed into them. The Run box is Explorer's own window titled "Run".
+RUNS_COMMANDS = {
+    "cmd", "powershell", "pwsh", "conhost", "openconsole", "windowsterminal", "wt", "mintty", "bash", "sh",
+    "wsl", "wslhost", "wezterm-gui", "wezterm", "alacritty", "kitty", "tabby",
+    "searchhost", "searchapp", "startmenuexperiencehost", "powertoys.powerlauncher",
+}
+
+
 def sensitive(window: dict):
     """What could go wrong acting in this window, or None for an ordinary one."""
+    exe = str(window.get("exe", "")).lower().removesuffix(".exe")
+    if exe in RUNS_COMMANDS or (exe == "explorer" and str(window.get("title", "")).strip().lower() == "run"):
+        return "run a command"
     text = f"{window.get('title', '')} {window.get('exe', '')}".lower()
     for danger, pattern in SENSITIVE:
         if re.search(pattern, text):

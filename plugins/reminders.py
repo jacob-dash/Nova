@@ -7,17 +7,15 @@ keyboard or mouse, or said anything to her, for "reminder_away_minutes"
 (config.json, 30 by default; 0 switches this off), reminders that come due are
 held quietly and delivered together when they are back."""
 import asyncio
-import ctypes
 import json
 import threading
 import time
 from datetime import datetime, timedelta
 
-from app import toolkit
+from app import presence, toolkit
 
 CHECK_SECONDS = 5
 LATE_SECONDS = 120          # past this she mentions that the reminder is late
-AWAY_MINUTES = 30           # default for "reminder_away_minutes"
 REPEATS = {"hourly": timedelta(hours=1), "daily": timedelta(days=1), "weekly": timedelta(weeks=1)}
 CLOCK_FORMATS = ("%H:%M", "%I:%M %p", "%I:%M%p", "%I %p", "%I%p")
 # The tools run in worker threads and the clock on the event loop. Each reads
@@ -39,29 +37,6 @@ def _save(ctx, items):
     scratch = ctx.data_dir / "reminders.json.tmp"
     scratch.write_text(json.dumps(items, indent=2), encoding="utf-8")
     scratch.replace(ctx.data_dir / "reminders.json")  # never a half-written list
-
-
-class _LastInput(ctypes.Structure):
-    _fields_ = [("cbSize", ctypes.c_uint), ("dwTime", ctypes.c_uint)]
-
-
-def _quiet_seconds(ctx) -> float:
-    """How long since the user last did anything: touched the keyboard or mouse
-    anywhere in Windows, or sent her a message (speaking to her moves neither)."""
-    quiet = time.time() - getattr(ctx, "last_heard", 0.0)
-    try:
-        info = _LastInput(ctypes.sizeof(_LastInput), 0)
-        if ctypes.windll.user32.GetLastInputInfo(ctypes.byref(info)):
-            ticks = (ctypes.windll.kernel32.GetTickCount() - info.dwTime) & 0xFFFFFFFF
-            quiet = min(quiet, ticks / 1000)
-    except (AttributeError, OSError):
-        return 0.0  # cannot tell: carry on as if they are here
-    return quiet
-
-
-def _away(ctx) -> bool:
-    limit = ctx.cfg.get("reminder_away_minutes", AWAY_MINUTES)
-    return bool(limit) and _quiet_seconds(ctx) >= float(limit) * 60
 
 
 def _when(stamp: float) -> str:
@@ -179,7 +154,7 @@ async def watch(ctx):
         if not due:
             held = False
             continue
-        if _away(ctx):
+        if presence.away(ctx):
             held = True  # say nothing and show nothing until they are back
             continue
         told = []

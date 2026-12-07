@@ -7,7 +7,7 @@ import ipaddress
 import json
 import os
 import re
-from datetime import date, datetime, timezone
+from datetime import date, datetime, UTC
 from urllib.parse import quote, unquote, urlencode, urlsplit
 
 import httpx
@@ -241,7 +241,7 @@ async def canary_manage(args, ctx):
     if action == "event":
         token = db.get(args.get("item_id"), "canary_token")
         event = db.put("canary_event", {"title": token["title"], "token_id": token["id"], "excerpt": text(args.get("notes"), 4000),
-            "observed_at": datetime.now(timezone.utc).isoformat(), "source": "User-imported alert; not independently verified"})
+            "observed_at": datetime.now(UTC).isoformat(), "source": "User-imported alert; not independently verified"})
         db.update(token["id"], triggered_count=token.get("triggered_count", 0) + 1)
         return event
     if action not in ("create", "sync"): raise ValueError("Choose list, register, event, create or sync.")
@@ -340,7 +340,7 @@ async def signal_observations(args, ctx):
         if not 0 < frequency <= 100000: raise ValueError("Provide a frequency in MHz greater than 0 and at most 100000.")
         return db.put("signal_observation", {"title": text(args.get("title"), 200), "frequency_mhz": frequency,
             "mode": text(args.get("mode"), 50, False), "excerpt": text(args.get("notes"), 4000, False),
-            "source_url": public_url(args.get("source_url")), "observed_at": datetime.now(timezone.utc).isoformat(),
+            "source_url": public_url(args.get("source_url")), "observed_at": datetime.now(UTC).isoformat(),
             "source": "User-recorded public signal observation"})
     if action == "space_weather":
         async with httpx.AsyncClient(timeout=15, trust_env=False) as client:

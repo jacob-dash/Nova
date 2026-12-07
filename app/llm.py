@@ -233,22 +233,48 @@ def _fallback_args(model):
 # A turn starts on the tool model when the user's message reads like a request
 # to act or look something up. Otherwise it starts on the chat model, and moves
 # to the tool model for the rest of the turn if the chat model reaches for a tool.
+#
+# The tool model is the slower of the two to start talking (measured through
+# the CLI, 2026-12: about 1.4 s to its first word against 0.65 s, and seconds
+# more when its cache is cold), so plain conversation must not be sent to it.
+# A miss the other way costs little: the chat model has the same tools and
+# instructions, makes the first call itself, and the tool model takes over.
+# (Through the CLI the chat model opens every turn unless "claude_quick_start"
+# is false, and these words are not consulted: see cli.quick_start.)
+# So only words that name a job count wherever they stand (ACTION_WORDS);
+# everyday verbs count only where they are asked for (_ASKED_TO), and being
+# polite ("can you", "please") counts for nothing by itself.
 ACTION_WORDS = re.compile(
     r"\b("
-    r"open|launch|run|start|restart|close|quit|kill|stop|play|pause|install|uninstall|"
-    r"download|delete|remove|rename|move|copy|create|make|write|save|edit|read|"
-    r"files?|folders?|director(?:y|ies)|desktop|downloads|documents|path|"
-    r"powershell|command|script|terminal|process(?:es)?|settings?|volume|"
-    r"t3|threads?|agents?|projects?|code|coding|build|fix|bug|"
+    r"open|launch|restart|install|uninstall|download|delete|rename|"
+    r"files?|folders?|director(?:y|ies)|desktop|downloads|documents|"
+    r"powershell|script|terminal|process(?:es)?|volume|screenshots?|"
+    r"t3|threads?|agents?|"
     r"news|newsmap|headlines?|happening|going on|notes?|jot|"
     r"anime|watching|watchlist|episodes?|anilist|"
-    r"remember|forget|memory|memories|remind|recall|earlier|last time|"
-    r"tokens?|usage|cost|spent|spend|bill|"
-    r"web|website|online|internet|google|github|repo|readme|links?|url|https?|www|pages?|article|"
-    r"search|look up|look for|look at|find|check|list|show me|tell me about|"
-    r"how much|how many|what is on|what's on|what is in|what's in|"
-    r"can you|could you|would you|will you|please|go ahead|do it"
+    r"remember|forget|memory|memories|remind|recall|"
+    r"tokens?|usage|"
+    r"web|website|online|internet|google|github|repo|readme|url|https?|www|article|"
+    r"search|look up|look for|look at|tell me about|how much|how many|"
+    r"go ahead|do it|do that"
     r")\b",
+    re.IGNORECASE,
+)
+_VERBS = (
+    r"(?:run|start|close|quit|kill|stop|play|pause|remove|move|copy|create|make|write|save|"
+    r"edit|read|build|fix|find|check|list|show|add|send|set|turn|switch|put|take|get|pull|"
+    r"bring|update|change|clear|cancel|schedule|queue|mute|unmute|type|click|scroll|draw|"
+    r"generate|translate|point)"
+)
+_SOFTENERS = r"(?:(?:please|just|also|now|then|quickly|kindly|maybe|go ahead and|go and)\s+)*"
+# A verb that is being asked for: at the head of a sentence or clause
+# ("Close that", "Yeah, make it bigger"), or after a request ("can you check",
+# "I want you to add", "please stop").
+_ASKED_TO = re.compile(
+    r"(?:^|[.!?;:,]\s*|\b(?:and|then|also|so|ok|okay|hey|nova)[,\s]+)" + _SOFTENERS + _VERBS + r"\b"
+    r"|\b(?:can|could|would|will|won't|wouldn't|can't) you\s+" + _SOFTENERS + _VERBS + r"\b"
+    r"|\b(?:please|i (?:want|need|would like|'d like) you to|i need to|i want to|help me|let's|lets|"
+    r"you (?:should|need to|have to))\s+" + _SOFTENERS + _VERBS + r"\b",
     re.IGNORECASE,
 )
 
@@ -263,7 +289,8 @@ def _looks_like_action(text) -> bool:
     text = text.strip() if isinstance(text, str) else ""
     if not text or (text.startswith("*") and text.endswith("*")):
         return False  # being touched: *pats your head*
-    return bool(ACTION_WORDS.search(text)) or toolkit.mentions(text)  # plugins add their own words
+    # Plugins add their own words (toolkit.mentions).
+    return bool(ACTION_WORDS.search(text) or _ASKED_TO.search(text)) or toolkit.mentions(text)
 
 
 def _claude_messages(rows, images=None):

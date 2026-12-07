@@ -223,7 +223,7 @@ function inbox(i) {
       row.tabIndex = 0;
       row.title = 'Read it here';
       row.addEventListener('click', () => openMail(m));
-      row.addEventListener('keydown', (e) => { if (e.key === 'Enter') openMail(m); });
+      row.addEventListener('keydown', (e) => { if (e.key === 'Enter') { e.preventDefault(); openMail(m); } });
       const tone = m.why === 'important' ? 'warn' : 'info';
       row.append(h('span', `dot ${tone}`), h('span', 'from', m.from));
       row.append(h('span', `tag ${tone}`, `${m.why} · ${m.when}`), h('span', 'subj', m.subject));
@@ -262,6 +262,7 @@ async function openMail(m) {
   frame.className = 'mailbody';
   const actions = h('div', 'mailactions');
   const close = h('button', '', 'Close');
+  close.dataset.tvClose = '';   // a TV remote's Back presses it (tv.js)
   close.addEventListener('click', closeMail);
   actions.append(close);
   box.append(head, frame, actions);
@@ -339,6 +340,22 @@ function markets(m) {
   if (m.losers.length) { for (const x of m.losers) bar.append(tick(x.label, '', x.change)); }
 }
 
+// The best confirmed fares from Flights, at the end of the ticker: green when
+// a fare fell since yesterday, red when it rose.
+function flights(f) {
+  if (!f || f.skipped || f.error || !f.fares?.length) return;
+  const bar = $('markets');
+  if (bar.childElementCount) bar.append(h('span', 'sep'));
+  bar.append(h('span', 'tick', f.route));
+  for (const x of f.fares) {
+    const t = h('span', 'tick');
+    t.title = x.text;
+    t.append(h('span', '', x.label + (x.tickets > 1 ? ` (${x.tickets} tickets)` : '')));
+    t.append(h('b', x.was == null || x.was === x.price ? '' : x.price < x.was ? 'up' : 'down', '$' + Math.round(x.price).toLocaleString('en-US')));
+    bar.append(t);
+  }
+}
+
 function render(b) {
   last = b;
   const s = b.sections || {};
@@ -351,6 +368,7 @@ function render(b) {
   inbox(s.inbox);
   news(s.news);
   markets(s.markets);
+  flights(s.flights);
   stamp();
   requestAnimationFrame(() => document.querySelectorAll('.body').forEach(fit));
 }
@@ -387,6 +405,7 @@ setInterval(() => { if (!$('mail-shade')) load(); }, 60_000);
 setInterval(tickClock, 10_000);
 tickClock();
 $('updated').addEventListener('click', () => load({ fresh: true }));
+$('updated').addEventListener('keydown', (e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); load({ fresh: true }); } });
 addEventListener('keydown', (e) => { if (e.key.toLowerCase() === 'r' && !e.ctrlKey && !e.metaKey && !e.altKey && !$('mail-shade')) load({ fresh: true }); });
 // Nova's page opens this tab with !brief; it reuses the tab and asks it to gather afresh.
 addEventListener('message', (e) => { if (e.origin === location.origin && e.data === 'brief:fresh') load({ fresh: true, view: true }); });

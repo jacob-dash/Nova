@@ -1,7 +1,5 @@
 """Companion persistence, approvals, watch bounds and provider isolation."""
 import asyncio
-import io
-import json
 import tempfile
 import time
 import unittest

@@ -55,6 +55,9 @@ ALIASES = {"del": "delete", "return": "enter", "escape": "esc", "pgup": "pageup"
 EXTENDED = {0x2E, 0x2D, 0x24, 0x23, 0x21, 0x22, 0x26, 0x28, 0x25, 0x27, 0x5B, 0x5D}
 # In a sensitive window these are the only keys that go through unasked.
 NAVIGATION = {"up", "down", "left", "right", "tab", "shift+tab", "esc", "ctrl+c", "ctrl+a", "ctrl+f", "ctrl+tab"}
+# Shortcuts that open something which runs typed text: Run, the power-user
+# menu, the Start menu and search, and Ctrl+Esc, which is the Start menu too.
+LAUNCHERS = {"win+r", "win+x", "win", "win+s", "win+q", "ctrl+esc"}
 
 
 # ---------------------------------------------------------------- input ----
@@ -219,7 +222,9 @@ def _type_risk(args, ctx):
     declared = _declared(args)
     if declared:
         return declared
-    enters = args.get("press_enter") in (True, "true", "True") or "\n" in str(args.get("text", ""))
+    # A lone carriage return is Enter to whatever receives it, so it counts.
+    text = str(args.get("text", ""))
+    enters = args.get("press_enter") in (True, "true", "True") or "\n" in text or "\r" in text
     window = _win.foreground()
     danger = _win.sensitive(window)
     return f"typing this and pressing Enter in {_where(window)} could {danger}" if enters and danger else None
@@ -242,7 +247,7 @@ def _type_risk(args, ctx):
     risk=_type_risk,
 )
 def computer_type(args, ctx):
-    text = str(args["text"]).replace("\r\n", "\n")
+    text = str(args["text"]).replace("\r\n", "\n").replace("\r", "\n")
     if len(text) > MAX_TEXT:
         return f"Error: that is {len(text)} characters; type at most {MAX_TEXT} at a time."
     window = _win.foreground()
@@ -273,6 +278,11 @@ def _key_risk(args, ctx):
     names = [name for name, _, _ in _combos(args)]
     if any(name.split("+")[-1] == "delete" for name in names):
         return "the Delete key can delete things"
+    # Win+R, Win+X and the Start menu take typed text and run it, so a page
+    # she read could otherwise have her open one and type a command into it.
+    launchers = [name for name in names if name in LAUNCHERS]
+    if launchers:
+        return f"{', '.join(launchers)} opens a box that runs whatever is typed into it"
     window = _win.foreground()
     danger = _win.sensitive(window)
     pressed = [name for name in names if name not in NAVIGATION]

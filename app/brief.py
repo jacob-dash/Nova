@@ -11,6 +11,8 @@ at the start of the day. Built to fill a 4K monitor without scrolling.
                     account/security mail in full, the rest counted by sender
     World news      NewsMap's own written news brief (its daily digest)
     Markets         the Market Wall, when it is running
+    Flights         the best confirmed fares from Flights, when it is running,
+                    and whether each changed since yesterday
 
 Nothing here calls a language model: every part reads a local source or a
 free public one, so building the brief costs no tokens. Each part is optional:
@@ -27,7 +29,6 @@ import json
 import math
 import os
 import re
-import sqlite3
 import time
 from datetime import date, datetime, timedelta
 from pathlib import Path
@@ -548,6 +549,28 @@ async def markets(since: float):
             "breadth": {"up": breadth.get("up"), "of": breadth.get("of")} if breadth else None}
 
 
+# -------------------------------------------------------------- flights ----
+async def flights(since: float):
+    """The best confirmed fares from Flights (plugins/flights.py) and whether
+    each moved since yesterday."""
+    if "flights" not in toolkit.registry:
+        raise Skip("flights is switched off")
+    plugin = _plugin_globals("flights")
+    try:
+        summary = await plugin["_get"](toolkit.ctx, "/api/summary")
+        history = await plugin["_get"](toolkit.ctx, "/api/history")
+    except (httpx.HTTPError, ValueError, plugin["SetupError"]):
+        raise Skip("Flights is not running")
+    if not isinstance(summary, dict):
+        raise Skip("Flights is not running")
+    fares = plugin["_fares"](summary, history, time.time())
+    if not fares:
+        raise Skip("Flights has no confirmed fare yet")
+    watch = summary.get("watch") if isinstance(summary.get("watch"), dict) else {}
+    return {"route": f"{watch.get('origin', '?')} to {watch.get('dest', '?')}",
+            "fares": [dict(f, text=plugin["fare_line"](f)) for f in fares]}
+
+
 SECTIONS = (
     ("agents", "Coding agents", agents),
     ("today", "Today", today),
@@ -555,6 +578,7 @@ SECTIONS = (
     ("inbox", "Inbox", inbox),
     ("news", "World news", news),
     ("markets", "Markets", markets),
+    ("flights", "Flights", flights),
 )
 
 
@@ -563,7 +587,7 @@ async def _run(key, title, fn, since):
         return key, {"title": title, **(await asyncio.wait_for(fn(since), SECTION_TIMEOUT))}
     except Skip as e:
         return key, {"title": title, "skipped": str(e)}
-    except asyncio.TimeoutError:
+    except TimeoutError:
         return key, {"title": title, "error": "Took too long to answer."}
     except Exception as e:
         return key, {"title": title, "error": str(e)[:200] or type(e).__name__}
@@ -663,6 +687,9 @@ def as_text(brief: dict, markdown: bool = False) -> str:
     if m:
         pct = lambda v: f"{v:+.2f}%" if isinstance(v, (int, float)) else "n/a"
         out.append(", ".join(f"{x['label']} {pct(x['change'])}" for x in m["strip"][:6]))
+    f = head("flights")
+    if f:
+        out.append(f"{f['route']}: " + ", ".join(x["text"] for x in f["fares"]))
     return "\n".join(out)
 
 
@@ -809,9 +836,14 @@ def make_router():
     @router.post("/api/brief/mail/{thread_id}/seen")
     async def mail_seen(thread_id: str):
         """Hide one message from the brief's "worth a look" (the mailbox is not changed)."""
-        seen = _seen_mail()
-        seen.add(thread_id)
-        _data("brief_mail_seen.json").write_text(json.dumps(sorted(seen)[-500:]), encoding="utf-8")
+        thread_id = thread_id[:200]
+        try:   # oldest first, so the newest 500 are the ones kept
+            order = json.loads(_data("brief_mail_seen.json").read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            order = []
+        order = [str(i) for i in order if str(i) != thread_id] if isinstance(order, list) else []
+        order.append(thread_id)
+        _data("brief_mail_seen.json").write_text(json.dumps(order[-500:]), encoding="utf-8")
         brief = _cache.get("brief")
         if brief and (brief.get("sections") or {}).get("inbox", {}).get("flagged"):
             box = brief["sections"]["inbox"]

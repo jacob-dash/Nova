@@ -2,10 +2,10 @@
 <html lang="en">
 <head>
   <meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-  <title>Nova · Research</title><link rel="stylesheet" href="research.css">
+  <title>Nova · Research</title><script src="tv.js"></script><link rel="stylesheet" href="research.css">
 </head>
 <body>
-  <header><a href="/">← Nova</a><h1>Research</h1><p>Sources, findings and questions worth keeping.</p><button id="refresh">Refresh</button></header>
+  <header><a href="/">← Nova</a><h1>Research</h1><p>Sources, findings and questions worth keeping.</p><button id="refresh" data-tv-autofocus>Refresh</button></header>
   <p id="message" role="status" aria-live="polite"></p>
   <main>
     <aside>
@@ -36,10 +36,10 @@
       </form></details>
       <details><summary>Watch for changes</summary><form id="add-watch">
         <label>Target<input name="target" required maxlength="2048"></label><label>Type<select name="target_type"><option>domain</option><option>ip</option><option>url</option><option>hash</option><option>email</option><option>records</option></select></label>
-        <label>Source<select name="provider"><option>subdomains</option><option>virustotal</option><option>urlscan</option><option>internetdb</option><option>shodan</option><option>hibp</option><option>records</option><option value="webpage">Webpage text</option></select></label>
+        <label>Source<select name="provider"><option>subdomains</option><option>virustotal</option><option>urlscan</option><option>internetdb</option><option>shodan</option><option>xposedornot</option><option>hibp</option><option>records</option><option value="webpage">Webpage text</option></select></label>
         <div id="watch-section" hidden><label>CSS selector<input name="selector" maxlength="200" placeholder="Optional, e.g. #pricing"></label></div>
         <label>Every (hours)<input name="interval_hours" type="number" min="1" max="8760" value="24" step="1"></label>
-        <p class="muted">Creates recurring queries while Nova runs. HIBP watches send the email address on every check. The first successful check establishes a baseline.</p><button>Create recurring watch</button>
+        <p class="muted">Creates recurring queries while Nova runs. XposedOrNot and HIBP watches send the email address on every check. The first successful check establishes a baseline.</p><button>Create recurring watch</button>
       </form></details>
       <h2>Evidence & notes</h2><div id="items" class="cards"><p class="muted">Select or create an investigation to get started.</p></div><button id="more" hidden>Load more</button>
       <h2>Background jobs</h2><div id="jobs" class="cards"></div>

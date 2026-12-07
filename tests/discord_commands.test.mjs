@@ -9,8 +9,8 @@ import path from 'node:path';
 const source = fs.readFileSync(new URL('../discord/bridge.mjs', import.meta.url), 'utf8');
 const context = vm.createContext({});
 vm.runInContext(source.slice(source.indexOf('const COMMANDS ='), source.indexOf('let sherlockRunning =')) +
-  '\nglobalThis.helpers = { commandIn, lookupWords, privateLookup, helpText };', context);
-const { commandIn, lookupWords, privateLookup, helpText } = context.helpers;
+  '\nglobalThis.helpers = { commandIn, lookupWords, privateLookup, helpText, REGISTRY_PRIVATE };', context);
+const { commandIn, lookupWords, privateLookup, helpText, REGISTRY_PRIVATE } = context.helpers;
 const words = (name, rest) => JSON.parse(JSON.stringify(lookupWords(name, rest)));
 
 test('people and phone commands preserve names, formatting and flags', () => {
@@ -27,17 +27,17 @@ test('people and phone commands preserve names, formatting and flags', () => {
 });
 
 test('discovery commands expose help and preserve selectors as data', () => {
-  for (const name of ['emails', 'emailinfo', 'identity', 'harvest', 'osint']) {
+  for (const name of ['emails', 'emailinfo', 'identity', 'harvest']) {
     assert.equal(commandIn(`!${name} example`).name, name);
     assert.ok(helpText(false).includes(`!${name}`));
     assert.equal(typeof lookupWords(name, ''), 'string');
   }
   assert.equal(commandIn('!theharvester example.com').name, 'harvest');
-  assert.equal(commandIn('!osintindustries name Example Person').name, 'osint');
-  assert.deepEqual(words('osint', 'name Example Person'), ['name', 'Example Person']);
+  assert.equal(commandIn('!osint email test@example.com'), null);
+  assert.equal(commandIn('!bb someone').name, 'blackbird');
   assert.deepEqual(words('harvest', 'example.com crtsh,certspotter'), ['example.com', 'crtsh,certspotter']);
   assert.equal(typeof lookupWords('harvest', 'example.com crtsh --screenshot'), 'string');
-  assert.equal(privateLookup('osint', 'email test@example.com'), true);
+  assert.equal(privateLookup('blackbird', 'test@example.com'), true);
 });
 
 test('hosts maps one domain and is not a private lookup', () => {
@@ -49,11 +49,11 @@ test('hosts maps one domain and is not a private lookup', () => {
   assert.equal(privateLookup('hosts', 'example.com'), false);
 });
 
-test('paid provider is blocked in channels before lookup and selectors are omitted from logs', async () => {
+test('private lookup is blocked in channels before lookup and selectors are omitted from logs', async () => {
   const sent = [], logs = [];
   let calls = 0;
   const runtime = vm.createContext({
-    log: value => logs.push(value), privateLookup, pieces: text => [text], lookupWords,
+    log: value => logs.push(value), privateLookup, REGISTRY_PRIVATE, pieces: text => [text], lookupWords,
     lookup: async () => { calls++; return 'candidate'; }, showTyping: () => () => {},
     sherlockRunning: false, recordSearchRunning: false, discoveryRunning: false,
   });
@@ -61,10 +61,10 @@ test('paid provider is blocked in channels before lookup and selectors are omitt
   const end = source.indexOf('  /** The owner wrote somewhere', start);
   vm.runInContext(source.slice(start, end) + '\nglobalThis.runCommand = command;', runtime);
   const channel = { send: async value => sent.push(value) };
-  await runtime.runCommand({ name: 'osint', rest: 'email private@example.com' }, channel, 'bot', true);
+  await runtime.runCommand({ name: 'blackbird', rest: 'private@example.com' }, channel, 'bot', true);
   assert.equal(calls, 0);
   assert.ok(sent[0].content.includes('our DM'));
-  await runtime.runCommand({ name: 'osint', rest: 'email private@example.com' }, channel, 'bot', false);
+  await runtime.runCommand({ name: 'blackbird', rest: 'private@example.com' }, channel, 'bot', false);
   assert.equal(calls, 1);
   assert.ok(logs.every(line => !line.includes('private@example.com')));
   runtime.discoveryRunning = true;
@@ -132,6 +132,24 @@ test('!ipgeolocation takes exactly one address and is a public lookup', () => {
   assert.ok(helpText(false).includes('`!ipgeolocation ADDRESS`'));
 });
 
+test('!claude-usage, !claudeusage and !limits are one DM-only command without arguments', () => {
+  for (const text of ['!claude-usage', '!claudeusage', '!limits', '!Claude-Usage', '!LIMITS  ']) {
+    assert.deepEqual(JSON.parse(JSON.stringify(commandIn(text.trim()))), { name: 'claudeusage', rest: '' }, text);
+  }
+  assert.equal(commandIn('!claude-usage now').rest, 'now');
+  // A hyphen joins letters only; anything else is still conversation, as are words Object itself has.
+  for (const text of ['!claude-', '!-limits', '!claude--usage', '!claude-usages', '!help-me', '!constructor', '!toString', 'my !limits']) {
+    assert.equal(commandIn(text), null, text);
+  }
+  assert.deepEqual(words('claudeusage', ''), []);
+  assert.equal(lookupWords('claudeusage', 'now'), 'Use `!claude-usage` without arguments.');
+  assert.equal(privateLookup('claudeusage', ''), true);
+  const line = helpText(false).split('\n').find((l) => l.startsWith('`!claude-usage`'));
+  assert.match(line, /5-hour and weekly/);
+  assert.match(line, /`!limits`/);
+  assert.ok(/^[\x20-\x7e]*$/.test(line), 'plain text, no emojis');
+});
+
 test('!whois takes exactly one name, as written, and is a public lookup', () => {
   const plainCommand = (text) => JSON.parse(JSON.stringify(commandIn(text)));
   assert.deepEqual(plainCommand('!whois shitsta.in'), { name: 'whois', rest: 'shitsta.in' });
@@ -172,7 +190,7 @@ test('shared-channel restriction runs before lookup and replies suppress mention
   const sent = [];
   let lookedUp = false;
   const runtime = vm.createContext({
-    log() {}, privateLookup, pieces: text => [text],
+    log() {}, privateLookup, REGISTRY_PRIVATE, pieces: text => [text],
     lookup: async () => { lookedUp = true; return '@everyone'; },
     lookupWords, showTyping: () => () => {},
     sherlockRunning: false,
@@ -246,7 +264,7 @@ test('attachment metadata uses original bytes, reports errors, and removes tempo
 test('metadata attachment command bypasses path usage and stays DM-only', async () => {
   const sent = [], received = [];
   const runtime = vm.createContext({
-    log() {}, privateLookup, pieces: text => [text], lookupWords,
+    log() {}, privateLookup, REGISTRY_PRIVATE, pieces: text => [text], lookupWords,
     showTyping: () => () => {},
     attachmentMetadata: async attachments => { received.push(attachments); return 'EXIF Author: sample'; },
   });
@@ -278,7 +296,7 @@ test('source research commands preserve options and stay owner DM only', () => {
 test('reverse image attachment is submitted only with an explicit DM command', async () => {
   const sent = [], uploaded = [], lookups = [];
   const runtime = vm.createContext({
-    log() {}, privateLookup, pieces: text => [text], lookupWords, showTyping: () => () => {},
+    log() {}, privateLookup, REGISTRY_PRIVATE, pieces: text => [text], lookupWords, showTyping: () => () => {},
     attachmentReverse: async (images, rest) => { uploaded.push([images, rest]); return 'match'; },
     lookup: async (name, words) => { lookups.push([name, words]); return 'manual links'; },
   });

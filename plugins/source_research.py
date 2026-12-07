@@ -70,14 +70,17 @@ async def capture_public_page(args, ctx):
     return await _report(ctx, case, result)
 
 
-@toolkit.tool("lookup_company_registry", "Search structured GLEIF or OpenCorporates records by name, or look up an exact LEI or jurisdiction and company number.",
+@toolkit.tool("lookup_company_registry", "Search structured GLEIF or SEC EDGAR records by name (EDGAR also by ticker or CIK), or look up an exact LEI or jurisdiction and company number.",
               {"query": ("string", "Company or legal entity name"), "lei": ("string", "Exact 20-character Legal Entity Identifier"),
                "registration_number": ("string", "Exact company registration number; requires a jurisdiction code such as us_de"),
                "jurisdiction": ("string", "Optional code, e.g. US-DE for GLEIF or us_de for OpenCorporates"),
-               "provider": ("string", "gleif (keyless name, LEI or registration cross-reference) or opencorporates (API key; name or registration number)"),
+               "provider": ("string", "gleif (keyless name, LEI or registration cross-reference), edgar (keyless; US SEC filers by name, ticker or CIK, with recent filings) "
+                            "or opencorporates (paid API key, only if one is set)"),
                "limit": ("integer", "Maximum matches, 1 to 10; default 5"), **CASE},
-              approval="safe", keywords=["company registry", "company number", "opencorporates", "gleif", "legal entity identifier", "registration number"],
-              guide="Use lookup_company_registry for structured company records. Treat name hits as candidates. Cite the registration number, jurisdiction and original registry link when available.")
+              approval="safe", keywords=["company registry", "company number", "opencorporates", "gleif", "legal entity identifier", "registration number",
+                                         "sec edgar", "sec filings", "cik", "10-k"],
+              guide="Use lookup_company_registry for structured company records. For a US public company, fund or other SEC filer use provider edgar. "
+                    "Treat name hits as candidates. Cite the registration number, jurisdiction and original registry link when available.")
 async def lookup_company_registry(args, ctx):
     case = _case(ctx, args)
     return await _report(ctx, case, await company_registry.lookup(ctx, args))
@@ -85,18 +88,20 @@ async def lookup_company_registry(args, ctx):
 
 def _image_risk(args, ctx):
     if args.get("manual") is not True:
-        return "Send a copy of the image without embedded metadata to TinEye for reverse image search. This can use a paid search credit."
+        return ("Send a copy of the image without embedded metadata to a reverse image search service (TinEye when its paid key is set, "
+                "otherwise SauceNAO, whose free key allows 100 searches a day).")
 
 
-@toolkit.tool("reverse_image_search", "Find indexed copies of an image and pages where TinEye found them, or open manual TinEye and Google Lens links.",
+@toolkit.tool("reverse_image_search", "Find indexed copies of an image and pages where they were found (TinEye with a paid key, or SauceNAO for anime, manga and art), or open manual search links.",
               {"image_url": ("string", "Direct public image URL"), "path": ("string", "Path to a local image file"),
                "attachment": ("integer", "1-based image number from the current user message only"),
                "manual": ("boolean", "Only return manual search links"),
+               "provider": ("string", "Optional: tineye or saucenao. Default: TinEye when its key is set, otherwise SauceNAO"),
                "limit": ("integer", "Maximum matches, 1 to 10; default 5"), **CASE},
-              approval="safe", risk=_image_risk, keywords=["reverse image", "tineye", "google lens", "image match"],
+              approval="safe", risk=_image_risk, keywords=["reverse image", "tineye", "saucenao", "sauce", "google lens", "image match", "find the source of this art"],
               guide="Use reverse_image_search only by request. Pass attachment=1 for the first image uploaded with the current message, "
                     "or give an explicitly requested local image or public image URL. Automated search uploads a metadata-free copy after user approval. "
-                    "A crawl date reflects discovery by TinEye.")
+                    "SauceNAO is best for anime, manga, fan art and illustrations, and weak on ordinary photos. A crawl date reflects discovery by TinEye.")
 async def reverse_image_search(args, ctx):
     case = _case(ctx, args)
     data = None
@@ -111,5 +116,6 @@ async def reverse_image_search(args, ctx):
         except (binascii.Error, KeyError, TypeError):
             raise ValueError("The selected attachment could not be read.") from None
     result = await reverse_image.lookup(ctx, image_url=args.get("image_url", ""), path=args.get("path", ""),
-                                        image_data=data, limit=args.get("limit", 5), manual=manual)
+                                        image_data=data, limit=args.get("limit", 5), manual=manual,
+                                        provider=args.get("provider", ""))
     return await _report(ctx, case, result)

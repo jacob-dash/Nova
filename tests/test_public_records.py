@@ -47,6 +47,7 @@ class SourceTests(unittest.TestCase):
 class SearchTests(unittest.IsolatedAsyncioTestCase):
     async def run_search(self, args, rows=None, error=None):
         with patch.dict('os.environ', {'COURTLISTENER_API_TOKEN': ''}), \
+             patch.object(records, '_lookup_key', return_value=''), \
              patch.object(records.web, '_search', return_value=rows or [], side_effect=error):
             return json.loads(await records.search_public_records(args, None))
 

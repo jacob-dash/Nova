@@ -80,7 +80,7 @@ def normalize(text):
     try:
         parts = urlsplit(value)
         host = (parts.hostname or "").rstrip(".").lower()
-        parts.port
+        _ = parts.port     # a port that is not a number raises here
     except ValueError:
         raise LookupError_("That is not a valid domain or URL. " + USAGE) from None
     if parts.scheme.lower() not in ("http", "https") or not host:

@@ -1,1 +1,20 @@
 :root{color-scheme:dark;--bg:#11131c;--panel:#1b1e2b;--line:#36394b;--text:#eeeef4;--muted:#a6abc0;--accent:#b9a0ff;font:15px/1.55 system-ui,sans-serif}*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--text)}header{padding:28px 5vw 20px;border-bottom:1px solid var(--line);position:relative}h1{margin:12px 0 0;font-size:32px}h2{font-size:19px;margin:25px 0 12px}p{margin:8px 0}a{color:var(--accent);overflow-wrap:anywhere}header>button{position:absolute;right:5vw;top:35px}header p,.muted,small{color:var(--muted)}main{display:grid;grid-template-columns:265px minmax(0,1fr);gap:36px;max-width:1360px;margin:auto;padding:0 5vw 60px}aside{border-right:1px solid var(--line);padding-right:24px}section{min-width:0}label{display:grid;gap:5px;margin:10px 0;font-size:13px}input,select,textarea,button{font:inherit;border:1px solid var(--line);border-radius:8px;padding:9px 12px;color:var(--text);background:#242738}input,textarea{width:100%}button{cursor:pointer}button:hover{border-color:var(--accent)}button:disabled{opacity:.45;cursor:default}form{margin:12px 0 22px}form button{margin:5px 6px 5px 0}.check{display:flex;align-items:center;gap:9px}.check input{width:auto}.inline{display:flex;gap:12px}.inline>*{flex:1;min-width:0}details{background:var(--panel);border:1px solid var(--line);border-radius:10px;padding:12px 16px;margin:12px 0}summary{cursor:pointer}pre{white-space:pre-wrap;overflow-wrap:anywhere;font:12px/1.5 ui-monospace,monospace;max-height:420px;overflow:auto}.cards{display:grid;gap:12px}.card{background:var(--panel);border:1px solid var(--line);border-radius:12px;padding:16px;overflow-wrap:anywhere}.card h3{margin:0 0 6px;font-size:16px}.card .badge{display:inline-block;font-size:12px;border-radius:5px;background:#34304b;padding:2px 7px;margin-right:7px}.card p{white-space:pre-wrap}.card button{font-size:12px;margin:10px 8px 0 0}.case{display:block;width:100%;text-align:left;margin:8px 0}.case.selected{border-color:var(--accent);background:#34304b}.section-heading{display:flex;align-items:center;gap:10px;flex-wrap:wrap}.section-heading h2{flex:1}#message{position:sticky;top:0;background:#302844;z-index:2;margin:0;padding:0 5vw}#message:not(:empty){padding:10px 5vw}#services p{font-size:13px}.error{color:#ffb4b4}@media(max-width:800px){main{grid-template-columns:1fr;gap:0}aside{border-right:0;border-bottom:1px solid var(--line);padding:0 0 20px}.inline{display:block}}
+
+/* TV browsers (html.tv, set by tv.js): the whole page a third larger (15 px text becomes 20 px at 1080p)
+   and at least 48 px from the screen's edges. The page scrolls normally, so zoom has no height to upset. */
+html.tv{zoom:1.35}
+html.tv header{padding-left:max(5vw,36px);padding-right:max(5vw,36px)}
+html.tv main{padding-left:max(5vw,36px);padding-right:max(5vw,36px)}
+html.tv header>button{right:max(5vw,36px)}
+html.tv label,html.tv #services p,html.tv .card .badge,html.tv .card button,html.tv pre{font-size:13px}
+/* Phones: buttons and fields big enough for a thumb, and the Refresh button off the heading. */
+@media(max-width:800px){
+header{padding:20px 16px 16px}
+header>button{right:16px;top:18px}
+main{padding:0 16px 40px}
+#message,#message:not(:empty){padding-left:16px;padding-right:16px}
+input,select,textarea{font-size:16px}
+button{min-height:40px}
+.card button{font-size:13px}
+.section-heading h2{flex-basis:100%}
+}

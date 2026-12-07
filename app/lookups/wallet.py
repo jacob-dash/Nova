@@ -5,7 +5,7 @@ address is not recorded on-chain, and this never guesses."""
 import asyncio
 import hashlib
 import re
-from datetime import datetime, timezone
+from datetime import datetime, UTC
 from decimal import Decimal
 
 from .common import LookupError_, clean, failure, get_json, lines_text, one_word, rows
@@ -78,7 +78,7 @@ def coins(amount, decimals):
 
 def when(seconds):
     try:
-        return datetime.fromtimestamp(int(seconds), tz=timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
+        return datetime.fromtimestamp(int(seconds), tz=UTC).strftime("%Y-%m-%d %H:%M UTC")
     except (TypeError, ValueError, OSError):
         return ""
 
@@ -97,7 +97,7 @@ async def bitcoin(address):
                            "Source: mempool.space."])
     try:
         txs = await get_json(MEMPOOL.format(address) + "/txs", missing=[])
-    except (LookupError_, OSError, asyncio.TimeoutError):
+    except (TimeoutError, LookupError_, OSError):
         txs = None
     chain, pool = info.get("chain_stats") or {}, info.get("mempool_stats") or {}
 
@@ -142,7 +142,7 @@ async def ethereum(address):
     async def quiet(url, fallback):
         try:
             return await get_json(url, missing=fallback)
-        except (LookupError_, OSError, asyncio.TimeoutError):
+        except (TimeoutError, LookupError_, OSError):
             return False      # could not be read, unlike missing
 
     info, counters, txs = await asyncio.gather(quiet(base, {}), quiet(base + "/counters", {}),

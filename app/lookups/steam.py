@@ -6,7 +6,7 @@ Steam shows everyone."""
 import asyncio
 import re
 import xml.etree.ElementTree as ET
-from datetime import datetime, timezone
+from datetime import datetime, UTC
 
 from .common import LookupError_, clean, failure, get_json, key, lines_text, one_word, rows
 
@@ -42,7 +42,7 @@ def normalize(text):
 
 def day(seconds):
     try:
-        return datetime.fromtimestamp(int(seconds), tz=timezone.utc).strftime("%Y-%m-%d")
+        return datetime.fromtimestamp(int(seconds), tz=UTC).strftime("%Y-%m-%d")
     except (TypeError, ValueError, OSError):
         return ""
 
@@ -91,7 +91,7 @@ async def with_key(kind, value, steam_key):
     async def quiet(coro):
         try:
             return await coro
-        except (LookupError_, OSError, asyncio.TimeoutError):
+        except (TimeoutError, LookupError_, OSError):
             return {}
 
     level, bans, games = await asyncio.gather(

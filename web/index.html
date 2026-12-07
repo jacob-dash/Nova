@@ -14,13 +14,16 @@
 <meta name="apple-mobile-web-app-title" content="Nova">
 <meta name="mobile-web-app-capable" content="yes">
 <meta name="theme-color" content="#ffb6dc">
+<!-- TV browsers: big text and remote-control navigation (html.tv). Before the styles, so they can set its ring colour. -->
+<script src="tv.js"></script>
 <link rel="stylesheet" href="style.css">
 <link rel="stylesheet" href="companion.css">
+<link rel="stylesheet" href="jobs.css">
 </head>
 <body>
 <div id="app">
   <button type="button" id="btn-companion" aria-controls="companion-panel" aria-expanded="false">Companion</button>
-  <aside id="companion-panel" aria-label="Companion workspace" hidden>
+  <aside id="companion-panel" class="tv-modal" aria-label="Companion workspace" hidden>
     <header><strong>Here with you</strong><button type="button" id="close-companion" aria-label="Close companion panel">×</button></header>
     <nav aria-label="Companion sections">
       <button type="button" data-companion-tab="recap" aria-pressed="true">Where were we?</button>
@@ -48,7 +51,7 @@
   <button type="button" id="btn-settings" title="Settings" aria-label="Settings">
     <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="3"/><path d="M12.22 2h-.44a2 2 0 0 0-2 2v.18a2 2 0 0 1-1 1.73l-.43.25a2 2 0 0 1-2 0l-.15-.08a2 2 0 0 0-2.73.73l-.22.38a2 2 0 0 0 .73 2.73l.15.1a2 2 0 0 1 1 1.72v.51a2 2 0 0 1-1 1.74l-.15.09a2 2 0 0 0-.73 2.73l.22.38a2 2 0 0 0 2.73.73l.15-.08a2 2 0 0 1 2 0l.43.25a2 2 0 0 1 1 1.73V20a2 2 0 0 0 2 2h.44a2 2 0 0 0 2-2v-.18a2 2 0 0 1 1-1.73l.43-.25a2 2 0 0 1 2 0l.15.08a2 2 0 0 0 2.73-.73l.22-.39a2 2 0 0 0-.73-2.73l-.15-.08a2 2 0 0 1-1-1.74v-.5a2 2 0 0 1 1-1.74l.15-.09a2 2 0 0 0 .73-2.73l-.22-.38a2 2 0 0 0-2.73-.73l-.15.08a2 2 0 0 1-2 0l-.43-.25a2 2 0 0 1-1-1.73V4a2 2 0 0 0-2-2z"/></svg>
   </button>
-  <div id="settings" hidden>
+  <div id="settings" class="tv-modal" hidden>
     <label title="Keep listening and answer whenever you speak"><input type="checkbox" id="opt-mic" checked> Mic</label>
     <label title="Let your voice cut her off mid-sentence. Use headphones, or she will interrupt herself."><input type="checkbox" id="opt-interrupt"> Interrupt her by voice</label>
     <label title="Speak replies aloud"><input type="checkbox" id="opt-voice" checked> Voice</label>
@@ -86,6 +89,21 @@
     </dl>
   </div>
 
+  <!-- The coding agents in T3 Code: what needs you, what is working, what finished. Filled in by jobs.js. -->
+  <button type="button" id="btn-jobs" title="T3 Code jobs" aria-label="T3 Code jobs" aria-controls="jobs-panel" aria-expanded="false">
+    <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="3"/><path d="M7.5 10l3 2.5-3 2.5M13 15h4"/></svg>
+    <span id="jobs-count" hidden></span>
+  </button>
+  <section id="jobs-panel" class="tv-modal" aria-label="T3 Code jobs" hidden>
+    <header><strong>T3 Code jobs</strong><span id="jobs-when"></span>
+      <button type="button" id="jobs-refresh" title="Ask T3 Code again now">Refresh</button>
+      <button type="button" id="jobs-close" aria-label="Close the job list">×</button></header>
+    <div id="jobs-tiles"></div>
+    <div id="jobs-filter"><div id="jobs-projects" aria-label="Project"></div><select id="jobs-hours" aria-label="How far back finished jobs go"></select></div>
+    <p id="jobs-error" role="alert" hidden></p>
+    <div id="jobs-list"></div>
+  </section>
+
   <!-- What she is doing (tasks, requests for your OK) and anything that went wrong. -->
   <div id="toasts" aria-live="polite"></div>
 
@@ -111,7 +129,7 @@
       </button>
       <input type="file" id="file-image" accept="image/*" multiple hidden>
       <textarea id="input" rows="1" placeholder="Say something…"></textarea>
-      <button type="submit" id="btn-send" title="Send" aria-label="Send">
+      <button type="submit" id="btn-send" data-tv-autofocus title="Send" aria-label="Send">
         <svg class="icon-send" viewBox="0 0 24 24" aria-hidden="true"><path d="M21 3L10 14M21 3l-7 18-4-7-7-4z"/></svg>
         <svg class="icon-stop" viewBox="0 0 24 24" aria-hidden="true"><rect x="6" y="6" width="12" height="12" rx="2"/></svg>
       </button>
@@ -125,5 +143,6 @@
 <script src="avatar.js"></script>
 <script src="app.js"></script>
 <script src="companion.js"></script>
+<script src="jobs.js"></script>
 </body>
 </html>

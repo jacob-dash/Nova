@@ -106,6 +106,14 @@ def _common_args(cfg, model):
     ]
 
 
+# Her instructions and her tools, as the files spawn() writes. Whatever is
+# started with these and the same model shares the live process's cached prompt.
+_PROMPT_ARGS = [
+    "--system-prompt-file", str(DIR / "system.txt"), "--system-prompt-snapshot", "off",
+    "--mcp-config", str(DIR / "mcp.json"), "--allowedTools", f"mcp__{SERVER}",
+]
+
+
 class Proc:
     """One running CLI and what Nova knows about its session."""
 
@@ -113,6 +121,7 @@ class Proc:
         self.p = process
         self.session_id = session_id
         self.model = model
+        self.known = {model}    # the models it has been on (the first move to one is slow)
         self.fresh = True       # has not been sent anything yet
         self.clean = True       # False while a turn is in flight (or was cut off)
         self.first_id = None    # first memory row the session covers
@@ -181,7 +190,7 @@ class Proc:
         await self.send({"type": "control_request", "request_id": request_id, "request": request})
         try:
             reply = await asyncio.wait_for(future, timeout)
-        except asyncio.TimeoutError:
+        except TimeoutError:
             self.waiting.pop(request_id, None)
             raise CliError(f"the Claude CLI did not answer ({request['subtype']})")
         if reply.get("subtype") != "success":
@@ -284,9 +293,7 @@ class Backend:
         session_id = resume or str(uuid.uuid4())
         args = _common_args(cfg, model) + [
             "--output-format", "stream-json", "--input-format", "stream-json",
-            "--verbose", "--include-partial-messages",
-            "--system-prompt-file", str(DIR / "system.txt"), "--system-prompt-snapshot", "off",
-            "--mcp-config", str(DIR / "mcp.json"), "--allowedTools", f"mcp__{SERVER}",
+            "--verbose", "--include-partial-messages", *_PROMPT_ARGS,
         ] + (["--resume", resume] if resume else ["--session-id", session_id])
         try:
             process = await asyncio.create_subprocess_exec(
@@ -360,7 +367,7 @@ class Backend:
                         return
 
             await asyncio.wait_for(finished(), 5)
-        except (CliError, asyncio.TimeoutError):
+        except (TimeoutError, CliError):
             return  # still not clean: start() replaces it
         p.clean = True
         self.save(p)
@@ -370,6 +377,7 @@ class Backend:
         if p.model != model:
             await p.control({"subtype": "set_model", "model": model}, timeout)
             p.model = model
+            p.known.add(model)
 
 
 _b = Backend()
@@ -390,6 +398,20 @@ def api_fallback(cfg) -> bool:
     config.json says "claude_api_fallback": true: the subscription is what is
     paid for, and a silent switch would bill the key without anyone noticing."""
     return cfg.get("claude_api_fallback") is True
+
+
+def quick_start(cfg) -> bool:
+    """Whether the chat model opens a turn that reads like a job, instead of
+    the tool model. On unless config.json says "claude_quick_start": false.
+
+    Measured through the CLI (2026-12-05, Haiku 5.5 talking, Sonnet 5.5 on the
+    tools): the tool model needs about 1.9 s to start an answer against 0.65 s,
+    and its answers in a turn that uses a tool arrive whole rather than word by
+    word. A job it opened left 5 to 8 s of silence; opened by the chat model,
+    the first tool is running after about a second and the answer comes 1.5 to
+    2 s sooner, with the same tools chosen. The tool model still writes every
+    call after the first, and the answer."""
+    return cfg.get("claude_quick_start") is not False
 
 
 def usable(cfg) -> bool:
@@ -434,7 +456,7 @@ async def prepare(cfg, system, rows, busy, images=None):
     the conversation rows and whether a turn is running. Never raises."""
     if not usable(cfg):
         return
-    chat, _ = llm.claude_models(cfg)
+    chat, tool = llm.claude_models(cfg)
     async with _b.lock:
         if busy():
             return  # a turn has started; it sees to the process itself
@@ -442,6 +464,11 @@ async def prepare(cfg, system, rows, busy, images=None):
             _debug(cfg, "prepare")
             now = rows()
             p = await _b.start(cfg, system(), now, False, chat)
+            if tool not in p.known and not busy():
+                # The CLI checks a model the first time it is put on it, which
+                # takes most of a second. Done here, once for each process,
+                # and not in the first reply that needs the tool model.
+                await _b.set_model(p, tool)
             if not busy():
                 await _b.set_model(p, chat)
             # (Only when Claude is the one that talks. As the tool model of
@@ -456,7 +483,7 @@ async def prepare(cfg, system, rows, busy, images=None):
                 await warm._send(p)
                 await asyncio.wait_for(warm._listen(_silent, False), 90)
             _debug(cfg, "prepared", p.model, "fresh" if p.fresh else "in step")
-        except (CliError, asyncio.TimeoutError) as e:
+        except (TimeoutError, CliError) as e:
             _b.fail(e if str(e) else "the Claude CLI did not answer in time")
         except Exception as e:
             print(f"[cli] not prepared: {type(e).__name__}: {e}")
@@ -530,9 +557,13 @@ class CliTurn:
         self.new_user = bool(last and last[1]["role"] == "user")
         asked = last[1]["content"] if self.new_user else ""
         pictured = self.new_user and bool(self.images.get(last[0]))
-        # Same routing as the API turn: chat model unless this reads like a job.
-        acting = not nudge and (llm._looks_like_action(asked) or pictured)
+        # The chat model opens every turn but one that shows a picture, and the
+        # tool model takes over once a tool has been called (_listen). With
+        # "claude_quick_start": false the routing is the API turn's instead:
+        # a message that reads like a job starts on the tool model.
+        acting = not nudge and (pictured or (not quick_start(cfg) and llm._looks_like_action(asked)))
         self.model = self.tool_model if acting else chat
+        self.switch = None       # the move to the tool model, begun while the tools run
         self.proc = None
         self.api = None          # set when the API has taken this turn over
         self.results = None
@@ -631,10 +662,11 @@ class CliTurn:
         takes the rest of the turn from here."""
         results, images = self.results
         self.results = None
-        if self.model != self.tool_model:
-            self.model = self.tool_model
+        switch, self.switch = self.switch, None
+        if switch:
             try:
-                await _b.set_model(self.proc, self.tool_model, timeout=4)
+                await switch
+                self.model = self.tool_model
             except CliError as e:
                 print(f"[cli] stayed on the chat model: {e}")
         for call, text, ok in results:
@@ -688,6 +720,12 @@ class CliTurn:
                 self.refused = self.refused or stop == "refusal"
                 calls = self._calls() if stop == "tool_use" else []
                 if calls and allow_tools:
+                    if self.model != self.tool_model and not self.switch:
+                        # The chat model reached for a tool: the tool model has
+                        # the rest of the turn. The move is made while the tools
+                        # run, so the results do not wait for it (_deliver).
+                        self.switch = asyncio.ensure_future(_b.set_model(p, self.tool_model, timeout=4))
+                        self.switch.add_done_callback(lambda t: t.cancelled() or t.exception())
                     return text, calls
                 for call in calls:  # touches, chatter and the round limit get words only
                     _b.result_for(call["id"]).set_result(_tool_payload(
@@ -734,17 +772,85 @@ async def complete(cfg, prompt: str) -> str:
                 process.kill()
             raise
         data = json.loads(out)
-    except (OSError, ValueError, asyncio.TimeoutError) as e:
+    except (TimeoutError, OSError, ValueError) as e:
         raise CliError(f"the Claude CLI gave no answer ({type(e).__name__})")
     if data.get("is_error"):
         raise CliError(str(data.get("result") or data.get("subtype")))
-    for name, used in (data.get("modelUsage") or {}).items():
+    _report_models(cfg, data.get("modelUsage"))
+    return str(data.get("result") or "").strip()
+
+
+def _report_models(cfg, used_by_model):
+    """Log the tokens of a finished throwaway process: its "modelUsage"."""
+    for name, used in (used_by_model or {}).items():
         _report(cfg, name, {
             "input_tokens": used.get("inputTokens"), "output_tokens": used.get("outputTokens"),
             "cache_creation_input_tokens": used.get("cacheCreationInputTokens"),
             "cache_read_input_tokens": used.get("cacheReadInputTokens"),
         })
-    return str(data.get("result") or "").strip()
+
+
+WARM = (
+    "(Your own system is checking that you are awake. The user has said nothing "
+    "and will not see this. Use no tools. Reply with exactly: [neutral] Ready.)"
+)
+WARM_SECONDS = 90
+
+
+async def keep_warm(cfg, busy):
+    """Ask each of her models for one word, so that the prompt they keep cached
+    does not go cold. Never raises; returns the models that answered.
+
+    The instructions and the tool list, some 40,000 tokens, are cached by the
+    service for an hour from their last use, for each model by itself. A model
+    left alone longer reads them all again, which is seconds on its next reply:
+    the tool model above all, since it only works when a tool is called. The
+    word is asked of a process of its own, started with the live one's prompt
+    and tools, so her conversation is not touched and nothing is added to it.
+    busy() is whether a reply is under way: a reply warms the prompt better
+    than this can, and must not share the line with it."""
+    warmed = []
+    if not usable(cfg) or not (DIR / "system.txt").is_file() or not (DIR / "mcp.json").is_file():
+        return warmed   # no live process has been started yet: there is nothing to keep
+    for model in dict.fromkeys(reversed(llm.claude_models(cfg))):   # the tool model first
+        if busy():
+            break
+        args = _common_args(cfg, model) + [
+            "--output-format", "stream-json", "--input-format", "stream-json", "--verbose",
+            "--no-session-persistence", *_PROMPT_ARGS,
+        ]
+        p = None
+        try:
+            process = await asyncio.create_subprocess_exec(
+                *args, stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE, cwd=str(DIR), env=_env(),
+                creationflags=NO_WINDOW, limit=STREAM_LIMIT,
+            )
+            p = Proc(process, None, model)
+            await p.control({"subtype": "initialize"}, 30)
+            await _b._wait_for_tools(p)     # the tool list is most of what is cached
+            await p.send({"type": "user", "message": {"role": "user", "content": WARM}})
+
+            async def answered():
+                while True:
+                    event = await p.events.get()
+                    if event.get("type") == "_eof":
+                        raise CliError("the Claude CLI exited")
+                    if event.get("type") == "result":
+                        _report_models(cfg, event.get("modelUsage"))
+                        _debug(cfg, "kept warm", model, event.get("usage"))
+                        return not event.get("is_error")
+
+            if await asyncio.wait_for(answered(), WARM_SECONDS):
+                warmed.append(model)
+        except (TimeoutError, OSError, CliError) as e:
+            print(f"[cli] {model} was not kept warm: {type(e).__name__}: {e}")
+        finally:
+            if p:
+                p.kill()
+                for task in p.tasks:
+                    task.cancel()
+    return warmed
 
 
 # -------------------------------------------------------------------- mcp ----

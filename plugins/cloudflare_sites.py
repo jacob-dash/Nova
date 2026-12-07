@@ -30,6 +30,20 @@ API = "https://api.cloudflare.com/client/v4"
 SECONDS = 20
 LABEL = re.compile(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?")
 LOCAL_NAMES = {"localhost"}
+# Local ports that trust whoever reaches them. Publishing one would hand the
+# internet her tools, a debugger or the browser; refused even when asked.
+NEVER_PUBLISH = {
+    8777: "it is Nova's own unguarded port (her page through the tunnel is 8778, which signs people in)",
+    9222: "it is a browser's remote-debugging port",
+    9229: "it is Node's debugger",
+}
+
+
+def _loopback(host):
+    try:
+        return ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        return False
 CATCH_ALL = {"service": "http_status:404"}
 SETTINGS = ("cloudflare_account_id", "cloudflare_zone_id", "cloudflare_tunnel_id", "cloudflare_domain")
 
@@ -89,6 +103,8 @@ def _service(value):
         port = parts.port
     except ValueError:
         raise ValueError(f"'{value}' has an invalid port.") from None
+    if port in NEVER_PUBLISH and (host in LOCAL_NAMES or _loopback(host)):
+        raise ValueError(f"Port {port} on this PC is never put on the internet: {NEVER_PUBLISH[port]}.")
     return f"{parts.scheme}://{host if ':' not in host else '[' + host + ']'}" + (f":{port}" if port else "")
 
 
@@ -220,6 +236,12 @@ async def remove_subdomain(args, ctx):
     try:
         s, token = _settings(ctx)
         hostname = _hostname(args.get("name"), s["domain"])
+        own = {str((ctx.cfg or {}).get(k) or "").strip().lower().strip(".") for k in ("web_hostname", "status_hostname")}
+        if hostname in own - {""}:
+            # Her own pages: taking them down is done by hand in config.json,
+            # never by a tool call that something she read could have prompted.
+            return (f"Not removed: {hostname} is Nova's own page. To take it offline, the user "
+                    "clears it in config.json and removes it in Cloudflare.")
         async with Cloudflare(s, token) as cf:
             rules = await cf.ingress()
             kept = [r for r in rules if r.get("hostname") != hostname]

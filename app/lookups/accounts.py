@@ -112,7 +112,7 @@ async def report(text, ctx=None):
             return SETUP
         try:
             output = await run_runner(python, email)
-        except (asyncio.TimeoutError, TimeoutError):
+        except TimeoutError:
             return f"The holehe check took longer than {SECONDS} seconds and was stopped. Try again later."
         except OSError:
             return SETUP

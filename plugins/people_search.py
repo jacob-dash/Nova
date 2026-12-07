@@ -2,7 +2,7 @@
 import asyncio
 import json
 import re
-from datetime import datetime, timezone
+from datetime import datetime, UTC
 from urllib.parse import urlsplit, urlunsplit
 
 from app import toolkit, web
@@ -34,7 +34,7 @@ GUIDE = ("Use people_search_sources for IDCrawl, Registry Finder (gift registrie
 
 
 def envelope(**values):
-    return json.dumps({"retrieved_at": datetime.now(timezone.utc).isoformat(),
+    return json.dumps({"retrieved_at": datetime.now(UTC).isoformat(),
                        "untrusted_content": web.UNTRUSTED, "coverage_note": NOTICE,
                        **values}, ensure_ascii=False, indent=2)
 
