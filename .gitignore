@@ -39,3 +39,6 @@ config.*.json
 !config.example.json
 config.json.*
 *.stackdump
+
+# pip-generated launcher with a machine path inside; rig.py imports the module directly
+art/nova-fox/builddeps/bin/
