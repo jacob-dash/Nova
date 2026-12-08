@@ -35,7 +35,7 @@ from pathlib import Path
 from fastapi.responses import JSONResponse, Response, StreamingResponse
 
 from . import llm
-from .tools import NO_WINDOW, TOOLS
+from .tools import NO_WINDOW, OFFERED
 
 ROOT = Path(__file__).resolve().parent.parent
 DIR = ROOT / "data" / "cli"          # the CLI's working folder: prompt, MCP config, session note
@@ -893,7 +893,7 @@ async def mcp_response(body):
                 "description": t["function"]["description"],
                 "inputSchema": t["function"]["parameters"],
             }
-            for t in TOOLS
+            for t in OFFERED
         ]}))
     if method == "tools/call":
         async def stream():

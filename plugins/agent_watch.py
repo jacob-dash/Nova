@@ -337,7 +337,7 @@ def overview(threads: list[dict], hours: float = 24) -> dict:
         "mute_minutes": ("number", "Optional. Stop announcing agent news for this many minutes (news is kept and told after). 0 unmutes"),
     },
     approval="safe",
-    keywords=["agents", "agent", "coding agent", "t3", "threads", "builds"],
+    keywords=["agents", "agent", "coding agent", "t3", "threads", "builds", "jobs"],
     guide="You watch the user's T3 Code agents and speak up on your own when one finishes, fails "
     "or needs them. When they ask what their agents are up to, check coding_agents. When they ask "
     "you to stop announcing agents for a while, use mute_minutes.",

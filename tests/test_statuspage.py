@@ -67,15 +67,17 @@ class StatusPortTest(unittest.TestCase):
         self.local = TestClient(Scoped(served, 8777), base_url="http://127.0.0.1:8777")
 
     def test_serves_the_page_and_its_files(self):
-        for path in ("/", "/dashboard", "/dashboard.css", "/dashboard.js", "/tv.js"):
+        for path in ("/", "/dashboard", "/status/status.css", "/status/status.js", "/tv.js", "/status/icons/west.svg"):
             r = self.public.get(path)
             self.assertEqual(r.status_code, 200, path)
             self.assertIn("frame-ancestors 'none'", r.headers["content-security-policy"])
         self.assertIn("<title>Status</title>", self.public.get("/").text)
         html = self.public.get("/").text
-        self.assertRegex(html, r'href="dashboard\.css\?v=[0-9a-f]{10}"')
-        self.assertRegex(html, r'src="dashboard\.js\?v=[0-9a-f]{10}"')
-        self.assertEqual(self.public.get("/dashboard.css?v=abc").status_code, 200)
+        self.assertRegex(html, r'href="status/status\.css\?v=[0-9a-f]{10}"')
+        self.assertRegex(html, r'src="status/status\.js\?v=[0-9a-f]{10}"')
+        self.assertEqual(self.public.get("/status/status.css?v=abc").status_code, 200)
+        for private in ("/dashboard.js", "/dashboard.css", "/status/icons/nope.svg"):
+            self.assertEqual(self.public.get(private).status_code, 404, private)  # Nova's own dashboard stays hers
         self.assertRegex(html, r'href="status/logo\.svg\?v=[0-9a-f]{10}"')
         for path in ("/status/logo.svg", "/status/apple-touch-icon.png", "/status/site.webmanifest", "/favicon.ico"):
             self.assertEqual(self.public.get(path).status_code, 200, path)
@@ -124,19 +126,31 @@ class StatusPortTest(unittest.TestCase):
         text = json.dumps(out)
         for private in ("secret", "what is on the screen", "someone", "extra", "notes", "anything", "streak",
                         "tokens_today", "calls_today", "123456", "uptime_seconds", "repair", "r-1", "triage",
-                        "Thread Tracker", "Party chat", "Sphere auth", "VPN", "DoujinVault", "Orbi", "Hytale",
-                        "StreamWall"):
+                        "Thread Tracker", "Sphere auth", "VPN", "DoujinVault", "Hytale", "StreamWall"):
             self.assertNotIn(private, text)
-        self.assertEqual([a["id"] for a in out["apps"]], ["nova", "newsmap", "flights"])
-        nova, news, flights = out["apps"]
+        self.assertEqual([a["id"] for a in out["apps"]], ["nova", "newsmap", "flights", "partychat", "auth", "orbi"])
+        nova, news, flights = out["apps"][:3]
         self.assertEqual(nova, {"id": "nova", "name": "Nova", "status": "up", "latency_ms": 3, "detail": "Healthy",
-                                "metrics": {}})
+                                "icon": "status/icons/nova.png", "metrics": {}})
+        self.assertEqual(out["apps"][4]["name"], "Sign-in")      # the site's own name, not the registry's
         self.assertEqual(news["metrics"], {"events_24h": 5})
         self.assertEqual(news["detail"], statuspage.PROBLEM)
         self.assertEqual((flights["status"], flights["detail"], flights["metrics"]), ("unknown", "HTTP 503", {"http": 503}))
-        self.assertEqual(out["series"], {"newsmap": [[0, 1, 0, 0, 5.5, 9.0]]})
-        self.assertEqual(set(out), set(statuspage.TOP_KEYS) | {"apps", "series"})
+        self.assertEqual(out["series"], {"newsmap": [[0, 1, 0, 0, 5.5, 9.0]], "auth": [[0, 1, 0, 0]]})
+        self.assertEqual(out["groups"], [
+            {"id": "home", "name": "spherein.space", "members": ["auth"]},
+            {"id": "newsmap", "name": "NewsMap", "members": ["newsmap"]},
+            {"id": "nova", "name": "Nova", "members": ["nova"]},
+            {"id": "flights", "name": "Flights", "members": ["flights"]},
+            {"id": "games", "name": "Games", "members": ["orbi", "partychat"]}])
+        self.assertEqual(set(out), set(statuspage.TOP_KEYS) | {"apps", "groups", "series"})
         self.assertEqual({k: out[k] for k in statuspage.TOP_KEYS}, {k: snap[k] for k in statuspage.TOP_KEYS})
+
+    def test_a_service_in_no_group_gets_its_own_row(self):
+        snap = {"apps": [{"id": "vpn", "name": "VPN", "status": "down"}, {"id": "west", "name": "West", "status": "up"}]}
+        out = statuspage.clean(snap, frozenset({"vpn", "west"}))
+        self.assertEqual(out["groups"], [{"id": "media", "name": "Media", "members": ["west"]},
+                                         {"id": "vpn", "name": "VPN", "members": ["vpn"]}])
 
     def test_config_can_mark_a_service_public_or_private(self):
         ids = statuspage.public_ids({"services": [{"id": "vpn", "public": True}, {"id": "music", "public": False},
@@ -170,6 +184,19 @@ class StatusPortTest(unittest.TestCase):
     def test_other_ports_are_untouched(self):
         self.assertEqual(self.local.get("/api/status").json(), {"private": True})
         self.assertIn("url", self.local.get("/api/dashboard").json()["apps"][0])
+
+    def test_her_own_ports_serve_the_public_page_at_status(self):
+        r = self.local.get("/status")
+        self.assertEqual(r.status_code, 200)
+        self.assertIn("status/status.js?v=", r.text)
+        self.assertIn("frame-ancestors http://127.0.0.1:*", r.headers["content-security-policy"])
+        self.assertEqual(self.local.get("/status/status.css").status_code, 200)
+        api = self.local.get("/status/api")
+        self.assertNotIn("8777", api.text)               # the cleaned snapshot, not hers
+        self.assertIn("groups", api.json())
+        self.assertIn("url", self.local.get("/api/dashboard").json()["apps"][0])
+        self.assertEqual(self.public.get("/status/api").status_code, 200)
+        self.assertIn("frame-ancestors 'none'", self.public.get("/").headers["content-security-policy"])
 
     def test_off_without_a_hostname(self):
         off = statuspage.StatusPort({"status_port": PORT}, snapshot)

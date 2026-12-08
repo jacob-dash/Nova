@@ -312,6 +312,11 @@ Illustrations now use Claude's existing subscription and a local PNG renderer. T
 
 ## Add-on tools (`plugins/`)
 
+**Which tools she sees:** about 40 tools go out with every message; the rest she finds
+with `find_tools` and runs with `use_tool`, and related tools are folded into families
+(`cloudflare`, `reminders`, `lookup`, `game_bot`, ...). The gear's tool list shows which
+is which and how often each was used. See [how she picks tools](tools.md).
+
 **Interactive tools:** Nova can use a separate Playwright browser, operate named
 Windows accessibility controls, search indexed local documents and conversations,
 run saved read-only background plans, and discover/call configured MCP servers.

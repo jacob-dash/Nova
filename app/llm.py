@@ -23,7 +23,7 @@ from urllib.parse import urlsplit
 import httpx
 
 from . import models, toolkit
-from .tools import TOOL_NAMES, TOOLS
+from .tools import OFFERED, TOOL_NAMES   # OFFERED: the tools sent with a request (see tool_families.py)
 from .vision import image_blocks
 
 _http = httpx.AsyncClient(timeout=httpx.Timeout(None, connect=10))
@@ -212,7 +212,7 @@ CLAUDE_TOOLS = [
         "input_schema": t["function"]["parameters"],
         "eager_input_streaming": True,
     }
-    for t in TOOLS
+    for t in OFFERED
 ]
 # Refusal fallback: a declined request is re-run on a fallback model server-side.
 # Only these models accept the setting; Haiku, for one, rejects it.
@@ -478,7 +478,7 @@ class OllamaTurn:
 
     async def step(self, on_delta, allow_tools=True):
         text, calls = "", []
-        payload = _ollama_payload(self.cfg, self.spec, self.messages, True, TOOLS if allow_tools else None)
+        payload = _ollama_payload(self.cfg, self.spec, self.messages, True, OFFERED if allow_tools else None)
         async with _http.stream("POST", self.spec["base_url"] + "/api/chat", json=payload) as r:
             if r.status_code != 200:
                 body = (await r.aread()).decode("utf-8", "replace")
@@ -696,7 +696,7 @@ class OpenAITurn:
         allow_tools = allow_tools and self.acts
         payload = {"messages": self.messages}
         if allow_tools:
-            payload["tools"] = TOOLS
+            payload["tools"] = OFFERED
         text, parts, finish, usage = "", {}, None, None
         spoken = _Unspoken()
 

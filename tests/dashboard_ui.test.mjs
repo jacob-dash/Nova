@@ -4,7 +4,7 @@ import fs from 'node:fs';
 import vm from 'node:vm';
 
 class Element {
- constructor(tag){this.tagName=tag;this.children=[];this.textContent='';this.attrs={};this.hidden=false;this.clientWidth=900;this.clientHeight=300;this.style={setProperty(){}};}
+ constructor(tag){this.tagName=tag;this.children=[];this.textContent='';this.attrs={};this.hidden=false;this.clientWidth=900;this.clientHeight=300;this.style={setProperty(){}};const own=new Set();this.classList={toggle:(c,on)=>on?own.add(c):own.delete(c),contains:c=>own.has(c),add:c=>own.add(c),remove:c=>own.delete(c)};}
  append(...nodes){this.children.push(...nodes);}
  replaceChildren(...nodes){this.children=nodes;}
  setAttribute(k,v){this.attrs[k]=v;} addEventListener(){}
@@ -18,7 +18,8 @@ const text=n=>[n.textContent,...n.children.map(text)].join(' ');
 
 test('monitor shows five tiles, 24h health and response chart, live with no controls',async()=>{
  const elements=new Map(),requests=[];let fail=false;
- const document={title:'',addEventListener(){},getElementById(id){if(!elements.has(id))elements.set(id,new Element('div'));return elements.get(id);},createElement:t=>new Element(t),createElementNS:(_,t)=>new Element(t)};
+ const classes=new Set();
+ const document={title:'',documentElement:{classList:{toggle:(c,on)=>on?classes.add(c):classes.delete(c),contains:c=>classes.has(c)}},addEventListener(){},getElementById(id){if(!elements.has(id))elements.set(id,new Element('div'));return elements.get(id);},createElement:t=>new Element(t),createElementNS:(_,t)=>new Element(t)};
  const context=vm.createContext({document,window:{addEventListener(){},innerWidth:1920,innerHeight:1080},AbortSignal,Date,setInterval(){},setTimeout(){},clearTimeout(){},
   fetch:async(path,options)=>{requests.push({path,options});if(fail)throw Error('offline');return{ok:true,json:async()=>structuredClone(data)};}});
  vm.runInContext(fs.readFileSync(new URL('../web/dashboard.js',import.meta.url),'utf8'),context);

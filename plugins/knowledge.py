@@ -34,6 +34,6 @@ async def knowledge_manage(args, ctx):
 
 @toolkit.tool("knowledge_search", "Search indexed personal documents and conversation history; optional semantic search uses local Ollama embeddings only. Returns source paths and excerpts.",
     {"query": ("string", "What to find"), "semantic": ("boolean", "Include local semantic retrieval")},
-    required=["query"], approval="ask", keywords=["document", "recall"])
+    required=["query"], approval="ask", keywords=["document", "documents", "recall", "discussed", "source path"])
 async def knowledge_search(args, ctx):
     return json.dumps(await knowledge.search(ctx, args["query"], args.get("semantic", False)), ensure_ascii=False)

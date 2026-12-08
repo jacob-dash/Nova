@@ -54,9 +54,12 @@ def _source(ctx):
     return Path(folder) if folder else Path.home() / "Desktop" / "Infrastructure" / "Hytale-V" / "meridian" / "proxy" / "rust" / "src"
 
 
-def _games(ctx):
-    """The running proxies' control files as dicts with the folder added, newest first."""
-    folder = _control_dir(ctx)
+def _orbi_data(ctx):
+    folder = str(ctx.cfg.get("hytale_orbi_data") or os.environ.get("ORBI_DATA_DIR") or "").strip()
+    return Path(folder) if folder else Path.home() / "Desktop" / "Infrastructure" / "Hytale-V" / "meridian" / "orbi" / "data"
+
+
+def _read_games(folder):
     found = []
     with suppress(OSError):
         for file in folder.glob("*.json"):
@@ -70,6 +73,17 @@ def _games(ctx):
             found.append(game)
     found.sort(key=lambda g: g.get("started", 0), reverse=True)
     return found
+
+
+def _games(ctx):
+    """The running proxies' control files as dicts with the folder added. The owner's proxies
+    are Orbi's instances (each keeps its control folder in its own instance folder), so those
+    come first; then a proxy the Meridian launcher started, newest first."""
+    found = []
+    with suppress(OSError):
+        for control in sorted((_orbi_data(ctx) / "instances").glob("*/control")):
+            found += _read_games(control)
+    return found + _read_games(_control_dir(ctx))
 
 
 async def _talk(game, commands, wait):
@@ -113,7 +127,7 @@ async def ask(ctx, commands, wait=20):
             return game, answers
     if games:
         raise GameError("The Meridian proxy did not answer. It may have just closed.")
-    raise GameError(f"The Meridian proxy is not running (no control file in {_control_dir(ctx)}). The launcher starts it with the game.")
+    raise GameError("No Meridian proxy is running: none of Orbi's instances (orbi.spherein.space) is up. Start one there.")
 
 
 def _lines(answer):

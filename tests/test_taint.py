@@ -29,9 +29,6 @@ class ListsTest(unittest.TestCase):
         sys.path.append(str(ROOT / "plugins"))
         from app import tools   # loads the plugins itself
         names = {t["function"]["name"] for t in tools.TOOLS}
-        # mailspring.py and job_search.py import app.tools back, which cannot work when the
-        # test imports app.tools first; the live tool list (/api/tools) has these.
-        names |= {"check_email", "ask_email", "check_calendar", "job_search"}
         for group in (taint.SOURCES, taint.ACTING, set(taint.OUTBOUND)):
             self.assertEqual(sorted(set(group) - names), [])
         for name, keys in taint.OUTBOUND.items():

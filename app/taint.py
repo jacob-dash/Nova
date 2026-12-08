@@ -46,6 +46,8 @@ SOURCES = {
     "github_identity_links", "gravatar_profile", "discord_user_lookup", "steam_profile", "whois_lookup",
     "osint_catalog", "reverse_image_search", "lookup_company_registry", "inspect_file_metadata",
     "minecraft_zenith",
+    # app logs carry request lines and messages from whoever reached the app
+    "tail_log",
 }
 # A result carrying one of the untrusted-content notes (web.UNTRUSTED, the mail
 # note, "untrusted data") counts too, whichever tool gave it.

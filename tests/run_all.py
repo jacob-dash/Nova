@@ -58,6 +58,11 @@ def run(suite):
 
 
 def main():
+    # A failing suite's output can hold any character; printed to a pipe or a
+    # file under cp1252, one arrow used to crash the runner itself.
+    for stream in (sys.stdout, sys.stderr):
+        if hasattr(stream, "reconfigure"):
+            stream.reconfigure(errors="replace")
     args = sys.argv[1:]
     verbose = "-v" in args
     rust = "--no-rust" not in args

@@ -64,17 +64,12 @@ def _combined(args):
                              "stitched or single screenshot of everything")},
     approval="always", risk=_risk,
     keywords=["screenshot", "screenshots", "screen shot", "screen shots", "screencap", "screen capture"],
-    guide="When the user asks you to send, share, save or take screenshots of their "
-    "monitors, use send_screenshots: it saves one PNG per monitor and delivers the "
-    "files to them itself (as Discord attachments when they asked from Discord, on "
-    "your page otherwise). When they ask for one consolidated, combined or stitched "
-    "screenshot of all their monitors, or everything in a single picture, set "
-    "combined to true: that saves and delivers one PNG of all the monitors together "
-    "instead of one each. They are asked for their OK first because screens can show "
-    "private things, so do not ask again yourself. Afterwards say in a sentence that "
-    "the pictures are sent or on the page; never read out file names or paths, and "
-    "do not describe what is in them, since you have not seen them. look_at_screen "
-    "is for when you need to see the screen yourself.",
+    # The description already says what it does and when; this is only what it does not.
+    guide="send_screenshots delivers the files itself (Discord attachments when asked from "
+    "Discord) and asks the user's OK on its own, so do not ask again. 'One picture of "
+    "everything', 'stitched' or 'combined' means combined: true. Afterwards say in a "
+    "sentence that they are sent; never read out file names or paths, and do not describe "
+    "them, since you have not seen them.",
 )
 async def send_screenshots(args, ctx):
     try:

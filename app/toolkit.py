@@ -148,11 +148,171 @@ def tool(name, description, params=None, required=(), approval="always", keyword
                 },
             },
             handler=fn, approval=approval, source=_loading, risk=risk,
-            keywords=tuple(keywords), guide=guide.strip(),
+            keywords=tuple(keywords), guide=guide.strip(), hidden=False, family=None, members=None,
         )
         return fn
 
     return register
+
+
+# ---- families -----------------------------------------------------------------
+# A family is one tool the model sees in place of several related ones
+# (cloudflare: list, publish, remove, ...). It picks a member by its selector
+# arguments ("action", or "game" and "action"), and the call is then rewritten
+# into a call to that member with resolve() before anything else looks at it,
+# so the member's own approval level, risk check, validation and handler all
+# apply unchanged. The members stay registered but hidden: a call to one by its
+# own name (older conversations, routines, tests) still works.
+def family(name, description, members, selectors=("action",), selector_help=None, guide="", keywords=(), param_help=None):
+    """members maps a selector key ("list", or "minecraft:command" for two
+    selectors) to a member tool name, or to {"tool": name, "args": {fixed
+    arguments}, "rename": {family argument: member argument}}. Members that
+    are not loaded (a disabled plugin) are left out; with none left there is
+    no family. Returns the family's entry, or None."""
+    if name in _reserved or name in registry:
+        raise ValueError(f"there is already a tool called '{name}'")
+    resolved = {}
+    for key, spec in members.items():
+        spec = {"tool": spec} if isinstance(spec, str) else dict(spec)
+        spec.setdefault("args", {})
+        spec.setdefault("rename", {})
+        if spec["tool"] in registry and not registry[spec["tool"]].family:
+            resolved[str(key).lower()] = spec
+    if not resolved:
+        return None
+    selector_help = selector_help or {}
+    props, used_by, order = {}, {}, []
+    for key, spec in resolved.items():
+        member = registry[spec["tool"]].spec["function"]["parameters"]
+        back = {v: k for k, v in spec["rename"].items()}
+        for param, schema in member["properties"].items():
+            if param in spec["args"]:
+                continue   # fixed by the family
+            outer = back.get(param, param)
+            if outer in selectors:
+                raise ValueError(f"family '{name}': member argument '{param}' clashes with a selector; rename it")
+            if outer in props and props[outer]["type"] != schema["type"]:
+                raise ValueError(f"family '{name}': '{outer}' is a {props[outer]['type']} in one member and a "
+                                 f"{schema['type']} in another")
+            if outer not in props:
+                props[outer] = {"type": schema["type"], "description": schema["description"]}
+                order.append(outer)
+            used_by.setdefault(outer, []).append(key.split(":")[-1])
+    keys = list(resolved)
+    for outer, text in (param_help or {}).items():
+        if outer in props:
+            props[outer]["description"] = text
+            used_by[outer] = [k.split(":")[-1] for k in keys]   # said in the help itself
+    for outer in order:
+        users = sorted(set(used_by[outer]))
+        if len(users) < len(set(k.split(":")[-1] for k in keys)):
+            shown = ", ".join(users[:6]) + (f" and {len(users) - 6} more" if len(users) > 6 else "")
+            props[outer]["description"] = props[outer]["description"].rstrip() + f" (for {shown})"
+    choices = {}
+    for i, sel in enumerate(selectors):
+        values = []
+        for key in keys:
+            part = key.split(":")[i]
+            if part not in values:
+                values.append(part)
+        choices[sel] = values
+    selector_props = {
+        sel: {"type": "string", "description": selector_help.get(sel) or ("One of: " + ", ".join(choices[sel]))}
+        for sel in selectors
+    }
+    lines, by_tool = [], {}
+    for key, spec in resolved.items():   # actions that share a member share a line
+        by_tool.setdefault(spec["tool"], []).append(key.replace(":", " "))
+    for tool_name, keys_ in by_tool.items():
+        about = registry[tool_name].spec["function"]["description"]
+        first = re.split(r"(?<=[.!?])\s", about, maxsplit=1)[0].rstrip(".")
+        if len(selectors) == 1:
+            shown = ", ".join(keys_)
+        else:   # "game=minecraft action=stash", so the model sends each word in its own field
+            shown = ", ".join(" ".join(f"{s}={v}" for s, v in zip(selectors, k.split(" "))) for k in keys_)
+        lines.append(f"{shown}: {first[:160]}")
+    text = description.rstrip() + "\n" + "\n".join(lines)
+    entry = SimpleNamespace(
+        spec={
+            "type": "function",
+            "function": {
+                "name": name,
+                "description": text,
+                "parameters": {
+                    "type": "object",
+                    "properties": {**selector_props, **props},
+                    "required": list(selectors),
+                },
+            },
+        },
+        handler=None, approval=None, source="families", risk=None, keywords=tuple(keywords),
+        guide=guide.strip(), hidden=False, family=dict(selectors=tuple(selectors), members=resolved),
+        members=sorted({s["tool"] for s in resolved.values()}),
+    )
+    registry[name] = entry
+    for spec in resolved.values():
+        registry[spec["tool"]].hidden = name
+    if keywords:
+        _keywords.update(k.lower() for k in keywords)
+        _compile_mentions()
+    return entry
+
+
+class ResolveError(ValueError):
+    """A family call that names no member, or a use_tool call that names no tool."""
+
+
+def _loose_key(members, selectors, args):
+    """The one member key that a sloppy call still names: every selector's words
+    run together ("minecraft stash", "game=minecraft action=stash", "stash-order")
+    and matched against each key's parts. None when no key or more than one fits."""
+    words = []
+    for sel in selectors:
+        words += re.findall(r"[a-z0-9_]+", str(args.get(sel) or "").lower().replace(f"{sel}=", " "))
+    words = [w for w in words if w not in selectors]
+    if not words:
+        return None
+    fits = []
+    for key in members:
+        parts = key.split(":")
+        if len(parts) > 1 and not all(p in words for p in parts[:-1]) and not all(
+                str(args.get(s) or "").strip().lower() == p for s, p in zip(selectors[:-1], parts[:-1])):
+            continue
+        last = parts[-1]
+        if last in words or "_".join(words[-2:]) == last:
+            fits.append(key)
+    return fits[0] if len(fits) == 1 else None
+
+
+def resolve_family(name, args):
+    """(member name, member arguments) for a call to a family, else the call
+    unchanged. Raises ResolveError with a message for the model."""
+    entry = registry.get(name)
+    if not entry or not entry.family:
+        return name, args
+    args = dict(args) if isinstance(args, dict) else {}
+    selectors = entry.family["selectors"]
+    members = entry.family["members"]
+    key = ":".join(str(args.get(sel) or "").strip().lower() for sel in selectors)
+    spec = members.get(key)
+    if spec is None:
+        key = _loose_key(members, selectors, args) or key
+        spec = members.get(key)
+    if spec is None:
+        if len(selectors) == 1:
+            valid = ", ".join(members)
+        else:
+            valid = "; ".join(k.replace(":", " ") for k in members)
+        missing = [s for s in selectors if not str(args.get(s) or "").strip()]
+        lead = f"'{name}' needs {' and '.join(missing)}" if missing else f"'{name}' has no {' '.join(selectors)} '{key.replace(':', ' ')}'"
+        raise ResolveError(f"Invalid arguments: {lead}. Choose from: {valid}.")
+    out = {}
+    for key_, value in args.items():
+        if key_ in selectors:
+            continue
+        out[spec["rename"].get(key_, key_)] = value
+    out.update(spec["args"])
+    return spec["tool"], out
 
 
 def background(fn):
@@ -190,8 +350,14 @@ def load(folder: Path, reserved=(), disabled=()):
         del registry[name]
     for entry in registry.values():
         _keywords.update(k.lower() for k in entry.keywords)
-        if entry.guide:
-            guidance.append(entry.guide)
+    # guidance is filled by app/tools.py once it knows which tools she is
+    # offered directly: the guide of a tool she finds with find_tools comes
+    # back with it there instead of sitting in every prompt.
+    _compile_mentions()
+
+
+def _compile_mentions():
+    global _mention
     if _keywords:
         words = "|".join(re.escape(k) for k in sorted(_keywords, key=len, reverse=True))
         _mention = re.compile(rf"\b({words})\b", re.IGNORECASE)
@@ -205,6 +371,10 @@ def mentions(text: str) -> bool:
 def risk(name: str, args) -> str | None:
     """Why this call must have the user's OK first, or None when it need not.
     A check that fails counts as risky: better to ask than to guess."""
+    try:
+        name, args = resolve_family(name, args)
+    except ResolveError:
+        return None   # nothing runs: the call is answered with the reason
     entry = registry.get(name)
     if not entry or not entry.risk:
         return None
@@ -215,6 +385,7 @@ def risk(name: str, args) -> str | None:
 
 
 async def run(name: str, args: dict) -> str:
+    name, args = resolve_family(name, args)
     handler = registry[name].handler
     _pictures.clear()
     if inspect.iscoroutinefunction(handler):
