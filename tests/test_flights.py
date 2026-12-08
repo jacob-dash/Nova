@@ -147,7 +147,7 @@ class WatchTests(FlightsCase):
         self.assertEqual(self.requests, [])
 
     async def test_bad_arguments_are_refused_before_anything_is_sent(self):
-        for args, word in (({}, "Say what to change"), ({"origin": "Myrtle"}, "three-letter"),
+        for args, word in (({}, "Say what to change"), ({"origin": "Portland"}, "three-letter"),
                            ({"start": "April"}, "YYYY-MM-DD"), ({"start": "2027-04-01", "end": "2027-08-01"}, "at most 93 days"),
                            ({"start": "2027-04-10", "end": "2027-04-01"}, "end after it starts"),
                            ({"min_nights": 0}, "whole number"), ({"min_nights": 9, "max_nights": 3}, "cannot be more")):
