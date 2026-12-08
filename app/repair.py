@@ -240,7 +240,13 @@ def build_prompt(job, service, app, track, logs, opt, history=()) -> str:
     lines += [
         "",
         "Your job:",
-        "1. Investigate why the service is in this state and find the root cause, not only the symptom.",
+        "1. Investigate why the service is in this state and find the root cause, not only the symptom. Work in "
+        "this order and change nothing until the first three are done: read the whole error and the logs "
+        "around it; see the failure yourself (run the check, look at the process); find what changed since it "
+        "last worked (recent edits, restarts, updates, a full disk, an expired sign-in); then test one "
+        "explanation at a time with the smallest change that could prove it. Do not stack fixes. If three "
+        "attempts have not fixed it, your picture of the problem is wrong: stop, report 'not fixed' and say "
+        "what you ruled out instead of trying a fourth.",
         "2. Fix the root bug in its code or configuration, with the smallest change that does it. The fix must "
         "stop this fault from sending another repair job, not only clear it this time. If the fault cleared by "
         "itself (the service recovers on its own, for example a game server's restart followed by an automatic "
@@ -297,6 +303,7 @@ class Repairer:
         self.tasks = set()
         self._scanned = (0.0, None)
         self.state = {"paused": False, "paused_services": {}, "jobs": [], "events": []}
+        self.on_event = None       # the phone alerts (app/phone_alerts.py) hear every event too
         if self.opt["enabled"]:
             self.load()
 
@@ -389,6 +396,11 @@ class Repairer:
             "id": secrets.token_hex(4), "at": self.clock(), "kind": kind, "service": job["service"], "name": job["name"],
             "job": job["id"], "text": text, "summary": job.get("summary") or "", "told": False,
         })
+        if self.on_event:
+            try:
+                self.on_event(kind, job, text, job.get("summary") or "")
+            except Exception as e:   # a failed message must not cost the repair its bookkeeping
+                print(f"[service repair] phone alert failed: {type(e).__name__}: {e}")
 
     def close(self, job, outcome, summary=None):
         job.update(status="closed", outcome=outcome, closed=self.clock())

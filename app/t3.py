@@ -11,6 +11,7 @@ import re
 import secrets
 import sqlite3
 import subprocess
+import time
 import webbrowser
 from datetime import datetime, UTC
 from pathlib import Path
@@ -28,6 +29,43 @@ MODEL_MANIFEST = T3_HOME / "userdata" / "model-manifest.json"  # the app's list 
 MCP_TOKEN = Path(os.environ.get("LOCALAPPDATA", Path.home())) / "waifu" / "t3-mcp.key"
 FINISHED = {"completed", "interrupted", "failed", "cancelled", "rolled_back"}   # thread statuses with no work left
 NO_WINDOW = 0x08000000   # subprocess.CREATE_NO_WINDOW
+# Threads Nova started or messaged herself, so the agent watcher can send the
+# owner a follow-up on Discord when they finish (plugins/agent_watch.py).
+STARTED_FILE = Path(__file__).resolve().parent.parent / "data" / "nova-threads.json"
+STARTED_KEEP = 300
+
+
+def remember(thread_id: str, project: str = "", title: str = "", request: str = "", path: Path | None = None):
+    """Note a thread as one of Nova's own. Never raises: a lost note only costs a follow-up."""
+    path = path or STARTED_FILE
+    try:
+        try:
+            known = json.loads(path.read_text(encoding="utf-8"))
+            known = known if isinstance(known, dict) else {}
+        except (OSError, ValueError):
+            known = {}
+        entry = known.pop(thread_id, None) or {"started": datetime.now(UTC).timestamp()}
+        entry.update({k: v for k, v in (("project", project), ("title", title)) if v})
+        if request:
+            entry["request"] = " ".join(str(request).split())[:300]
+        entry["sent"] = datetime.now(UTC).timestamp()   # the latest turn Nova gave it
+        known[thread_id] = entry
+        for old in list(known)[:-STARTED_KEEP]:
+            del known[old]
+        path.parent.mkdir(parents=True, exist_ok=True)
+        scratch = path.with_suffix(".tmp")
+        scratch.write_text(json.dumps(known, indent=1), encoding="utf-8")
+        scratch.replace(path)
+    except Exception as e:
+        print(f"[t3] could not note thread {thread_id}: {type(e).__name__}: {e}")
+
+
+def remembered(path: Path | None = None) -> dict:
+    try:
+        known = json.loads((path or STARTED_FILE).read_text(encoding="utf-8"))
+        return known if isinstance(known, dict) else {}
+    except (OSError, ValueError):
+        return {}
 
 
 def _command():
@@ -172,18 +210,97 @@ async def list_threads(project: str) -> str:
     return "\n".join(f"{t['status']:<10} {t['title']}  (id {t['threadId']})" for t in threads[:15])
 
 
+# What all_threads last heard about each project, so that a project where nothing
+# happened is not asked again. Every `t3 thread list` starts a copy of the app's
+# runtime: 0.9 s of processor time and 240 MB while it runs (measured 2026-12-07),
+# and the agent watcher asked about all 32 projects every 30 s.
+_listed = {"seq": None, "all_at": 0.0, "answers": {}, "active_at": {}}
+RELIST_SECONDS = 90         # a project is asked again for this long after its last event
+RELIST_ALL_SECONDS = 600    # and every project this often, whatever the event log says
+LIST_AT_ONCE = 12           # how many copies of the CLI run side by side
+
+
+def _events_since(seq, db_path: Path | None = None):
+    """T3 Code writes every change to a thread as a numbered event. Returns
+    (the latest number, the folders of the projects with events after seq).
+    The folders are None when they cannot be told for sure (no earlier number,
+    an event that is not a thread's, a thread with no known project): the
+    caller then asks about every project, as it always did."""
+    db = sqlite3.connect(f"file:{(db_path or STATE_DB).as_posix()}?mode=ro", uri=True, timeout=5)
+    try:
+        latest = db.execute("SELECT MAX(sequence) FROM orchestration_events").fetchone()[0] or 0
+        if seq is None or latest < seq:
+            return latest, None
+        rows = db.execute(
+            "SELECT DISTINCT e.aggregate_kind, p.workspace_root FROM orchestration_events e "
+            "LEFT JOIN orchestration_v2_projection_threads t ON t.thread_id = e.stream_id "
+            "LEFT JOIN projection_projects p ON p.project_id = t.project_id "
+            "WHERE e.sequence > ? AND e.sequence <= ?", (seq, latest),
+        ).fetchall()
+    finally:
+        db.close()
+    if any(kind != "thread" or folder is None for kind, folder in rows):
+        return latest, None
+    return latest, {folder for _, folder in rows}
+
+
+def _has_work(answer: str) -> bool:
+    """Whether a project's listing shows a thread that is not at rest (or cannot be read)."""
+    try:
+        return any(t.get("status") not in FINISHED and t.get("status") != "idle" for t in json.loads(answer))
+    except (ValueError, TypeError, AttributeError):
+        return True
+
+
 async def all_threads(timeout: float = 30) -> tuple[list[dict], list[str]]:
     """Every top-level thread in every project, each with its project's title
     added as "project". One `t3 thread list` per project, run side by side
     (about two seconds for twenty projects). Returns (threads, problems): a
-    project that could not be listed is reported, never fatal."""
+    project that could not be listed is reported, never fatal.
+
+    A project is only asked again when its answer may have changed: it had an
+    event in the last RELIST_SECONDS, it has a thread at work, it failed last
+    time, or RELIST_ALL_SECONDS have passed. Otherwise its last answer is used."""
     known = await asyncio.to_thread(projects)
-    answers = await asyncio.gather(
-        *(_t3("thread", "list", "--project", p["path"], "--json", timeout=timeout) for p in known),
-        return_exceptions=True,
-    )
+    now = time.monotonic()
+    try:
+        latest, touched = await asyncio.to_thread(_events_since, _listed["seq"])
+    except Exception:   # the event log could not be read: ask about everything
+        latest, touched = None, None
+    answers, active_at = _listed["answers"], _listed["active_at"]
+    everything = touched is None or now - _listed["all_at"] >= RELIST_ALL_SECONDS
+    if not everything:
+        for folder in touched:
+            active_at[folder] = now
+    ask = [p for p in known if everything or p["path"] not in answers
+           or now - active_at.get(p["path"], -RELIST_SECONDS) < RELIST_SECONDS or _has_work(answers[p["path"]])]
+    # Some at a time: all 32 at once held 7.6 GB between them for a moment and
+    # filled the server's pool of worker threads.
+    room = asyncio.Semaphore(LIST_AT_ONCE)
+
+    async def one(project):
+        async with room:
+            return await _t3("thread", "list", "--project", project["path"], "--json", timeout=timeout)
+
+    heard = await asyncio.gather(*(one(p) for p in ask), return_exceptions=True)
+    for project, answer in zip(ask, heard):
+        if isinstance(answer, BaseException):
+            answers.pop(project["path"], None)   # asked again next time
+        else:
+            answers[project["path"]] = answer
+    failed = {p["path"]: a for p, a in zip(ask, heard) if isinstance(a, BaseException)}
+    for folder in set(answers) - {p["path"] for p in known}:   # a project that is gone
+        del answers[folder]
+        active_at.pop(folder, None)
+    # The number read before asking: an event during the asking counts as new next time.
+    _listed["seq"] = latest
+    if everything:
+        _listed["all_at"] = now
     threads, problems = [], []
-    for project, answer in zip(known, answers):
+    for project in known:
+        answer = failed.get(project["path"]) or answers.get(project["path"])
+        if answer is None:   # dropped by a call that ran alongside this one
+            continue
         if isinstance(answer, BaseException):
             problems.append(f"{project['title']}: {str(answer)[:160]}")
             continue
@@ -218,7 +335,8 @@ async def start_job(project: str, message: str, cfg: dict, *, title: str = "",
 
     A `model` (with its `provider`) pins the thread to that model; without one the
     project's default model is used, or the configured one when it has none."""
-    command = ["thread", "start", _project_path(project), "-", "--json"]
+    folder = _project_path(project)
+    command = ["thread", "start", folder, "-", "--json"]
     if model:
         command += ["--provider", provider or cfg["t3_provider"], "--model", model]
     if title:
@@ -238,6 +356,7 @@ async def start_job(project: str, message: str, cfg: dict, *, title: str = "",
     thread = thread.get("thread", thread)
     if not thread.get("threadId"):
         raise RuntimeError("T3 Code did not return a thread id; check its thread list before starting again.")
+    remember(thread["threadId"], project=Path(folder).name, title=title or thread.get("title") or "", request=message)
     return thread
 
 
@@ -325,6 +444,7 @@ async def start_thread(project: str, message: str, cfg: dict, model: str = "") -
 
 async def send_to_thread(thread: str, message: str) -> str:
     await _t3("thread", "send", _thread_id(thread), "-", stdin=message)
+    remember(_thread_id(thread), request=message)
     return "Sent. The agent will pick it up as its next turn."
 
 

@@ -316,10 +316,13 @@ class GateTest(unittest.TestCase):
         self.addCleanup(lambda: os.environ.pop("SPHERE_AUTH_KEY_FILE") if old is None
                         else os.environ.__setitem__("SPHERE_AUTH_KEY_FILE", old))
 
-        def mint(host=HOST, sub=OWNER, exp=60, k=key):
+        def mint(host=HOST, sub=OWNER, exp=60, k=key, amr=("hwk",)):
             b64 = lambda b: base64.urlsafe_b64encode(b).rstrip(b"=").decode()
-            body = b64(json.dumps({"sub": str(sub), "login": "x", "host": host, "amr": ["hwk"],
-                                   "iat": int(time.time()), "exp": int(time.time()) + exp}).encode())
+            payload = {"sub": str(sub), "login": "x", "host": host,
+                       "iat": int(time.time()), "exp": int(time.time()) + exp}
+            if amr is not None:
+                payload["amr"] = amr if isinstance(amr, str) else list(amr)
+            body = b64(json.dumps(payload).encode())
             return f"v1.{body}." + b64(hmac.new(k, f"v1.{body}".encode(), hashlib.sha256).digest())
 
         c = self.tunnel()
@@ -331,9 +334,16 @@ class GateTest(unittest.TestCase):
         with c.websocket_connect("/ws", headers={"host": HOST, "origin": f"https://{HOST}",
                                                  "x-sphere-auth": mint()}) as ws:
             self.assertEqual(ws.receive_json(), {"hello": True})
+        for good in (mint(amr=["device"]), mint(amr=["github"]), mint(amr=["enroll"])):
+            self.assertEqual(c.get("/api/status", headers={"x-sphere-auth": good}).status_code, 200, good)
         for bad in (mint(host="other.example.com"), mint(sub=999), mint(exp=-5),
-                    mint(k=os.urandom(32)), mint()[:-2] + "AA", "made-up"):
+                    mint(k=os.urandom(32)), mint()[:-2] + "AA", "made-up",
+                    mint(amr=["guest"]), mint(amr=["device", "guest"]), mint(amr=None), mint(amr="hwk"),
+                    mint(exp=365 * 86400)):
             self.assertEqual(c.get("/api/status", headers={"x-sphere-auth": bad}).status_code, 401, bad)
+        # Host header is not trusted: an assertion for another site fails even with a matching Host.
+        self.assertEqual(c.get("/api/status", headers={"host": "other.example.com",
+                                                       "x-sphere-auth": mint(host="other.example.com")}).status_code, 403)
         with self.assertRaises(Exception):
             with c.websocket_connect("/ws", headers={"host": HOST, "origin": f"https://{HOST}",
                                                      "x-sphere-auth": mint(host="other.example.com")}):
@@ -341,6 +351,29 @@ class GateTest(unittest.TestCase):
         self.assertEqual(c.post("/mcp", headers={"x-sphere-auth": mint()}).status_code, 404)   # still never
         (self.dir / "shared.key").unlink()                              # no key: the header means nothing
         self.assertEqual(c.get("/api/status", headers={"x-sphere-auth": mint()}).status_code, 401)
+
+    def test_the_sphere_gateway_v2_ed25519(self):
+        from cryptography.hazmat.primitives import serialization
+        from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+        priv = Ed25519PrivateKey.generate()
+        pem = priv.public_key().public_bytes(serialization.Encoding.PEM, serialization.PublicFormat.SubjectPublicKeyInfo)
+        (self.dir / "signing.pub").write_bytes(pem)
+        for name, value in (("SPHERE_AUTH_PUBLIC_KEY_FILE", str(self.dir / "signing.pub")),
+                            ("SPHERE_AUTH_KEY_FILE", str(self.dir / "missing.key"))):
+            old = os.environ.get(name)
+            os.environ[name] = value
+            self.addCleanup(lambda n=name, o=old: os.environ.pop(n, None) if o is None else os.environ.__setitem__(n, o))
+
+        def mint(amr=("device",), signer=priv):
+            b64 = lambda b: base64.urlsafe_b64encode(b).rstrip(b"=").decode()
+            body = b64(json.dumps({"sub": str(OWNER), "login": "x", "host": HOST, "amr": list(amr),
+                                   "iat": int(time.time()), "exp": int(time.time()) + 60}).encode())
+            return f"v2.{body}." + b64(signer.sign(f"v2.{body}".encode()))
+
+        c = self.tunnel()
+        self.assertEqual(c.get("/api/status", headers={"x-sphere-auth": mint()}).status_code, 200)
+        self.assertEqual(c.get("/api/status", headers={"x-sphere-auth": mint(amr=["guest"])}).status_code, 401)
+        self.assertEqual(c.get("/api/status", headers={"x-sphere-auth": mint(signer=Ed25519PrivateKey.generate())}).status_code, 401)
 
     def test_off_without_a_hostname(self):
         gate = weblogin.Gate({}, self.dir)

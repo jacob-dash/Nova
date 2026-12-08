@@ -33,3 +33,9 @@ venv/
 .idea/
 Thumbs.db
 desktop.ini
+
+# Local config backups (hold the same secrets as config.json) and crash dumps
+config.*.json
+!config.example.json
+config.json.*
+*.stackdump

@@ -85,54 +85,66 @@ class StatusPortTest(unittest.TestCase):
         r = self.public.get("/api/dashboard")
         self.assertEqual(r.status_code, 200)
         app = r.json()["apps"][0]
-        for key in ("url", "checked", "pids", "ports"):
+        for key in ("url", "checked", "pids", "ports", "repair"):
             self.assertNotIn(key, app)
-        self.assertNotIn("thread", app["repair"]["job"])
-        self.assertNotIn("summary", app["repair"]["last"])
-        self.assertEqual(app["repair"]["last"]["outcome"], "fixed")
+        for private in ("r-1", "r-0", "thread", "summary", "fixed"):
+            self.assertNotIn(private, r.text)
         self.assertEqual(r.json()["series"], SNAPSHOT["series"])
         self.assertNotIn("8777", r.text)
         self.assertIn("url", SNAPSHOT["apps"][0])  # the original is left alone
 
-    def test_only_what_the_page_draws_goes_out(self):
+    def test_only_public_services_and_their_health_go_out(self):
         snap = {
             "time": 2.0, "interval": 5, "bucket_seconds": 300, "window_seconds": 86400, "secret_top": 1,
             "repair": {"enabled": True, "paused": False, "open": 0, "max_jobs": 2, "notes": "x"},
-            "series": {"streamwall": [[0, 1, 0, 0, 5.5, 9.0, "extra"], "junk"]},
+            "series": {"newsmap": [[0, 1, 0, 0, 5.5, 9.0, "extra"], "junk"], "streamwall": [[0, 1, 0, 0]],
+                       "thread-tracker": [[0, 1, 0, 0]], "auth": [[0, 1, 0, 0]]},
             "apps": [
                 {"id": "streamwall", "name": "StreamWall", "status": "up", "latency_ms": 7, "detail": "Responding",
-                 "error": r"OSError: C:\Users\someone\x", "fault": "unconfigured",
-                 "metrics": {"live": 7, "capacity": 8, "filled": 8, "topics": 1, "secret": 3},
-                 "data": {"auto": True, "slots": [{"title": "what is on the screen"}], "layout": "grid"}},
-                {"id": "marketwall", "name": "MarketWall", "status": "up", "latency_ms": 7, "detail": "Responding",
-                 "metrics": {"priced": 9, "tracked": 9}, "data": {"watchlist": [{"symbol": "SPY"}], "sectors": []}},
+                 "metrics": {"live": 7}, "data": {"slots": [{"title": "what is on the screen"}]}},
+                {"id": "nova", "name": "Nova", "status": "up", "latency_ms": 3, "detail": "Healthy",
+                 "metrics": {"calls_today": 41, "tokens_today": 123456, "uptime_seconds": 99}},
                 {"id": "newsmap", "name": "NewsMap", "status": "degraded", "latency_ms": 7,
                  "detail": r"feed failed reading C:\Users\someone\NewsMap\data",
                  "metrics": {"events_24h": 5}, "data": {"triage": "claude", "categories": [{"label": "x"}]},
                  "repair": {"fault": "unhealthy", "streak": 3, "hold": "watching, 3 of 6 checks",
-                            "job": {"id": "r-1", "status": "working", "thread": "t", "service": "newsmap"},
-                            "last": None}},
-                {"id": "custom", "name": "Custom", "status": "weird", "detail": "HTTP 503",
+                            "job": {"id": "r-1", "status": "working", "thread": "t", "service": "newsmap"}}},
+                {"id": "flights", "name": "Flights", "status": "weird", "detail": "HTTP 503",
                  "metrics": {"http": 503}, "data": {"anything": 1}},
+                {"id": "thread-tracker", "name": "Thread Tracker", "status": "up", "metrics": {"http": 200}},
+                {"id": "partychat", "name": "Party chat", "status": "up"},
+                {"id": "auth", "name": "Sphere auth", "status": "up"},
+                {"id": "vpn", "name": "VPN", "status": "up"},
+                {"id": "doujinvault", "name": "DoujinVault", "status": "up"},
+                {"id": "orbi", "name": "Orbi", "status": "up"},
+                {"id": "hytale", "name": "Hytale", "status": "down"},
             ],
         }
         out = statuspage.clean(snap)
         text = json.dumps(out)
-        for private in ("secret", "what is on the screen", "SPY", "watchlist", "categories", "someone",
-                        "OSError", "unconfigured", "layout", "extra", "notes", '"t"', "anything", "streak"):
+        for private in ("secret", "what is on the screen", "someone", "extra", "notes", "anything", "streak",
+                        "tokens_today", "calls_today", "123456", "uptime_seconds", "repair", "r-1", "triage",
+                        "Thread Tracker", "Party chat", "Sphere auth", "VPN", "DoujinVault", "Orbi", "Hytale",
+                        "StreamWall"):
             self.assertNotIn(private, text)
-        stream, market, news, custom = out["apps"]
-        self.assertEqual(stream["metrics"], {"live": 7, "capacity": 8, "filled": 8, "topics": 1})
-        self.assertEqual(stream["data"], {"auto": True})
-        self.assertEqual(market["data"], {})
-        self.assertEqual(news["data"], {"triage": "claude"})
+        self.assertEqual([a["id"] for a in out["apps"]], ["nova", "newsmap", "flights"])
+        nova, news, flights = out["apps"]
+        self.assertEqual(nova, {"id": "nova", "name": "Nova", "status": "up", "latency_ms": 3, "detail": "Healthy",
+                                "metrics": {}})
+        self.assertEqual(news["metrics"], {"events_24h": 5})
         self.assertEqual(news["detail"], statuspage.PROBLEM)
-        self.assertEqual(news["repair"], {"fault": "unhealthy", "hold": "watching, 3 of 6 checks",
-                                          "job": {"id": "r-1", "status": "working"}, "last": None})
-        self.assertEqual((custom["status"], custom["detail"]), ("unknown", "HTTP 503"))
-        self.assertEqual(out["series"], {"streamwall": [[0, 1, 0, 0, 5.5, 9.0]]})
-        self.assertEqual(out["repair"], {"enabled": True, "paused": False, "open": 0, "max_jobs": 2})
+        self.assertEqual((flights["status"], flights["detail"], flights["metrics"]), ("unknown", "HTTP 503", {"http": 503}))
+        self.assertEqual(out["series"], {"newsmap": [[0, 1, 0, 0, 5.5, 9.0]]})
+        self.assertEqual(set(out), set(statuspage.TOP_KEYS) | {"apps", "series"})
         self.assertEqual({k: out[k] for k in statuspage.TOP_KEYS}, {k: snap[k] for k in statuspage.TOP_KEYS})
+
+    def test_config_can_mark_a_service_public_or_private(self):
+        ids = statuspage.public_ids({"services": [{"id": "vpn", "public": True}, {"id": "music", "public": False},
+                                                  {"id": "west", "public": "yes"}, "junk"]})
+        self.assertIn("vpn", ids)
+        self.assertNotIn("music", ids)
+        self.assertIn("west", ids)          # only a real true/false changes anything
+        self.assertEqual(statuspage.public_ids({}), statuspage.PUBLIC)
 
     def test_headers_keep_files_fresh_and_out_of_search(self):
         for path in ("/", "/dashboard.js", "/api/dashboard"):

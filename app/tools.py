@@ -270,11 +270,15 @@ TOOLS = [
         "Read a page on the internet yourself and get its text back: an article, "
         "documentation, a GitHub repository (its description, file list and "
         "README), or a file on GitHub. Use when the user gives you a link or asks "
-        "what is on a page. This does not show the page to the user; 'open' does "
-        "that. A long page comes in parts, and the result says how to read on.",
+        "what is on a page. PDF and Word files on the web are read as text too, "
+        "and a page that builds itself in the browser is rendered first. This "
+        "does not show the page to the user; 'open' does that. A long page comes "
+        "in parts, and the result says how to read on.",
         {
             "url": ("string", "The full address of the page, such as https://github.com/owner/repo"),
             "start": ("integer", "Optional. Character to start from, to read on in a long page. Leave out to start at the top"),
+            "links": ("boolean", "Optional. true to get the page as Markdown with the addresses its links point to, "
+                                 "for when you need to follow one. Costs more room, so leave out otherwise"),
         },
         ["url"],
     ),
@@ -716,7 +720,7 @@ async def run_tool(name: str, args: dict, memory, cfg) -> str:
         if name == "web_search":
             return await web.search(args["query"])
         if name == "read_web_page":
-            return await web.read_page(args["url"], args.get("start"))
+            return await web.read_page(args["url"], args.get("start"), args.get("links"))
         if name == "usage_report":
             return _usage_report(memory.usage_totals(), cfg)
         if name == "remember":

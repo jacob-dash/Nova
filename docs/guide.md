@@ -189,6 +189,33 @@ agents for an hour" to mute her (the news is kept). What she saw lives in
 `"agent_watch_seconds"` changes how often she looks (default 30). It only reads
 T3 Code through its `t3` command-line tool and never sends anything to a thread.
 
+**Written follow-ups on Discord.** Threads Nova started or messaged herself are
+noted in `data/nova-threads.json`. When one finishes, fails or starts waiting on
+you, a follow-up goes to your Discord DM right away, whether or not you are at
+the desk. It covers what was asked, how long it took, the agent's own report
+and the link. Reply to that post and Nova sees it quoted, thread id included,
+so "tell it to also add tests" reaches the right agent. `"discord_followups"`:
+`"nova"` (default), `"all"` for every thread, or `false`.
+
+## Phone alerts
+
+The App Monitor's bad news goes to your Discord DM (`app/phone_alerts.py`): a
+service broken for a minute gets one message, and another when it is back up,
+with how long it was out. Three or more going down at once are one message,
+since that is the PC, network, tunnel or gateway rather than each app. Repair
+jobs are reported too (started, repaired, failed). Settings under
+`"phone_alerts"`: `after_seconds` (60), `skip` (service ids never alerted on;
+a service can also say `"alert": false`), `quiet_hours` (`"00:30-08:00"`: held
+and sent as one digest after, except `critical` ids), `max_per_hour` (a
+flapping service is muted for an hour after this many), `repairs`, and
+`heartbeat_url`, an https URL pinged every minute for an outside watcher such
+as healthchecks.io that alerts you when the pings stop, the one failure this
+PC cannot report itself. Messages carry service names and states only.
+
+Anything in Nova can send you a DM the same way: `app/discord_outbox.post(text)`
+leaves a file in `data/discord/outbox/` that the Discord bridge posts and
+deletes.
+
 **On her page, and on your phone:** the terminal button beside the gear opens the
 **T3 Code jobs** sheet, made for the phone where T3 Code itself is not at hand.
 The button carries the number of jobs under way and turns pink when one is
@@ -377,6 +404,14 @@ file there when she starts; nothing in `app/` changes. They come with:
 | `publish_subdomain`, `remove_subdomain`, `list_subdomains` | `cloudflare_sites.py` | Put a site running on this PC online at `name.<your domain>` through the Cloudflare Tunnel (a tunnel rule plus a proxied CNAME), take one down, or list what is published and whether the tunnel is connected. Only local or home-network addresses can be published, and only records that point at the tunnel are ever changed or removed | publishing always; removing unless auto-approve is on; listing never |
 | `list_zone_settings`, `set_zone_setting` | `cloudflare_sites.py` | "Make my domain HTTPS only." Reads or changes the Cloudflare HTTPS settings of the whole domain: `always_use_https`, `automatic_https_rewrites`, `opportunistic_encryption`, `tls_1_3`, `min_tls_version`, `ssl` and `hsts`. A change reports the value before and after. HSTS defaults to 30 days without subdomains and is never preloaded | listing never; changing unless auto-approve is on; **turning HSTS on, changing the SSL mode or weakening HTTPS always asks** |
 | `list_dns_records` | `cloudflare_sites.py` | The domain's DNS records at Cloudflare (type, name, target, proxied or not), or those of one hostname. Read-only | no |
+| `crawl_site` | `site_reader.py` | "Read the httpx docs and tell me how timeouts work." `map` lists a site's addresses (sitemap plus first-page links), `crawl` reads up to 60 pages under the folder it starts in and saves them as Markdown in `data/web_crawls` (newest 20 kept), `search` and `read` work on a saved crawl. Obeys robots.txt, a few pages at a time, 90 seconds at most. Public addresses only | unless auto-approve is on |
+| `extract_web_data` | `site_reader.py` | "Get the price and release date from these three pages." Up to five pages are fetched and the chat model fills in the values you name as JSON, with null where the page does not say. Costs one chat-model call per page (up to 24,000 characters of page each) | unless auto-approve is on |
+| `dev_method` | `agent_skills.py` | "Do it properly", "plan it first", "find the root cause". Starts a T3 Code agent that follows the `superpowers` skill: `build` (short plan, test-first, evidence, a review of its own diff), `plan` (design and plan, then it stops for you) or `debug` (root cause before any fix). The skill is a one-file router to the Superpowers library in `~/.claude/superpowers` (MIT; update with `git pull`), so nothing loads into other sessions | unless auto-approve is on |
+
+`read_web_page` also reads PDF and Word files on the web, renders a page in a
+short-lived headless Chromium when the plain page comes back empty (every
+request it makes is checked to be public; pictures, video and fonts are not
+fetched), and with `links: true` returns Markdown that keeps link addresses.
 
 ### Flights (`flights.py`)
 

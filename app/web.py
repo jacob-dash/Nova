@@ -24,7 +24,7 @@ import httpx
 
 MAX_BYTES = 2_000_000     # downloaded per page; the rest is dropped
 PAGE_CHARS = 6000         # readable text returned per call
-TOTAL_SECONDS = 25        # one read_web_page call, redirects included
+TOTAL_SECONDS = 45        # one read_web_page call: redirects, and a browser when the page needs one
 SEARCH_SECONDS = 30
 MAX_REDIRECTS = 5
 MAX_RESULTS = 6
@@ -192,6 +192,36 @@ async def _get_as(url, agent, accept):
                 body = await read_limited(r, MAX_BYTES)
                 return r.status_code, kind, _decode(body, r.charset_encoding), str(r.url)
     raise WebError("That address redirected too many times.")
+
+
+async def get_bytes(url: str, limit: int = MAX_BYTES, *, text_only: bool = False):
+    """(status, content type, body, charset, final url) with the body as the
+    bytes sent, for PDF and Word files, sitemaps and whole pages
+    (app/site_reader.py). Redirects are followed here so every hop is checked.
+    text_only leaves the body of anything that is not text undownloaded."""
+    for agent in (HEADERS["User-Agent"], PLAIN_AGENT):
+        async with public_client(
+            headers=dict(HEADERS, **{"User-Agent": agent}), follow_redirects=False,
+            timeout=httpx.Timeout(15, connect=8),
+        ) as client:
+            address = url
+            for _ in range(MAX_REDIRECTS + 1):
+                await _check_public(address)
+                async with client.stream("GET", address) as r:
+                    if r.status_code in (301, 302, 303, 307, 308) and r.headers.get("location"):
+                        address = str(r.url.join(r.headers["location"]))
+                        continue
+                    kind = r.headers.get("content-type", "").split(";")[0].strip().lower()
+                    if text_only and r.status_code < 400 and kind and not kind.startswith(TEXT_TYPES):
+                        found = r.status_code, kind, b"", None, str(r.url)
+                    else:
+                        found = r.status_code, kind, await read_limited(r, limit), r.charset_encoding, str(r.url)
+                    break
+            else:
+                raise WebError("That address redirected too many times.")
+        if found[0] != 403:
+            break
+    return found
 
 
 def _decode(body: bytes, charset) -> str:
@@ -382,12 +412,14 @@ def _part(text: str, start: int):
     return text[start:end], f"[Characters {start:,} to {end:,} of {total:,}.{more}]"
 
 
-async def _read(url: str, start: int) -> str:
+async def _read(url: str, start: int, links: bool = False) -> str:
+    from . import site_reader  # it imports this module
+
     url = url.strip().strip("<>\"'")
     if not re.match(r"^[a-z][a-z0-9+.-]*://", url, re.I):
         url = "https://" + url
     await _check_public(url)
-    found = None
+    found, how = None, ""
     try:
         found = await _github(url)
     except (ValueError, httpx.HTTPError):
@@ -398,30 +430,44 @@ async def _read(url: str, start: int) -> str:
         status, kind, body, final = await _get(url)
         if status >= 400:
             raise WebError(f"The site answered with error {status}, so there is nothing to read at {final}.")
-        if kind and not kind.startswith(TEXT_TYPES):
+        document = site_reader.document_kind(kind, final)
+        if document:
+            title, text, final = await site_reader.read_document(final, document)
+            how = f"a {document.upper()} file, read as text"
+        elif kind and not kind.startswith(TEXT_TYPES):
             raise WebError(f"{final} is a file of type {kind}, not a page of text, so I cannot read it.")
-        if "html" in kind or re.match(r"\s*<(!doctype|html)", body[:200], re.I):
-            title, text = html_to_text(body)
+        elif "html" in kind or re.match(r"\s*<(!doctype|html)", body[:200], re.I):
+            title, text = (await asyncio.to_thread(site_reader.to_markdown, body, final))[:2] if links else html_to_text(body)
+            if len(text) < 80:
+                # The page builds itself in the browser: let one run its scripts.
+                try:
+                    body, final = await site_reader.render(final)
+                except WebError as e:
+                    raise WebError(f"{final} has almost no readable text, and rendering it in a browser "
+                                   f"did not work: {e}") from None
+                title, text = (await asyncio.to_thread(site_reader.to_markdown, body, final))[:2] if links else html_to_text(body)
+                how = "rendered in a browser, since the plain page was empty"
         else:
             title, text = "", _tidy(body)
-        if len(text) < 80:
+        if len(text) < 80 and not document:
             raise WebError(
-                f"{final} has almost no readable text. It probably builds itself in the "
-                "browser or wants a login, which this tool cannot do."
+                f"{final} has almost no readable text, even after rendering it in a browser. "
+                "It probably wants a login, which this tool cannot do."
             )
     piece, where = _part(text, start)
-    head = [f"[Web page: {final}]"] + ([f"[Title: {title}]"] if title else []) + [where, UNTRUSTED]
+    head = [f"[Web page: {final}]"] + ([f"[Title: {title}]"] if title else [])
+    head += ([f"[How it was read: {how}.]"] if how else []) + [where, UNTRUSTED]
     return "\n".join(head) + "\n\n" + piece
 
 
-async def read_page(url: str, start=0) -> str:
+async def read_page(url: str, start=0, links=False) -> str:
     try:
         start = int(start or 0)
     except (TypeError, ValueError):
         start = 0
     try:
         async with asyncio.timeout(TOTAL_SECONDS):
-            return await _read(str(url), start)
+            return await _read(str(url), start, links is True or str(links).lower() == "true")
     except WebError as e:
         return str(e)
     except TimeoutError:

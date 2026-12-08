@@ -2,7 +2,8 @@
 import io
 import wave
 
-import numpy as np
+# numpy is imported by the two functions that measure sound, not here: the server imports
+# this module at start, and numpy is 12 MB that a Nova nobody speaks to never needs.
 
 
 def delivery(samples, rate=16000):
@@ -10,6 +11,8 @@ def delivery(samples, rate=16000):
 
     Absolute loudness is deliberately omitted: phone AGC and distance change it.
     """
+    import numpy as np
+
     pitches = []
     for at in range(0, len(samples) - 640 + 1, 320):
         frame = np.asarray(samples[at:at + 640], dtype=np.float64)
@@ -30,6 +33,8 @@ def delivery(samples, rate=16000):
 
 
 def wav_delivery(audio):
+    import numpy as np
+
     try:
         with wave.open(io.BytesIO(audio), "rb") as wav:
             if (wav.getframerate(), wav.getnchannels(), wav.getsampwidth()) != (16000, 1, 2):

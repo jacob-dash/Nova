@@ -77,7 +77,7 @@ test('results Nova queued over Discord are posted from the outbox in order, then
   vm.runInContext(between('  // ---- Sherlock lookups she was asked for over Discord.', '  // Pictures the owner shared that outlived') +
     '\nglobalThis.handOver = handOverSherlock;', runtime);
   try {
-    assert.deepEqual(timers, [['handOverSherlock', 5000]]);
+    assert.deepEqual(timers, [['handOverSherlock', 5000], ['handOverMessages', 5000]]);
     await runtime.handOver();                   // not signed in: nothing posted, nothing lost
     assert.equal(fs.readdirSync(outbox).length, 3);
     channel = { send: async (text) => sent.push(text) };
@@ -88,6 +88,40 @@ test('results Nova queued over Discord are posted from the outbox in order, then
     write(12, 'Sherlock lookup #12 finished.');
     await runtime.handOver();                   // could not post: kept for the next look
     assert.ok(fs.existsSync(path.join(outbox, 'job-12.json')));
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('messages Nova left for the DM (phone alerts, agent follow-ups) post in number order, then clear', async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'nova-outbox-'));
+  const outbox = path.join(root, 'data', 'discord', 'outbox');
+  fs.mkdirSync(outbox, { recursive: true });
+  const write = (n, text) => fs.writeFileSync(path.join(outbox, `msg-${n}.json`), JSON.stringify({ text, kind: 'alert' }));
+  write('1796631787318002', 'second');
+  write('1796631787318001', 'first');
+  write('999', 'oldest');
+  fs.writeFileSync(path.join(outbox, 'msg-5.tmp'), '{"half');
+  const sent = [];
+  let channel = null;
+  const runtime = vm.createContext({
+    ROOT: root, fs, path, test: false, helper: null, log() {}, ring() {}, BigInt,
+    setInterval() {}, ownerChannel: async () => channel,
+    post: async (where, text) => { await where.send(text); },
+  });
+  vm.runInContext(between('  // ---- Messages Nova left for the owner', '  // Pictures the owner shared that outlived') +
+    '\nglobalThis.handOver = handOverMessages;', runtime);
+  try {
+    await runtime.handOver();                   // not signed in: nothing lost
+    assert.equal(fs.readdirSync(outbox).length, 4);
+    channel = { send: async (text) => sent.push(text) };
+    await runtime.handOver();
+    assert.deepEqual(sent, ['oldest', 'first', 'second']);
+    assert.deepEqual(fs.readdirSync(outbox), ['msg-5.tmp']);
+    channel = { send: async () => { throw new Error('Discord is down'); } };
+    write('7', 'later');
+    await runtime.handOver();
+    assert.ok(fs.existsSync(path.join(outbox, 'msg-7.json')));
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
   }

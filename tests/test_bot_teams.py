@@ -26,6 +26,9 @@ class TeamTests(unittest.IsolatedAsyncioTestCase):
         self.paths = patch.object(t3, "_project_path", side_effect=lambda p: str(Path(self.temp.name) / p))
         self.paths.start()
         self.addCleanup(self.paths.stop)
+        ledger = patch.object(t3, "STARTED_FILE", Path(self.temp.name) / "nova-threads.json")   # never the real one
+        ledger.start()
+        self.addCleanup(ledger.stop)
 
     def create(self, jobs=None, limit=3):
         return self.db.create("Feature", "repo", "Build feature, preserve existing edits", jobs or plan(), limit, None)

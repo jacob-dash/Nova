@@ -160,6 +160,9 @@ async def _agent_gist(thread: dict) -> str:
                      if m.get("role") == "assistant" and str(m.get("text") or "").strip()), "")
     except Exception:
         said = ""
+    if len(_gists) >= 500:   # one entry per thread and change: drop the oldest half, never grow for good
+        for old in list(_gists)[:250]:
+            del _gists[old]
     _gists[key] = _gist(said) if said else ""
     return _gists[key]
 

@@ -16,7 +16,10 @@ from app import bot_teams as teams, issue_worker, plan_usage, t3, task_inbox, to
                    'mode: shared (project folder; serialized), read_only (instruction only), worktree (isolated Git branch). '
                    'Add a shared integration/test job depending on all worktree jobs; branches are never merged automatically.'),
      "max_parallel": ("integer", "1–4 jobs per team, default 3; also subject to global cap"),
-     "start_at": ("string", 'When to start: "now" (default), "tonight" (off-hours), HH:MM or an ISO date and time')},
+     "start_at": ("string", 'When to start: "now" (default), "tonight" (off-hours), HH:MM or an ISO date and time'),
+     "review": ("boolean", "true to follow every writing job with an independent read-only reviewer agent "
+                           "(does it meet the assignment, then is it built well). A job sent back fixes the "
+                           'findings once. One more agent per job; a job in plan_json can opt out with "review":false')},
     required=["title", "project", "request", "plan_json"], approval="ask",
     keywords=["team", "teams", "bots", "parallel", "t3", "jobs"],
     guide="For substantial coding requests that benefit from independent assignments, use t3_team_start. "
@@ -27,7 +30,11 @@ from app import bot_teams as teams, issue_worker, plan_usage, t3, task_inbox, to
           "Include the full user request and stay within its scope. Tell the user the split briefly; then use t3_team_status to check progress. "
           "Failures block dependents, approvals remain for the user in T3, and ambiguous launches must be reconciled rather than duplicated. "
           "When the user wants it done overnight or later, pass start_at (\"tonight\" or a time). "
-          "Nova runs the project's configured checks on each finished job before marking it completed.",
+          "Nova runs the project's configured checks on each finished job before marking it completed. "
+          "Pass review=true when the change is large or risky (auth, money, data, many files) or the user asks for "
+          "a review or for it to be done carefully; leave it off for small jobs, since each review is another agent. "
+          "A job whose review still fails after one fix round stops with state failed_review: tell the user what "
+          "the reviewer found and let them choose accept or retry.",
 )
 async def t3_team_start(args, ctx):
     raw = args["plan_json"]
@@ -37,7 +44,8 @@ async def t3_team_start(args, ctx):
         db = teams.Teams(ctx.data_dir)
         team = db.create(args["title"], args["project"], args["request"], json.loads(raw),
                          args.get("max_parallel", 3), ctx.origin,
-                         start_after=teams.start_time(args.get("start_at", ""), ctx.cfg))
+                         start_after=teams.start_time(args.get("start_at", ""), ctx.cfg),
+                         review=args.get("review") is True)
     when = f" It starts at {teams.describe(team)['starts_at']}." if team["start_after"] else ""
     return json.dumps(teams.describe(team)) + f"\nTeam queued; Nova's background scheduler starts eligible jobs.{when}"
 
@@ -54,9 +62,12 @@ async def t3_team_status(args, ctx):
 
 
 @toolkit.tool("t3_team_manage", "Pause/resume queued team launches, start a scheduled team now, retry a failed job, "
-    "or attach a recovered T3 thread. Pause does not stop running T3 agents. Retry never repeats completed or uncertain launches.",
-    {"team_id": ("string", "Team id"), "action": ("string", "pause, resume, start_now, retry, attach"),
-     "job_id": ("string", "Required for retry/attach"), "thread_id": ("string", "Existing T3 thread id for attach")},
+    "accept a job whose review failed, or attach a recovered T3 thread. Pause does not stop running T3 agents. "
+    "Retry never repeats completed or uncertain launches.",
+    {"team_id": ("string", "Team id"), "action": ("string", "pause, resume, start_now, retry, accept, attach"),
+     "job_id": ("string", "Required for retry/accept/attach. For accept: the review job (review-NAME) in state "
+                          "failed_review, when the user says to go on despite its findings"),
+     "thread_id": ("string", "Existing T3 thread id for attach")},
     required=["team_id", "action"], approval="ask", keywords=["team", "teams", "bots"],
 )
 async def t3_team_manage(args, ctx):
@@ -68,15 +79,20 @@ async def t3_team_manage(args, ctx):
             team["paused"] = action == "pause"
         elif action == "start_now":
             team["start_after"] = 0.0
-        elif action in {"retry", "attach"}:
+        elif action in {"retry", "accept", "attach"}:
             job = next((j for j in team["jobs"] if j["id"] == args.get("job_id")), None)
             if job is None:
                 raise ValueError("Unknown job id")
-            if action == "retry":
+            if action == "accept":
+                if job["state"] != "failed_review":
+                    raise ValueError("Accept is only for a review job in state failed_review")
+                job.update(state="completed", verdict="accepted by the user despite the findings", error="")
+            elif action == "retry":
                 if job["state"] not in teams.FAILED:
                     raise ValueError("Only a confirmed failed/interrupted/cancelled job can be retried; attach uncertain launches")
                 # A new worktree attempt must get a distinct branch; keep old branch and thread visible in history.
                 teams.requeue(team, job)
+                job.pop("verdict_asks", None)
                 if team.get("issue"):
                     team["issue"].update(reported=False, error="")
             else:

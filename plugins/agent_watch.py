@@ -16,6 +16,14 @@ takes note of what exists; nothing old is announced. Like reminders, nothing is
 said to an empty desk: after "reminder_away_minutes" without the user, news is
 held and told together when they are back. Quiet company holds it too.
 
+Threads Nova started or messaged herself (app/t3.py notes them in
+data/nova-threads.json) also get a written follow-up in the owner's Discord DM
+the moment they finish, fail or start waiting, whether or not anyone is at the
+desk: what was asked, how long it took, the agent's own report and the link.
+Replying to that post on Discord quotes it to her, thread id included, so
+"tell it to also add tests" reaches the right agent. "discord_followups" in
+config.json: "nova" (the default), "all" for every thread, or false.
+
 "agent_watch": false in config.json switches the watcher off. The
 coding_agents tool answers "what are my agents doing?" and can mute the
 announcements for a while. It only reads T3 Code, through its own `t3`
@@ -26,7 +34,8 @@ import threading
 import time
 from datetime import datetime
 
-from app import presence, t3, toolkit
+from app import discord_outbox, presence, t3, toolkit
+from app.phone_alerts import span
 from app.repair import TITLE as REPAIR_TITLE
 
 POLL_SECONDS = 30
@@ -140,12 +149,95 @@ async def sweep(ctx) -> list[dict]:
             continue   # a service repair job: plugins/service_repair.py reports how it ended
         summary = await _last_words(thread["threadId"]) if kind != "waiting" else ""
         made.append(_event(kind, thread, summary))
+        try:
+            await follow_up(ctx, kind, thread)
+        except Exception as e:   # Discord is extra: the spoken news still goes out
+            print(f"[agent_watch] no Discord follow-up for {thread['threadId']}: {type(e).__name__}: {e}")
     with _lock:
         state = load_state(ctx) or {"seen": {}, "events": []}
+        # A look that found nothing new only moves "swept" on, and the file (about 150 KB)
+        # used to be rewritten for that every 30 s. Now at most every five minutes.
+        unchanged = not made and now_seen == state.get("seen") and time.time() - state.get("swept", 0.0) < 300
         state["seen"], state["swept"] = now_seen, time.time()
         state["events"] = (state["events"] + made)[-KEEP_EVENTS:]
-        _save(ctx, state)
+        if not unchanged:
+            _save(ctx, state)
     return made
+
+
+# ------------------------------------------------------ Discord follow-up ----
+REPORT_CHARS = 1500
+
+
+def _clip(text, limit) -> str:
+    text = str(text or "").strip()
+    return text if len(text) <= limit else text[:limit].rstrip() + "\n... (the rest is in T3 Code)"
+
+
+def _quote(text) -> str:
+    return "\n".join("> " + line if line.strip() else ">" for line in str(text).splitlines())
+
+
+def followup_text(kind: str, thread: dict, note: dict | None, job: dict | None, now: float | None = None) -> str:
+    """The Discord post about one thread: what it was, how it went, what next.
+    `note` is Nova's own record of the thread (app/t3.remember), `job` what
+    app/t3_jobs.one_job read from it."""
+    now, note, job = now or time.time(), note or {}, job or {}
+    title = str(thread.get("title") or job.get("title") or "(untitled)")[:120]
+    project = thread.get("project") or note.get("project") or ""
+    parts = [f"Project: {project}"] if project else []
+    if note.get("sent"):
+        parts.append(f"took {span(now - note['sent'])}")
+    where = ", ".join(parts)
+    if kind == "waiting":
+        head = f"**Needs you:** {title}"
+        tail = "It is waiting for you to approve something or answer a question in T3 Code."
+    elif kind == "failed":
+        head = f"**Stopped:** {title} ({str(thread.get('status') or 'failed').replace('_', ' ')})"
+        tail = ""
+    else:
+        head = f"**Finished:** {title}"
+        tail = ""
+    lines = [head]
+    if where:
+        lines.append(where)
+    request = note.get("request") or ""
+    if request:
+        lines.append(f"**Asked:** {request[:200]}{'...' if len(request) > 200 else ''}")
+    if job.get("error"):
+        lines.append(f"**Error:** {_clip(job['error'], 400)}")
+    if kind != "waiting" and job.get("said"):
+        lines.append("**Agent's report:**\n" + _quote(_clip(job["said"], REPORT_CHARS)))
+    elif kind != "waiting":
+        lines.append("The agent left no report.")
+    if job.get("pending") and kind != "waiting":
+        lines.append("It is also waiting on you in T3 Code.")
+    if tail:
+        lines.append(tail)
+    link = thread.get("link") or ""
+    if str(link).startswith("https://"):
+        lines.append(f"Link: {link}")
+    lines.append(f"Reply to this message to send the agent more (thread `{thread['threadId']}`).")
+    return "\n".join(lines)
+
+
+async def follow_up(ctx, kind: str, thread: dict) -> bool:
+    """Post the follow-up for a thread Nova is responsible for. True when one was queued."""
+    mode = ctx.cfg.get("discord_followups", "nova")
+    if mode is False or mode in ("off", "none", "false"):
+        return False
+    if str(thread.get("title") or "").startswith(REPAIR_TITLE):
+        return False   # repair jobs reach the phone through app/phone_alerts.py
+    note = t3.remembered().get(thread["threadId"])
+    if note is None and mode != "all":
+        return False
+    job = None
+    try:
+        from app.t3_jobs import one_job
+        job = one_job(await t3.thread_detail(thread["threadId"], messages=6))
+    except Exception as e:   # unreadable now: post what the listing knows
+        print(f"[agent_watch] could not read {thread['threadId']} for its follow-up: {type(e).__name__}: {e}")
+    return discord_outbox.post(followup_text(kind, thread, note, job), kind=f"agent-{kind}", data_dir=ctx.data_dir) is not None
 
 
 # --------------------------------------------------------------- speaking ----
