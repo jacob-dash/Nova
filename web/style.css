@@ -141,6 +141,7 @@ button svg {
 #tool-list li.problem { color: var(--danger); display: block; }
 #tool-list .asks { color: var(--ink-soft); white-space: nowrap; }
 #tool-list .asks.always { color: var(--accent-deep); font-weight: 600; }
+#tool-list li.unused > span:first-child { opacity: 0.55; }   /* not called in the usage window */
 
 /* ---- what she is doing ---- */
 #toasts {

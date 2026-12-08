@@ -25,8 +25,9 @@ from .llm import LLMError, Refused, check, complete_once, make_turn, model_label
 from .memory import Memory
 from .companion import Companion, quiet_status
 from . import (cli, ipgeo, lookups, mcp_lookups, mcp_tasks, models, plan_usage, statuspage, toolkit, vision,
-               taint, webhooks, weblogin, whois)
-from .tools import DESKTOP, HOME, IMAGE_TOOLS, NO_WINDOW, approval_level, builtin_risk, catalog, run_tool, validate_args
+               taint, tool_stats, webhooks, weblogin, whois)
+from .tools import (DESKTOP, HOME, IMAGE_TOOLS, NO_WINDOW, approval_level, builtin_risk, catalog, hint_line,
+                    resolve_call, run_tool, validate_args)
 from .voice import FISH_RATE, SOUNDS, Voice
 from .hearing import wav_delivery, delivery_context
 
@@ -136,9 +137,9 @@ def system_prompt(spoken=""):
         "T3 Code is the app where coding agents build software for the user (it built "
         "you). When they ask you to put or send something to T3 Code, start a thread "
         "with t3_start and pass their request on in full. For substantial work that benefits "
-        "from independent assignments, use t3_team_start when available to coordinate a small "
-        "team of jobs, with dependencies and a final integration/test job. Check it with "
-        "t3_team_status; do not call a team done just because individual branches finished. "
+        "from independent assignments, a small team of jobs with dependencies and a final "
+        "integration/test job can do better: find t3_team_start and t3_team_status with find_tools "
+        "and run them with use_tool; do not call a team done just because individual branches finished. "
         "Use a single t3_start for simple requests. When they say which model to "
         "use (Mythos, Opus, Codex and so on), pass that name as t3_start's model "
         "and leave it out of the message; the newest model of that name is chosen, "
@@ -157,11 +158,12 @@ def system_prompt(spoken=""):
         "t3_archive: it hides them and deletes nothing. It can go by age (threads "
         "idle a day or more, in one project or all) and can settle instead of "
         "archive. For only some threads "
-        "(say, the old tests), find their ids with t3_threads first.\n"
+        "(say, the old tests), find their ids first with t3_projects and the project.\n"
         "NewsMap is the user's live world-news map on this PC. When they ask what is "
         "happening in the world or about a place or topic in the news, look it up "
         "with newsmap_news instead of answering from memory, and when they ask about "
-        "their anime list or what they are watching, use newsmap_anime_list. Tell "
+        "their anime list or what they are watching, use newsmap_anime_list (it and "
+        "the two below wait with find_tools; run them with use_tool). Tell "
         "them the gist in your own words, a few items at most, never the whole list. "
         "Say so when a report is unconfirmed, and add nothing the tool did not return. "
         "You can change the anime list too. When they ask you to add a show, put it "
@@ -458,7 +460,8 @@ class Session:
                     recent_images.add(row, images)
                 elif user_text:
                     memory.add_message({"role": "user", "content": user_text})
-                await self._respond(nudge, tools, shared_images=images if user_text and images and not screens else (), delivery=delivery)
+                await self._respond(nudge, tools, shared_images=images if user_text and images and not screens else (), delivery=delivery,
+                                    user_text=user_text)
                 if self.successful_steps and not self.sequence_failed:
                     companion.set_setting('last_steps', self.successful_steps)
                 elif self.sequence_failed:
@@ -479,10 +482,16 @@ class Session:
             await self.send(type="done")
             ready_cli()
 
-    async def _respond(self, nudge, tools=True, shared_images=(), delivery=None):
+    async def _respond(self, nudge, tools=True, shared_images=(), delivery=None, user_text=None):
         # The nudge (unprompted chatter) is shown to the model but never stored.
         rows = memory.context_rows()
-        turn = make_turn(CFG, system_prompt(delivery_context(delivery)), rows, nudge, recent_images.for_rows(rows))
+        note = delivery_context(delivery)
+        if tools and user_text:
+            # An on-demand tool that clearly fits this message is named, so she
+            # reaches for it instead of web_search or PowerShell (tools.suggest).
+            hint = hint_line(user_text)
+            note = "\n".join(part for part in (note, hint) if part)
+        turn = make_turn(CFG, system_prompt(note), rows, nudge, recent_images.for_rows(rows))
         for round_number in range(MAX_TOOL_ROUNDS + 1):
             partial = []
 
@@ -535,17 +544,29 @@ class Session:
     async def _run_tools(self, calls, nested=False, shared_images=()):
         """Run each call in order. Every call always gets a stored result,
         even on cancel, so the saved history stays valid for the model.
-        Returns (results, pictures by call id)."""
+        Returns (results, pictures by call id).
+
+        A use_tool call (a tool found with find_tools) or a family call
+        (cloudflare, game_bot, ...) is first rewritten into the call it stands
+        for (tools.resolve_call), and everything after that (checks, the OK,
+        the run, the activity shelf, routines, stats) sees that real call. The
+        history keeps the call as the model wrote it, so the stored
+        conversation stays valid."""
         results, pictures = [], {}
 
-        def record(call, text, ok, shots=None):
+        def record(call, text, ok, shots=None, real=None, started=None, kind=None):
+            real = real or call
             ok = ok and not text.startswith(('Error:', 'Missing argument:', 'Unknown tool', 'Invalid arguments:', 'The command timed out'))
             if not ok:
                 self.sequence_failed = True
             item = companion.get('activity', call['id'])
             companion.put('activity', dict(item, state='done' if ok else 'failed', result=text[:12000]))
-            if ok and call['name'] not in {'run_routine', 'save_routine', 'where_were_we', 'quiet_company', 'ongoing_topic', 'edit_memory', 'remember', 'forget'}:
-                self.successful_steps.append(dict(tool=call['name'], args=call['args']))
+            if ok and real['name'] not in {'run_routine', 'save_routine', 'where_were_we', 'quiet_company', 'ongoing_topic', 'edit_memory', 'remember', 'forget'}:
+                self.successful_steps.append(dict(tool=real['name'], args=real['args']))
+            outcome = kind or tool_stats.outcome_of(text, ok)
+            tool_stats.record(real['name'], outcome, None if started is None else (time.perf_counter() - started) * 1000,
+                              via=call['name'] if call['name'] != real['name'] else None,
+                              origin=('nested' if nested else (self.remote or ('web' if self.web else 'page'))))
             row = None if nested else memory.add_message({
                 "role": "tool", "tool_name": call["name"],
                 "tool_call_id": call["id"], "content": text,
@@ -556,7 +577,15 @@ class Session:
                 pictures[call["id"]] = shots
             results.append((call, text, ok))
 
-        for index, call in enumerate(calls):
+        for index, asked in enumerate(calls):
+            started = time.perf_counter()
+            try:
+                real_name, real_args = resolve_call(asked["name"], asked["args"])
+                unresolved = None
+            except toolkit.ResolveError as error:
+                real_name, real_args, unresolved = asked["name"], asked["args"], str(error)
+            call = dict(asked, name=real_name, args=real_args)   # what really runs, from here on
+            kind = None   # set when the outcome is not plain from the text (held back by the taint guard)
             companion.put('activity', dict(id=call['id'], title=call['name'], args=call['args'],
                                            state='running', origin=self.remote, turn_id=self.turn_id))
             await self.report(type="tool_start", id=call["id"], name=call["name"], args=call["args"])
@@ -564,12 +593,12 @@ class Session:
             try:
                 toolkit.ctx.origin = self.remote  # known before the OK is asked for: a risk check may name where the result goes
                 toolkit.ctx.web = self.web
-                problem = validate_args(call["name"], call["args"])
-                held = taint.refusal(call["name"], call["args"], self.seen) if self.tainted else None
+                problem = unresolved or validate_args(call["name"], call["args"])
+                held = taint.refusal(call["name"], call["args"], self.seen) if self.tainted and not problem else None
                 if problem:
                     text, ok = problem, False
                 elif held:   # outside text earlier in this turn (see app/taint.py)
-                    text, ok = held, False
+                    text, ok, kind = held, False, "held"
                     print(time.strftime("%H:%M:%S"), f"[taint] held back {call['name']} after outside text", flush=True)
                 elif not await self.approve(call):
                     text, ok = "The user declined this action.", False
@@ -619,7 +648,8 @@ class Session:
                 for rest in calls[index:]:
                     if rest['id'] != call['id']:
                         companion.put('activity', dict(id=rest['id'], title=rest['name'], args=rest['args'], state='running'))
-                    record(rest, "Cancelled by the user before it finished.", False)
+                    record(rest, "Cancelled by the user before it finished.", False,
+                           real=call if rest['id'] == call['id'] else None, started=started if rest['id'] == call['id'] else None)
                 await self.report(type="tool_result", id=call["id"], ok=False, result="Cancelled.")
                 raise
             except Exception as error:
@@ -627,7 +657,7 @@ class Session:
             if taint.brings_outside_text(call["name"], text):
                 self.tainted = True
                 self.seen.append(str(text)[:200000])
-            record(call, text, ok, shots)
+            record(asked, text, ok, shots, real=call, started=started, kind=kind)
             await self.report(type="tool_result", id=call["id"], ok=results[-1][2], result=text)
         return results, pictures
 
@@ -1147,7 +1177,9 @@ async def test_model(request: Request):
 @app.get("/api/tools")
 async def tool_list():
     """Everything she can do, where each tool comes from and whether it asks first."""
-    return {"tools": catalog(), "problems": toolkit.problems}
+    tools = catalog()
+    window = await asyncio.to_thread(tool_stats.annotate, tools)
+    return {"tools": tools, "problems": toolkit.problems, "usage_window": window}
 
 
 @app.post("/mcp")
@@ -1455,14 +1487,16 @@ def main():
     if not voice.idle_seconds:   # kept loaded for good, so load it now; else the mic asks
         threading.Thread(target=voice.warm_up, daemon=True).start()
     warm_claude()
+    threading.Thread(target=tool_stats.backfill, args=(ROOT / "data" / "memory.db",), daemon=True).start()
     url =f"http://{CFG['host']}:{CFG['port']}"
     print(f"{CFG['name']} is waking up at {url}")
     added = [t for t in catalog() if t["source"] != "built in"]
     if added:
         print("Add-on tools:")
         for t in added:
-            asks = {"safe": "runs freely", "ask": "asks unless auto-approve is on", "always": "always asks first"}
-            print(f"  {t['name']:<20} {t['source']:<26} {asks[t['approval']]}")
+            asks = {"safe": "runs freely", "ask": "asks unless auto-approve is on", "always": "always asks first",
+                    "varies": "as its member asks"}
+            print(f"  {t['name']:<20} {t['source']:<26} {asks.get(t['approval'], t['approval']):<32} {t['offer']}")
     for problem in toolkit.problems:
         print(f"[plugins] {problem}")
     if "--no-browser" not in sys.argv:

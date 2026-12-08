@@ -11,7 +11,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
-from app import llm, models, toolkit  # noqa: F401 (importing app.llm loads the plugins)
+from app import llm, models, toolkit  # noqa: F401 (importing app.llm loads the plugins; _mail reads llm from it)
 from plugins import _mail
 
 # The plugins as toolkit loaded them: importing them again would register twice.
@@ -73,7 +73,7 @@ class MailReaderTests(unittest.IsolatedAsyncioTestCase):
         async def complete_once(cfg, prompt):
             self.prompts.append((cfg["claude_model"], prompt))
             return answer(prompt) if callable(answer) else answer
-        return patch.object(_mail.llm, "complete_once", complete_once)
+        return patch.object(llm, "complete_once", complete_once)   # _mail imports app.llm when it needs it
 
     def test_text_of_keeps_what_a_person_reads(self):
         text = _mail.text_of(MAIL[0][4])

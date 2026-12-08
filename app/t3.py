@@ -133,21 +133,42 @@ def projects() -> list[dict]:
     return [{"title": title, "path": path} for title, path in rows]
 
 
+def _squash(text) -> str:
+    """Lower case with only letters and digits: "Nova Updates" == "nova-updates"."""
+    return re.sub(r"[^a-z0-9]", "", str(text).lower())
+
+
 def _project_path(project: str) -> str:
-    """Accepts a folder path or a project's name, as she would say it."""
-    project = project.strip().strip('"')
+    """Accepts a folder path or a project's name, as she would say it: the
+    name or part of it, spacing and dashes ignored, or a folder. A folder that
+    no longer exists (an old path, a moved project) still finds the project
+    whose folder has the same name."""
+    project = str(project).strip().strip('"')
     if Path(project).is_dir():
         return project
     known = projects()
     wanted = project.lower()
-    matches = [p for p in known if p["title"].lower() == wanted] or [
-        p for p in known if wanted in p["title"].lower() or wanted in Path(p["path"]).name.lower()
-    ]
+    looks_like_path = "\\" in project or "/" in project
+    if looks_like_path:
+        tail = _squash(Path(project.replace("\\", "/")).name)
+        matches = [p for p in known if _squash(Path(p["path"]).name) == tail] if tail else []
+    else:
+        squashed = _squash(project)
+        matches = [p for p in known if p["title"].lower() == wanted] or [
+            p for p in known if squashed and _squash(p["title"]) == squashed] or [
+            p for p in known if squashed and (squashed in _squash(p["title"]) or squashed in _squash(Path(p["path"]).name))]
     if len(matches) == 1:
         return matches[0]["path"]
-    names = ", ".join(p["title"] for p in (matches or known))
-    problem = "matches more than one project" if matches else "is not a T3 Code project"
-    raise RuntimeError(f"'{project}' {problem}. Projects: {names}")
+    if matches:
+        names = ", ".join(p["title"] for p in matches)
+        raise RuntimeError(f"'{project}' matches more than one project: {names}. Say which.")
+    import difflib
+    titles = [p["title"] for p in known]
+    key = _squash(Path(project.replace("\\", "/")).name if looks_like_path else project)
+    near = difflib.get_close_matches(key, [_squash(t) for t in titles], n=3, cutoff=0.6)
+    near = [t for t in titles if _squash(t) in near]
+    hint = f" Did you mean {' or '.join(near)}?" if near else ""
+    raise RuntimeError(f"'{project}' is not a T3 Code project.{hint} Projects: {', '.join(titles) or 'none yet'}")
 
 
 async def list_projects() -> str:
@@ -442,14 +463,32 @@ async def start_thread(project: str, message: str, cfg: dict, model: str = "") -
     return f"Started a thread on {chosen['name']} (id {thread['threadId']}). The agent is working on it now."
 
 
+_NOT_FOUND = re.compile(r"(?i)\bnot (?:be )?found\b|no such thread|unknown thread")
+
+
+def _missing_thread(thread, error):
+    """A clearer error for a thread id T3 Code does not know (a stale or made-up id)."""
+    if isinstance(error, RuntimeError) and _NOT_FOUND.search(str(error)):
+        return RuntimeError(
+            f"T3 Code has no thread '{str(thread)[:60]}'. Thread ids come from t3_start or from t3_projects "
+            "with a project; list the project's threads and use one of those ids.")
+    return error
+
+
 async def send_to_thread(thread: str, message: str) -> str:
-    await _t3("thread", "send", _thread_id(thread), "-", stdin=message)
+    try:
+        await _t3("thread", "send", _thread_id(thread), "-", stdin=message)
+    except RuntimeError as e:
+        raise _missing_thread(thread, e) from None
     remember(_thread_id(thread), request=message)
     return "Sent. The agent will pick it up as its next turn."
 
 
 async def show_thread(thread: str) -> str:
-    data = json.loads(await _t3("thread", "show", _thread_id(thread), "--messages", "4", "--json"))
+    try:
+        data = json.loads(await _t3("thread", "show", _thread_id(thread), "--messages", "4", "--json"))
+    except RuntimeError as e:
+        raise _missing_thread(thread, e) from None
     info = data["thread"]
     lines = [f"{info['title']}: {info['status']}"]
     if info.get("pendingRequestCount"):

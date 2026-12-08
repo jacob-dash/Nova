@@ -14,12 +14,17 @@
 // does not; the panel's management API does (`GET /api/v1/status` on the
 // port and token in `instances.json`, next to the control folder).
 //
+// The owner's Hytale proxies are Orbi's instances (orbi.spherein.space): each
+// keeps its control folder in its own instance folder, `<Orbi data>\instances\
+// <id>\control` (ORBI_DATA_DIR, else Orbi's folder under the home folder).
+// Those are asked first; DISCORD_GAME_LINK (a launcher-started proxy) after.
+//
 // That folder holds one small JSON file per running instance (port, token,
 // start time). The newest instance that answers is asked, over the loopback
 // address only: one line `HELLO <token>`, then `bridge <question> [name]`;
 // the reply is a JSON line with `lines` (or `error`).
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use serde_json::Value;
@@ -67,14 +72,12 @@ pub fn link_key(command: &str) -> &'static str {
 /// Asks the question of `command` (about `name`, for all but `online`); the answer to post.
 pub async fn ask(folder: &str, command: &str, name: &str) -> String {
     let Some(question) = question(command) else { return "No answer.".to_string() };
-    if folder.trim().is_empty() {
+    let mc = matches!(split(command), Some((_, "mc")));
+    if mc && folder.trim().is_empty() {
         return format!("The game link is not set up ({} in discord.env).", link_key(command));
     }
     if question == "tps" {
-        return match split(command) {
-            Some((_, "mc")) => mc_tps(Path::new(folder.trim())).await,
-            _ => hytale_tps(Path::new(folder.trim())).await,
-        };
+        return if mc { mc_tps(Path::new(folder.trim())).await } else { hytale_tps(folder).await };
     }
     let name = name.split_whitespace().next().unwrap_or("").trim_start_matches('@');
     if question != "online" {
@@ -86,12 +89,44 @@ pub async fn ask(folder: &str, command: &str, name: &str) -> String {
         }
     }
     let line = if question == "online" { "bridge online".to_string() } else { format!("bridge {question} {name}") };
-    for (port, token) in instances(Path::new(folder.trim())) {
+    let found = if mc { instances(Path::new(folder.trim())) } else { hytale_instances(folder) };
+    for (port, token) in found {
         if let Ok(Ok(Some(answer))) = tokio::time::timeout(WAIT, talk(port, &token, &line)).await {
             return answer;
         }
     }
-    "The game companion is not running.".to_string()
+    not_running(mc)
+}
+
+fn not_running(mc: bool) -> String {
+    if mc { "The game companion is not running.".to_string() } else { "No Hytale proxy is running: none of Orbi's instances is up.".to_string() }
+}
+
+/// Orbi's data folder: ORBI_DATA_DIR, else where Orbi keeps it under the home folder.
+fn orbi_data() -> Option<PathBuf> {
+    if let Some(dir) = std::env::var_os("ORBI_DATA_DIR").filter(|d| !d.is_empty()) {
+        return Some(PathBuf::from(dir));
+    }
+    let home = std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME"))?;
+    Some(PathBuf::from(home).join("Desktop").join("Infrastructure").join("Hytale-V").join("meridian").join("orbi").join("data"))
+}
+
+/// The Hytale proxies to ask: Orbi's instances first, then the DISCORD_GAME_LINK folder's.
+fn hytale_instances(link: &str) -> Vec<(u16, String)> {
+    let mut controls: Vec<PathBuf> = orbi_data()
+        .and_then(|d| std::fs::read_dir(d.join("instances")).ok())
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|e| e.path().join("control"))
+        .filter(|p| p.is_dir())
+        .collect();
+    controls.sort();
+    let mut found: Vec<(u16, String)> = controls.iter().flat_map(|c| instances(c)).collect();
+    if !link.trim().is_empty() {
+        found.extend(instances(Path::new(link.trim())));
+    }
+    found
 }
 
 /// The instances in the folder, newest first.
@@ -147,13 +182,13 @@ fn rate(tps: f64) -> String {
 }
 
 /// Hytale: the TPS of the sessions the newest answering proxy holds.
-async fn hytale_tps(folder: &Path) -> String {
-    for (port, token) in instances(folder) {
+async fn hytale_tps(link: &str) -> String {
+    for (port, token) in hytale_instances(link) {
         if let Ok(Ok(Some(v))) = tokio::time::timeout(WAIT, exchange(port, &token, "sessions")).await {
             return hytale_lines(&v);
         }
     }
-    "The game companion is not running.".to_string()
+    not_running(false)
 }
 
 /// The answer from a `sessions` reply: one line per server, playing sessions first.
@@ -225,6 +260,15 @@ fn mc_line(status: &Value) -> String {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    /// Asks the Orbi instances running on this PC: `cargo test live_orbi -- --ignored --nocapture`.
+    #[tokio::test]
+    #[ignore]
+    async fn live_orbi_online() {
+        let answer = ask("", "onlinehytale", "").await;
+        println!("{answer}");
+        assert!(answer.contains("online"), "{answer}");
+    }
 
     #[test]
     fn tps_commands() {

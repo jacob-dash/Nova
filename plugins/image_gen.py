@@ -165,7 +165,7 @@ def create(prompt, shape='auto', quality='', cfg=None):
      'quality': ('string', 'Legacy optional hint; no separate quality pricing')},
     required=['prompt'], approval='safe',
     keywords=['draw', 'drawing', 'image of', 'picture of', 'generate an image', 'make an image', 'create an image', 'wallpaper', 'illustration'],
-    guide='Use generate_image for requested drawings, logos, diagrams, wallpapers and stylized illustrations. It uses the existing Claude subscription to write SVG and renders a PNG locally, consuming subscription usage with no separate image API charge. Claude cannot natively generate photorealistic raster images; explain that limitation when relevant and never promise photo output. The finished PNG reaches the user automatically, including Discord. Report errors honestly; never switch to a paid image provider.')
+    guide='generate_image cannot make photorealistic pictures: say so when asked for a photo, and never promise one. The PNG reaches the user by itself, Discord included. Report errors honestly; never switch to a paid image provider.')
 async def generate_image(args, ctx):
     try:
         path = await create_async(args.get('prompt'), args.get('shape'), args.get('quality'), ctx.cfg)

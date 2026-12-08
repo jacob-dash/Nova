@@ -24,7 +24,10 @@ from datetime import datetime
 from html.parser import HTMLParser
 from pathlib import Path
 
-from app import llm, models
+# app.llm is imported where it is used: it imports app.tools, which loads the
+# plugins, so importing it here broke mailspring and job_search whenever
+# app.tools was the first thing imported (a test, a script).
+from app import models
 
 READER = "claude-haiku-5-5"
 BUDGET = 80_000        # characters of mail in one question to the reader
@@ -228,4 +231,5 @@ async def read(cfg, task: str, mail: str, words=200, shape="") -> str:
     view = dict(cfg)
     if models.kind(models.spec(cfg, "chat")) == "claude":
         view["claude_model"] = str(cfg.get("email_model") or READER)
+    from app import llm
     return (await llm.complete_once(view, prompt)).strip()

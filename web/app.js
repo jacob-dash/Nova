@@ -689,7 +689,29 @@ const ASKS = {
   safe: ['runs freely', 'Runs without asking'],
   ask: ['asks if auto-approve is off', 'Asks for your OK unless Auto-approve actions is ticked'],
   always: ['always asks', 'Asks for your OK every time, even with auto-approve on'],
+  varies: ['per action', 'Each action asks as the tool behind it does'],
 };
+// Offered: sent with every message. On demand: she finds it with find_tools when
+// she needs it. Folded: its job is done by a family (cloudflare, game bot, ...) or
+// another tool, and it is only kept for older conversations and routines.
+const OFFER = [
+  ['offered', 'Offered every message'],
+  ['on demand', 'Found when needed (find_tools)'],
+  ['hidden', 'Folded into another tool'],
+];
+
+function usageNote(t, window) {
+  const u = t.usage;
+  if (!u) return '';
+  const days = window ? window.days : 30;
+  if (!u.calls) return `Not used in the last ${days} days.`;
+  const bits = [`${u.calls} call${u.calls === 1 ? '' : 's'} in ${days} days`];
+  if (u.failed) bits.push(`${u.failed} failed`);
+  if (u.declined) bits.push(`${u.declined} declined`);
+  if (u.avg_ms != null) bits.push(`about ${u.avg_ms < 1000 ? `${u.avg_ms} ms` : `${(u.avg_ms / 1000).toFixed(1)} s`}`);
+  if (u.last) bits.push(`last ${new Date(u.last * 1000).toLocaleDateString()}`);
+  return `${bits.join(', ')}.`;
+}
 
 async function setUpTools() {
   let data;
@@ -699,11 +721,15 @@ async function setUpTools() {
   const rows = data.problems.map((p) => row('problem', p));
   const group = (heading, tools) => {
     if (!tools.length) return;
-    rows.push(row('heading', heading));
+    rows.push(row('heading', `${heading} (${tools.length})`));
     for (const t of tools) {
-      const li = row('', '', `${t.about}\n${t.source === 'built in' ? 'Built in' : t.source}. ${ASKS[t.approval][1]}.`);
+      const level = ASKS[t.approval] || ASKS.ask;
+      const where = t.source === 'built in' ? 'Built in' : t.source === 'families' ? `Family of ${t.members.join(', ')}` : t.source;
+      const inside = t.inside ? ` Now done by ${t.inside.replace(/_/g, ' ')}.` : '';
+      const li = row(t.unused ? 'unused' : '', '', `${t.about}\n${where}. ${level[1]}.${inside}\n${usageNote(t, data.usage_window)}`);
       const name = Object.assign(document.createElement('span'), { textContent: t.name.replace(/_/g, ' ') });
-      const asks = Object.assign(document.createElement('span'), { className: `asks ${t.approval}`, textContent: ASKS[t.approval][0] });
+      const count = t.usage && t.usage.calls ? ` · ${t.usage.calls}` : '';
+      const asks = Object.assign(document.createElement('span'), { className: `asks ${t.approval}`, textContent: level[0] + count });
       if (t.guarded && t.approval !== 'always') {   // risky uses of it ask whatever the level
         asks.textContent += ' · risky asks';
         asks.classList.add('always');
@@ -713,8 +739,8 @@ async function setUpTools() {
       rows.push(li);
     }
   };
-  group('Add-ons (plugins folder)', data.tools.filter((t) => t.source !== 'built in'));
-  group('Built in', data.tools.filter((t) => t.source === 'built in'));
+  const byUse = (a, b) => ((b.usage && b.usage.calls) || 0) - ((a.usage && a.usage.calls) || 0) || a.name.localeCompare(b.name);
+  for (const [offer, heading] of OFFER) group(heading, data.tools.filter((t) => (t.offer || 'offered') === offer).sort(byUse));
   $('tool-list').replaceChildren(...rows);
   $('tools').hidden = false;
 }

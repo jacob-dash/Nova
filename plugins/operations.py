@@ -32,7 +32,7 @@ def register(name, spec):
         return web.UNTRUSTED + "\n" + json.dumps(result, ensure_ascii=False, indent=2)
     handler.__name__ = name
     toolkit.tool(name, description, params, required=required, approval=approval,
-                 keywords=(name.replace("_", " "),), guide=description)(handler)
+                 keywords=(name.replace("_", " "),))(handler)   # the description says it all: no guide repeating it
 
 
 for _name, _spec in SPECS.items():

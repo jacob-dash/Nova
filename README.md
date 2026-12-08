@@ -119,6 +119,7 @@ Optional extras:
 | Guide | Covers |
 | --- | --- |
 | [User guide](docs/guide.md) | Every feature, setting, tool and config key in detail |
+| [How she picks tools](docs/tools.md) | Offered and on-demand tools, families, usage stats, evaluations |
 | [Bot teams](docs/bot-teams.md) | Parallel Claude Code agent teams in T3 Code |
 | [Companion workspace](docs/companion.md) | Notebook, task shelf, routines, quiet mode |
 | [Hearing](docs/hearing.md) | Voice enrollment and speaker filtering in calls |
