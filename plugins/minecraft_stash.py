@@ -64,7 +64,7 @@ def _instances_file(ctx):
     if file:
         return Path(file)
     control = str(ctx.cfg.get("zenith_control") or os.environ.get("ZENITH_CONTROL") or _discord_env(ctx, "DISCORD_MC_LINK")).strip()
-    folder = Path(control) if control else Path.home() / "Desktop" / "Zenith" / "panel" / "data" / "control"
+    folder = Path(control) if control else Path.home() / "Desktop" / "Infrastructure" / "Zenith" / "panel" / "data" / "control"
     return folder.parent / "instances.json"
 
 

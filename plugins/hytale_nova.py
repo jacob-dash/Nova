@@ -51,7 +51,7 @@ def _control_dir(ctx):
 
 def _source(ctx):
     folder = str(ctx.cfg.get("hytale_source") or os.environ.get("HYTALE_SOURCE") or "").strip()
-    return Path(folder) if folder else Path.home() / "Desktop" / "Hytale-V" / "meridian" / "proxy" / "rust" / "src"
+    return Path(folder) if folder else Path.home() / "Desktop" / "Infrastructure" / "Hytale-V" / "meridian" / "proxy" / "rust" / "src"
 
 
 def _games(ctx):

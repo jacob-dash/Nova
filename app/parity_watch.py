@@ -43,7 +43,7 @@ HOME = Path.home()
 DEFAULT_SIDES = {
     "meridian": {
         "label": "Meridian (Hytale)",
-        "repos": [str(HOME / "Desktop" / "Hytale-V" / "meridian")],
+        "repos": [str(HOME / "Desktop" / "Infrastructure" / "Hytale-V" / "meridian")],
         "project": "Hytale-V",
         "about": "Hytale. A Rust man-in-the-middle proxy (proxy/rust) with Nova modules in the game "
                  "(ESP, fly, KillAura, Baritone pathfinding, a world map kept for good, markers, schematic "
@@ -53,7 +53,7 @@ DEFAULT_SIDES = {
     },
     "zenith": {
         "label": "Zenith (Minecraft)",
-        "repos": [str(HOME / "Desktop" / "Zenith")],
+        "repos": [str(HOME / "Desktop" / "Infrastructure" / "Zenith")],
         "project": "Zenith",
         "about": "Minecraft. A ZenithProxy fork (upstream/, Java) with Nova modules, a Rust proxy (spike/, "
                  "azalea, elytra pathing), Zenith Panel (panel/, a Rust web app with a live world map, stash "

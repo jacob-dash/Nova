@@ -61,12 +61,12 @@ def _control_dir(ctx):
 
 def _zenith_dir(ctx):
     folder = str(ctx.cfg.get("zenith_control") or os.environ.get("ZENITH_CONTROL") or _discord_env(ctx, "DISCORD_MC_LINK")).strip()
-    return Path(folder) if folder else Path.home() / "Desktop" / "Zenith" / "panel" / "data" / "control"
+    return Path(folder) if folder else Path.home() / "Desktop" / "Infrastructure" / "Zenith" / "panel" / "data" / "control"
 
 
 def _hotkit(ctx):
     folder = str(ctx.cfg.get("minecraft_hotkit") or os.environ.get("MINECRAFT_HOTKIT") or "").strip()
-    return Path(folder) if folder else Path.home() / "Desktop" / "Zenith" / "wssconnect"
+    return Path(folder) if folder else Path.home() / "Desktop" / "Infrastructure" / "Zenith" / "wssconnect"
 
 
 def _games(folder):

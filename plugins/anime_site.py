@@ -40,7 +40,7 @@ def _settings(ctx):
     label = str(cfg.get("anime_subdomain") or "anime").strip().lower()
     domain = str(os.environ.get("CLOUDFLARE_DOMAIN") or cfg.get("cloudflare_domain") or "").strip().lower().strip(".")
     return {
-        "dir": Path(os.path.expandvars(str(cfg.get("anime_dir") or home / "Desktop" / "AnimeViewer"))),
+        "dir": Path(os.path.expandvars(str(cfg.get("anime_dir") or home / "Desktop" / "Infrastructure" / "AnimeViewer"))),
         "animdl": Path(os.path.expandvars(str(cfg.get("animdl_dir") or home / "animdl"))),
         "port": port, "label": label, "domain": domain,
         "hostname": f"{label}.{domain}" if domain else "",
