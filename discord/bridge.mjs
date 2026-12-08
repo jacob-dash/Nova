@@ -1979,6 +1979,35 @@ async function main(test = null, helper = null) {
     } finally { handing = false; }
   }
   if (!test && !helper) setInterval(handOverSherlock, 5000);
+
+  // ---- Messages Nova left for the owner's DM (app/discord_outbox.py): phone
+  // alerts from the App Monitor and follow-ups on coding agents she started.
+  // Each is data/discord/outbox/msg-<number>.json with ready-made text, posted
+  // in number order and then deleted; one that cannot be posted yet waits.
+  const MESSAGE_OUTBOX = path.join(ROOT, 'data', 'discord', 'outbox');
+  let handingMessages = false;
+  async function handOverMessages() {
+    if (handingMessages) return;
+    handingMessages = true;
+    try {
+      let names;
+      try { names = fs.readdirSync(MESSAGE_OUTBOX).filter((n) => /^msg-\d{1,30}\.json$/.test(n)); } catch { return; }
+      names.sort((a, b) => (BigInt(a.slice(4, -5)) < BigInt(b.slice(4, -5)) ? -1 : 1));
+      for (const name of names) {
+        const file = path.join(MESSAGE_OUTBOX, name);
+        let text;
+        try { text = String(JSON.parse(fs.readFileSync(file, 'utf8')).text || '').trim(); } catch { text = ''; }
+        if (text) {
+          const channel = await ownerChannel('bot');
+          if (!channel) return;                 // not signed in yet: at the next look
+          try { await post(channel, text); } catch (e) { return log('could not post a message from Nova yet:', e.message); }
+          log(`message from Nova posted: ${name}`);
+        }
+        try { fs.unlinkSync(file); } catch (e) { return log('could not clear a posted message from Nova:', e.message); }
+      }
+    } finally { handingMessages = false; }
+  }
+  if (!test && !helper) setInterval(handOverMessages, 5000);
   // Pictures the owner shared that outlived their answer (see sweepShared).
   sweepShared();
   if (!test && !helper) setInterval(sweepShared, 600e3);

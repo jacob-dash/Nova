@@ -9,8 +9,9 @@ data/inbox. A file there becomes a team:
       title: Fix the spelling  (optional)
       mode: shared             (shared, the default, or read_only)
       start: tonight           (optional: now, tonight, HH:MM or an ISO time)
+      review: yes              (optional: an independent reviewer after each writing job)
 - name.json: the same fields as Nova's t3_team_start tool
-  ({"title", "project", "request", "plan": [...], "max_parallel", "start_at"}),
+  ({"title", "project", "request", "plan": [...], "max_parallel", "start_at", "review"}),
   or {"project", "request", "mode", "start_at"} for a single job.
 
 A file is taken once it has not changed for a few seconds. It is moved to
@@ -54,7 +55,8 @@ def queue(db, cfg, spec, origin):
             raise ValueError("A single-job task's mode must be shared or read_only")
         plan = [dict(id="task", mode=mode, message=request)]
     limit = spec.get("max_parallel", 3 if len(plan) > 1 else 1)
-    return db.create(title, project, request, plan, limit, origin,
+    review = spec.get("review") is True or str(spec.get("review") or "").strip().lower() in {"yes", "true", "on"}
+    return db.create(title, project, request, plan, limit, origin, review=review,
                      start_after=teams.start_time(spec.get("start_at") or spec.get("start") or "", cfg))
 
 
@@ -62,7 +64,7 @@ def parse_text(text):
     """Header lines (key: value) up to the first blank line, then the request."""
     spec, lines = {}, text.replace("\r\n", "\n").split("\n")
     for index, line in enumerate(lines):
-        found = re.fullmatch(r"\s*(project|title|mode|start|start_at)\s*:\s*(.*?)\s*", line, re.I)
+        found = re.fullmatch(r"\s*(project|title|mode|start|start_at|review)\s*:\s*(.*?)\s*", line, re.I)
         if found:
             spec[found.group(1).lower()] = found.group(2)
             continue

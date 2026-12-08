@@ -16,6 +16,7 @@ import httpx
 from fastapi import APIRouter
 from fastapi.responses import FileResponse
 
+from .phone_alerts import Alerter
 from .repair import Repairer
 
 INTERVAL = 5
@@ -24,11 +25,16 @@ WINDOW = 24 * 3600    # kept and shown: 24 hours
 ROOT = Path(__file__).resolve().parent.parent
 SERVICE_ID = re.compile(r"[a-z][a-z0-9_-]{0,30}")
 SERVICE_KEYS = ("name", "url", "health_path", "port", "project", "process", "logs", "repair", "repair_on",
-                "repair_after_minutes", "notes", "headers")
+                "repair_after_minutes", "notes", "headers", "alert")
 HEADER_NAME = re.compile(r"[A-Za-z0-9-]{1,40}")
 RECONNECT_GIVE_UP = 30 * 60   # a proxy still reconnecting after this long is a fault again
 _RECONNECT_AT = re.compile(r"^(\d\d):(\d\d):(\d\d)\.\d+ .*AutoReconnect")
 monitor = None   # the running Monitor, for plugins/service_repair.py
+# Figures that are read less often than the health check, in seconds. NewsMap's count of the day's
+# events comes from /api/events?hours=24, which is every event in full: 4.3 MB, fetched and parsed
+# every 5 s (74 GB a day over loopback, 50 ms of processor and 30 MB of scratch memory a time,
+# measured 2026-12-07) for two numbers that move a few times an hour. Health is still read every tick.
+SLOW_STATS = {"newsmap": 60}
 
 
 def number(value):
@@ -88,6 +94,10 @@ class Monitor:
         self.lock = asyncio.Lock()
         self.path = Path(cfg.get("dashboard_history") or ROOT / "data" / "dashboard-history.json")
         self.repair = Repairer(cfg, cfg.get("service_repair_state") or ROOT / "data" / "service-repair.json")
+        self.alerts = Alerter(cfg, cfg.get("phone_alerts_state") or ROOT / "data" / "phone-alerts.json")
+        self.repair.on_event = self.alerts.repair_event
+        self.pings = set()
+        self.slow_stats = {}   # app id -> (when read, its SLOW_STATS figures), see probe()
 
     def record(self, now, apps):
         start = int(now // BUCKET * BUCKET)
@@ -180,6 +190,12 @@ class Monitor:
                 given["headers"] = {str(k): str(v)[:200] for k, v in raw.items()
                                     if HEADER_NAME.fullmatch(str(k)) and str(v).isprintable()}
             known = next((s for s in listed if s["id"] == entry["id"]), None)
+            if entry.get("retired") is True:
+                # a built-in that something else replaced (Hytale: the Desktop proxy, now Orbi's
+                # instances, checked as the service "orbi")
+                if known:
+                    listed.remove(known)
+                continue
             if known:
                 known.update(given)
             else:
@@ -284,7 +300,10 @@ class Monitor:
 
         # Optional statistics failing must not invent zero values or hide primary health.
         extra = {"newsmap": "/api/events?hours=24", "marketwall": "/api/extras", "nova": "/api/usage"}.get(ident)
-        if extra:
+        kept = self.slow_stats.get(ident) if ident in SLOW_STATS else None
+        if kept and 0 <= time.monotonic() - kept[0] < SLOW_STATS[ident]:
+            result["data"]["categories"], result["metrics"]["events_24h"] = kept[1]
+        elif extra:
             try:
                 more, _ = await self.read(client, base, extra, headers)
                 if ident == "newsmap":
@@ -293,6 +312,7 @@ class Monitor:
                     categories = Counter(str(e.get("category") or "Other")[:40] for e in events if isinstance(e, dict))
                     result["data"]["categories"] = [{"label": k, "value": v} for k, v in categories.most_common(8)]
                     result["metrics"]["events_24h"] = len(events)
+                    self.slow_stats[ident] = (time.monotonic(), (result["data"]["categories"], len(events)))
                 elif ident == "marketwall":
                     breadth = more.get("breadth") or {}
                     result["metrics"].update(advancing=number(breadth.get("up")), declining=number(breadth.get("down")), breadth_total=number(breadth.get("of")))
@@ -410,6 +430,10 @@ class Monitor:
                     # Proxy up, no session, game closed: the player stopped playing on purpose.
                     result.update(detail="Idle, game closed", fault="idle")
             return result
+        # No companion answers and the game is closed: the player stopped both on purpose (a
+        # meridian-proxy left alive may be an Orbi bot instance, which is not this service).
+        if not await asyncio.to_thread(game_client_running):
+            result.update(detail="Stopped, game closed", fault="idle")
         return result
 
     async def collect(self):
@@ -428,6 +452,12 @@ class Monitor:
                     print(f"[service repair] {type(e).__name__}: {e}")
                 for app in apps:
                     app["repair"] = self.repair.snapshot(app["id"])
+            try:   # phone alerts must never cost a sample either
+                self.alerts.observe(now, apps, {s["id"]: s for s in services})
+                self.alerts.tick()
+                self.alerts.start_heartbeat(now, self.pings)
+            except Exception as e:
+                print(f"[phone alerts] {type(e).__name__}: {e}")
             self.latest = {"time": now, "apps": apps, "repair": self.repair.summary()}
             return self.latest
 

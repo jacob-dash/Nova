@@ -126,6 +126,7 @@ Optional extras:
 | [Research](docs/research.md) | Research workspace, watches and sourced evidence |
 | [Operations dashboard](docs/operations-dashboard.md) | Live status for your local apps |
 | [Nova tooling](docs/nova-tooling.md) | Security workbench and Discord commands |
+| [Parity watcher](docs/parity-watch.md) | Meridian (Hytale) and Zenith (Minecraft): Opus spots what to bring across, Nova asks, T3 Code ports it |
 | [Public records](docs/public-records.md), [People search](docs/people-search.md), [OSINT discovery](docs/osint-discovery.md) | Public-source lookups and their limits |
 | [Provider setup checklist](docs/provider-setup-checklist.md) | Keys and accounts for optional services |
 

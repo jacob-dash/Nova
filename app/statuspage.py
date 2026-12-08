@@ -18,8 +18,17 @@ Wall, the watchlist, news categories). A field added to the snapshot later is
 private until it is named here. Free text from the apps themselves (a degraded
 NewsMap's problems) is replaced by a fixed phrase, since it may quote paths.
 
+Only public services are listed: the ones with a public site of their own
+(PUBLIC below). Local-only apps (the walls, the game link, the thread tracker)
+and the plumbing (sign-in gateway, party chat, VPN, vault, Orbi) are left out,
+together with their health history. A service in config.json's "services" can
+be added or removed with "public": true / false. Nova's token and call counts
+and everything about automatic repair stay off this page; the signed-in
+dashboards (her own ports) still show all of it.
+
 config.json: status_hostname (blank: all of this is off), status_port (8779).
 """
+import gzip
 import hashlib
 import json
 import math
@@ -51,14 +60,12 @@ API = "/api/dashboard"
 # What may go out, field by field (see clean). Keep in step with web/dashboard.js.
 TOP_KEYS = ("time", "interval", "bucket_seconds", "window_seconds")
 APP_KEYS = ("id", "name", "status", "latency_ms")
-METRIC_KEYS = ("events", "events_24h", "queued", "priced", "tracked", "average_change", "advancing", "declining",
-               "mode", "tps", "online", "connected_seconds", "calls_today", "tokens_today", "uptime_seconds",
-               "http", "live", "capacity", "filled", "topics")
-DATA_KEYS = {"newsmap": ("triage",), "streamwall": ("auto",)}
-REPAIR_KEYS = ("enabled", "paused", "open", "max_jobs")
-JOB_KEYS = {"job": ("id", "status"), "last": ("id", "outcome", "closed")}
+METRIC_KEYS = ("events", "events_24h", "queued", "http")
+# Services with a public https site of their own (news, nova, flights, anime, noo,
+# music, manga, west, the homepage). Anything else is private unless config.json
+# marks it "public": true.
+PUBLIC = frozenset({"newsmap", "nova", "flights", "anime", "zenith", "music", "manga", "west", "homepage"})
 STATUSES = ("up", "degraded", "down", "unknown")
-FAULTS = ("down", "disconnected", "unhealthy")
 # The checks' own wording (app/dashboard.py); anything else becomes PROBLEM.
 DETAILS = ("Healthy", "Responding", "No response", "Port open", "Reports it is not ok", "Connected",
            "Not running", "Not set up (game_link)", "Running, not on a server", "Joining", "Idle, game closed")
@@ -116,28 +123,17 @@ def _detail(text):
     return text if text in DETAILS or re.fullmatch(r"HTTP \d{3}|Reconnecting \(\d{1,3} min\)", text) else PROBLEM if text else None
 
 
-def _repair(repair):
-    if not isinstance(repair, dict):
-        return None
-    out = {"fault": repair.get("fault") if repair.get("fault") in FAULTS else None,
-           # The hold reasons are app/repair.py's own fixed sentences (with a count or minutes).
-           "hold": _value(repair.get("hold"), 80) if isinstance(repair.get("hold"), str) else None}
-    for key, keys in JOB_KEYS.items():
-        out[key] = _pick(repair[key], keys) if isinstance(repair.get(key), dict) else None
-    return out
-
-
-def _series(series):
-    """Each service's 5-minute buckets: rows of numbers, nothing else."""
+def _series(series, public=PUBLIC):
+    """Each public service's 5-minute buckets: rows of numbers, nothing else."""
     out = {}
     for ident, rows in (series.items() if isinstance(series, dict) else ()):
-        if isinstance(ident, str) and isinstance(rows, list):
+        if isinstance(ident, str) and ident in public and isinstance(rows, list):
             out[ident] = [[_value(x) if isinstance(x, (int, float)) else None for x in row[:6]]
                           for row in rows if isinstance(row, list)]
     return out
 
 
-def clean(snapshot):
+def clean(snapshot, public=PUBLIC):
     """What the public page draws, rebuilt from an allowlist; the original is left alone."""
     out = _pick(snapshot, TOP_KEYS)
     apps = []
@@ -145,20 +141,27 @@ def clean(snapshot):
         if not isinstance(app, dict):
             continue
         ident = str(app.get("id") or "")
+        if ident not in public:
+            continue
         row = _pick(app, APP_KEYS)
         if row.get("status") not in STATUSES:
             row["status"] = "unknown"
         row["detail"] = _detail(app.get("detail"))
         row["metrics"] = _pick(app.get("metrics"), METRIC_KEYS)
-        row["data"] = _pick(app.get("data"), DATA_KEYS.get(ident, ()))
-        if "repair" in app:
-            row["repair"] = _repair(app["repair"])
         apps.append(row)
     out["apps"] = apps
-    out["series"] = _series(snapshot.get("series"))
-    if isinstance(snapshot.get("repair"), dict):
-        out["repair"] = _pick(snapshot["repair"], REPAIR_KEYS)
+    out["series"] = _series(snapshot.get("series"), public)
     return out
+
+
+def public_ids(cfg):
+    """PUBLIC, adjusted by "public": true / false on entries of config.json's services."""
+    ids = set(PUBLIC)
+    services = cfg.get("services")
+    for entry in services if isinstance(services, list) else []:
+        if isinstance(entry, dict) and isinstance(entry.get("public"), bool):
+            (ids.add if entry["public"] else ids.discard)(str(entry.get("id") or ""))
+    return frozenset(ids)
 
 
 class StatusPort:
@@ -169,6 +172,7 @@ class StatusPort:
         except (TypeError, ValueError):
             self.port = 8779
         self.snapshot = snapshot or dashboard.snapshot
+        self.public = public_ids(cfg)
         self.listening = False   # set once the port is really open (see server.main)
 
     @property
@@ -223,11 +227,28 @@ class StatusPort:
         elif path in PAGES:
             name, kind = PAGES[path]
             response = FileResponse(dashboard.ROOT / "web" / name, media_type=kind, headers=HEADERS)
+            # A browser that already has this very file is told so instead of being sent it again
+            # ("no-cache" makes it ask on every load). The tag is worked out as FileResponse does.
+            asked = dict(scope.get("headers") or []).get(b"if-none-match", b"").decode("latin-1")
+            try:
+                about = (dashboard.ROOT / "web" / name).stat() if asked else None
+            except OSError:
+                about = None
+            if about is not None:
+                tag = '"' + hashlib.md5(f"{about.st_mtime}-{about.st_size}".encode(), usedforsecurity=False).hexdigest() + '"'
+                if tag in [part.strip().removeprefix("W/") for part in asked.split(",")]:
+                    response = Response(status_code=304, headers={**HEADERS, "ETag": tag})
         elif path == API:
             try:
-                body = json.dumps(clean(await self.snapshot()), separators=(",", ":"))
-                response = Response(body, media_type="application/json",
-                                    headers={**HEADERS, "Cache-Control": "no-store"})
+                body = json.dumps(clean(await self.snapshot(), self.public), separators=(",", ":")).encode("utf-8")
+                extra = {"Cache-Control": "no-store", "Vary": "Accept-Encoding"}
+                # Every open page asks for this every 5 s, and it is a day of 5-minute rows per
+                # service: 88 KB as it is, 20 KB packed (2 ms of work), measured 2026-12-07.
+                accepts = dict(scope.get("headers") or []).get(b"accept-encoding", b"").decode("latin-1").lower()
+                if "gzip" in [part.split(";")[0].strip() for part in accepts.split(",")] and len(body) > 1024:
+                    body = gzip.compress(body, 5)
+                    extra["Content-Encoding"] = "gzip"
+                response = Response(body, media_type="application/json", headers={**HEADERS, **extra})
             except Exception:
                 response = Response('{"error":"unavailable"}', status_code=503,
                                     media_type="application/json", headers=HEADERS)

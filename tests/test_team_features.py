@@ -155,6 +155,101 @@ class CheckTests(Base):
         self.assertEqual(send.await_count, 1)
         self.assertEqual(teams.state(found), "blocked")
 
+    async def test_review_runs_after_checks_and_sends_the_job_back_once(self):
+        team = self.db.create("Two", "repo", "Do both", [dict(id="one", message="first"),
+                                                         dict(id="two", message="second", depends_on=["one"])],
+                              2, None, review=True)
+        self.assertEqual([j["id"] for j in team["jobs"]], ["one", "review-one", "two", "review-two"])
+        self.assertEqual(team["jobs"][2]["depends_on"], ["one", "review-one"])
+        self.assertEqual(team["jobs"][1]["mode"], "read_only")
+        self.assertIn("REVIEW VERDICT: pass", team["jobs"][1]["message"])
+        self.assertIn("Evidence", teams.prompt(team, team["jobs"][0]))
+        self.assertNotIn(teams.EVIDENCE, teams.prompt(team, team["jobs"][1]))
+        reports = {"a": finished(), "r1": finished(text="Critical: f.py:3 is wrong\nREVIEW VERDICT: changes needed"),
+                   "r2": finished(text="Fine now.\nREVIEW VERDICT: pass")}
+        started = iter(["a", "r1", "r2", "b"])
+        send = AsyncMock(return_value="sent")
+
+        async def detail(thread_id, messages=2):
+            return reports[thread_id]
+
+        async def start(*args, **kw):
+            return {"threadId": next(started)}
+
+        def states():
+            return {j["id"]: j["state"] for j in self.db.get(team["id"])["jobs"]}
+
+        with patch.object(t3, "thread_detail", detail), patch.object(t3, "start_job", start), \
+                patch.object(t3, "send_to_thread", send):
+            await teams.tick(self.db, {})           # one starts
+            await teams.tick(self.db, {})           # one done, its reviewer starts; two still waits
+            self.assertEqual(states(), {"one": "completed", "review-one": "running", "two": "queued", "review-two": "queued"})
+            await teams.tick(self.db, {})           # reviewer wants changes: one goes back, reviewer queued
+            self.assertEqual(states()["one"], "running")
+            self.assertEqual(states()["review-one"], "queued")
+            self.assertEqual(send.await_args.args[0], "a")
+            self.assertIn("f.py:3", send.await_args.args[1])
+            await teams.tick(self.db, {})           # one done again, reviewer starts again
+            await teams.tick(self.db, {})           # reviewer passes, two starts
+        found = self.db.get(team["id"])
+        self.assertEqual(found["jobs"][1]["verdict"], "pass")
+        self.assertEqual(found["jobs"][1]["review_rounds"], 1)
+        self.assertEqual(states()["two"], "running")
+        self.assertEqual(send.await_count, 1)
+
+    async def test_review_that_still_fails_blocks_until_accepted(self):
+        team = self.db.create("One", "repo", "Do it", [dict(id="one", message="first"),
+                                                       dict(id="notes", message="look", mode="read_only")],
+                              1, None, review=True)
+        self.assertEqual([j["id"] for j in team["jobs"]], ["one", "review-one", "notes"])   # read-only jobs get none
+        team["jobs"][0].update(state="completed", thread_id="a")
+        team["jobs"][1].update(state="running", thread_id="r", review_rounds=1)
+        team["jobs"][2]["state"] = "completed"
+        self.db.put(team)
+        bad = finished(text="Important: still broken\nREVIEW VERDICT: changes needed")
+        send = AsyncMock()
+        with patch.object(t3, "thread_detail", AsyncMock(return_value=bad)), patch.object(t3, "send_to_thread", send):
+            await teams.tick(self.db, {})
+        found = self.db.get(team["id"])
+        self.assertEqual(found["jobs"][1]["state"], "failed_review")
+        self.assertEqual(teams.state(found), "blocked")
+        send.assert_not_awaited()
+        ctx = SimpleNamespace(data_dir=self.root, cfg={}, origin=None)
+        with self.assertRaises(ValueError):
+            await plugin.t3_team_manage(dict(team_id=team["id"], action="accept", job_id="one"), ctx)
+        await plugin.t3_team_manage(dict(team_id=team["id"], action="accept", job_id="review-one"), ctx)
+        self.assertEqual(teams.state(self.db.get(team["id"])), "completed")
+
+    async def test_review_without_a_verdict_is_asked_once(self):
+        team = self.db.create("One", "repo", "Do it", [dict(id="one", message="first")], 1, None, review=True)
+        team["jobs"][0].update(state="completed", thread_id="a")
+        team["jobs"][1].update(state="running", thread_id="r")
+        self.db.put(team)
+        send = AsyncMock()
+        with patch.object(t3, "thread_detail", AsyncMock(return_value=finished(text="Looks fine to me"))), \
+                patch.object(t3, "send_to_thread", send):
+            await teams.tick(self.db, {})
+            self.assertEqual(self.db.get(team["id"])["jobs"][1]["state"], "running")
+            self.assertEqual(send.await_args.args[0], "r")
+            await teams.tick(self.db, {})
+        self.assertEqual(self.db.get(team["id"])["jobs"][1]["state"], "failed_review")
+        self.assertEqual(send.await_count, 1)
+
+    def test_review_flags(self):
+        plan = [dict(id="one", message="first", review=False), dict(id="two", message="second")]
+        team = self.db.create("T", "repo", "Do", plan, 1, None, review=True)
+        self.assertEqual([j["id"] for j in team["jobs"]], ["one", "two", "review-two"])
+        team = self.db.create("T", "repo", "Do", [dict(id="one", message="first", review=True)], 1, None)
+        self.assertEqual([j["id"] for j in team["jobs"]], ["one", "review-one"])
+        with self.assertRaises(ValueError):
+            self.db.create("T", "repo", "Do", [dict(id="one", message="x", review="yes")], 1, None)
+        with self.assertRaises(ValueError):
+            self.db.create("T", "repo", "Do", [dict(id="one", message="x"), dict(id="review-one", message="y")], 1, None, review=True)
+        self.assertEqual(teams.review_verdict("REVIEW VERDICT: changes needed\nlater\nreview verdict: PASS"), "pass")
+        self.assertEqual(teams.review_verdict("nothing"), "")
+        spec = task_inbox.parse_text("project: repo\nreview: yes\n\nFix it")
+        self.assertEqual(len(task_inbox.queue(self.db, {}, spec, None)["jobs"]), 2)
+
     async def test_checks_run_in_worktree_and_read_only_skips(self):
         worktree = self.root / "wt"
         worktree.mkdir()

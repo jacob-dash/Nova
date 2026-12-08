@@ -17,11 +17,12 @@ the only way to get one is signing in with GitHub:
      then taken by someone else.
 
 The sphere-auth gateway in front of every *.spherein.space site may also vouch
-for a visitor already signed in at its portal: it adds X-Sphere-Auth, an HMAC
-over {sub, host, exp} with a key only it and this machine hold (app/sphere_auth.py
-checks it, and finds nothing without %LOCALAPPDATA%\\sphere-auth\\shared.key). It
-counts as signed in only for the Host it was made for, for its 60 seconds, and
-only if sub is in github_user_ids, the same list as above. No cookie is issued:
+for a visitor already signed in at its portal: it adds X-Sphere-Auth, signed
+over {sub, host, amr, iat, exp} (v1 HMAC with %LOCALAPPDATA%\\sphere-auth\\shared.key,
+or v2 Ed25519 with signing.pub; app/sphere_auth.py is the gateway's reference
+verifier). It counts as signed in only when it names web_hostname (the Host
+header is not consulted), lives at most about 60 seconds, carries an amr list
+without "guest", and sub is in github_user_ids, the same list as above. No cookie is issued:
 the gateway sends it again on every request, and strips one a visitor sends.
 /login offers /.sphere/login, which the gateway answers. Signing out here ends
 only Nova's own session; the portal's is signed out at the portal.
@@ -184,7 +185,10 @@ class Gate:
 
     def vouched(self, headers):
         """Whether the sphere-auth gateway vouches for an allowed account, for this Host."""
-        who = sphere_auth.identity(headers.get(sphere_auth.HEADER), headers.get("host"))
+        # Pinned to her own name (not the Host header); guest links and tokens without amr are refused.
+        if not self.hostname:
+            return False
+        who = sphere_auth.identity(headers.get(sphere_auth.HEADER), None, guests=False, expect_host=self.hostname)
         sub = str(who.get("sub") or "") if who else ""
         return sub.isdigit() and int(sub) in self.github_users
 

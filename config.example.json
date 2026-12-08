@@ -88,6 +88,18 @@
     "t3_provider": "claudeAgent",
     "t3_model": "claude-opus-5-5"
   },
+  "phone_alerts": {
+    "enabled": true,
+    "after_seconds": 60,
+    "skip": [],
+    "critical": ["auth", "nova", "newsmap"],
+    "quiet_hours": "",
+    "max_per_hour": 6,
+    "repairs": true,
+    "heartbeat_url": "",
+    "heartbeat_seconds": 60
+  },
+  "discord_followups": "nova",
   "services": [],
   "flights_url": "",
   "flights_key_file": "",
@@ -110,6 +122,11 @@
   },
   "task_inbox": false,
   "mcp_tasks": false,
+  "webhooks": {
+    "enabled": false,
+    "tunnel": false,
+    "hooks": {}
+  },
   "brief_city": "",
   "brief_location": "auto",
   "brief_speak_at": ""

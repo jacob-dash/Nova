@@ -108,6 +108,57 @@ more turn with the failing output; if they fail again the job is
 `failed_checks`, which blocks dependents like any failure and can be retried.
 `read_only` jobs are not checked.
 
+### Evidence and independent review (`review`)
+
+Every writing job is told to run the command that proves its work and put the
+command and the end of its real output under an "Evidence" heading in its
+report.
+
+With `review: true` on `t3_team_start` (or `review: yes` in a drop-folder file,
+`"review": true` for the tasks endpoint), each writing job is followed by a
+read-only reviewer job, `review-NAME`, run by a separate agent. It checks first
+that the work does what was asked, then that it is built well, and ends with
+`REVIEW VERDICT: pass` or `REVIEW VERDICT: changes needed`. Jobs that waited for
+the work wait for its review too. A job in the plan can opt out with
+`"review": false`, or opt in alone with `"review": true`.
+
+When the reviewer asks for changes, its findings go to the job's own thread once,
+the job runs again (and its checks with it), and the reviewer reads the result. If
+it still finds Critical or Important problems, the review job stops in
+`failed_review` and blocks what depends on it: read its report, then
+`t3_team_manage` with `accept` (go on as it is) or `retry` (review again). Each
+review is one more agent, so keep it for large or risky changes.
+
+### Events that start work (`webhooks`)
+
+A failed CI run or a new Sentry error can queue a job by itself. In
+`config.json`:
+
+```
+"webhooks": {"enabled": true, "tunnel": false, "hooks": {
+  "ci":     {"kind": "github", "project": "Nova", "repos": ["owner/repo"]},
+  "errors": {"kind": "sentry", "project": "Flights", "mode": "shared"},
+  "other":  {"kind": "generic", "project": "Nova", "instructions": "What to do"}}}
+```
+
+Each hook answers on `POST /hooks/NAME` and has its own secret, one line in
+`%LOCALAPPDATA%\waifu\webhook-NAME.key`, made at the next start. The sender signs
+the body with it (HMAC-SHA256): GitHub's webhook "Secret" (events: Workflow runs,
+Check suites), a Sentry internal integration's client secret, or for `generic` an
+`X-Nova-Signature: sha256=HEX` header on a body of `{"title", "text", "key"}`.
+
+A job from a hook is `read_only` (find the cause and report) unless the hook says
+`"mode": "shared"`. What the agent is told to do comes from `config.json` only;
+the event's own text is cut short and labelled as data. One job per failing
+commit or Sentry issue a day, six an hour per hook (`per_hour`), and the owner
+gets a Discord line for each. `repos`, `branches` (GitHub) and `projects`
+(Sentry) narrow what is taken.
+
+The endpoint is on Nova's local port. To take events from the internet, set
+`"tunnel": true` (the path is then let through on the signed-in web port without
+a session, signature still required) and open `/hooks/` for that site in the
+gateway in front of it.
+
 ### Temporary errors are retried
 
 A thread that fails with an overloaded, 429 or 5xx error from the provider is

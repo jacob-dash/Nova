@@ -25,7 +25,7 @@ from .llm import LLMError, Refused, check, complete_once, make_turn, model_label
 from .memory import Memory
 from .companion import Companion, quiet_status
 from . import (cli, ipgeo, lookups, mcp_lookups, mcp_tasks, models, plan_usage, statuspage, toolkit, vision,
-               taint, weblogin, whois)
+               taint, webhooks, weblogin, whois)
 from .tools import DESKTOP, HOME, IMAGE_TOOLS, NO_WINDOW, approval_level, builtin_risk, catalog, run_tool, validate_args
 from .voice import FISH_RATE, SOUNDS, Voice
 from .hearing import wav_delivery, delivery_context
@@ -370,7 +370,14 @@ def claude_problem(e):
 
 def warm_claude():
     """Load the Claude SDK in the background while Claude has a role, so that
-    neither starting up nor the first reply that needs the API waits for it."""
+    neither starting up nor the first reply that needs the API waits for it.
+
+    Not when she is on the subscription with no API fallback: llm._client then
+    refuses before it ever imports the SDK, so loading it only held memory
+    (67 MB and four threads, measured 2026-12-07). Anything that does use the
+    API key (app/evaluate.py) still loads it at that moment."""
+    if cli.enabled(CFG) and not cli.api_fallback(CFG):
+        return
     if models.uses(CFG, "claude"):
         threading.Thread(target=lambda: __import__("anthropic"), daemon=True).start()
 
@@ -388,6 +395,7 @@ class Session:
         self.turn_id = None
         self.sequence_failed = False
         self.tainted = False
+        self.seen = []      # the owner's message and outside text of this turn (app/taint.py)
         self.last_screen_at = 0
 
     async def send(self, **event):
@@ -435,7 +443,11 @@ class Session:
                 self.successful_steps = []
                 self.turn_id = uuid.uuid4().hex
                 self.sequence_failed = False
-                self.tainted = False   # set once outside text comes in (app/taint.py)
+                # Set once outside text comes in (app/taint.py). A turn nobody typed (a
+                # reminder, a watch, an agent's report) starts tainted: its note carries
+                # other people's words.
+                self.tainted = bool(nudge) and not user_text
+                self.seen = [user_text] if user_text else ([nudge] if nudge else [])
                 if user_text and images:
                     if screens:
                         self.last_screen_at = time.time()
@@ -553,7 +565,7 @@ class Session:
                 toolkit.ctx.origin = self.remote  # known before the OK is asked for: a risk check may name where the result goes
                 toolkit.ctx.web = self.web
                 problem = validate_args(call["name"], call["args"])
-                held = taint.refusal(call["name"], call["args"]) if self.tainted else None
+                held = taint.refusal(call["name"], call["args"], self.seen) if self.tainted else None
                 if problem:
                     text, ok = problem, False
                 elif held:   # outside text earlier in this turn (see app/taint.py)
@@ -612,8 +624,9 @@ class Session:
                 raise
             except Exception as error:
                 text, ok = f'Error: {type(error).__name__}: {error}', False
-            if not self.tainted and taint.brings_outside_text(call["name"], text):
+            if taint.brings_outside_text(call["name"], text):
                 self.tainted = True
+                self.seen.append(str(text)[:200000])
             record(call, text, ok, shots)
             await self.report(type="tool_result", id=call["id"], ok=results[-1][2], result=text)
         return results, pictures
@@ -805,6 +818,15 @@ async def local_only(request: Request, call_next):
             response.headers["CDN-Cache-Control"] = "no-store"
             response.headers.setdefault("X-Content-Type-Options", "nosniff")
             return response
+        if (request.url.path.startswith(webhooks.PATH) and request.method == "POST"
+                and request.headers.get("host", "").lower() == GATE.hostname and webhooks.through_tunnel(CFG)):
+            # Signed events from GitHub or Sentry: the hook's own secret instead of
+            # the GitHub session, and only when "tunnel" is switched on (app/webhooks.py).
+            response = await call_next(request)
+            response.headers["Cache-Control"] = "no-store"
+            response.headers["CDN-Cache-Control"] = "no-store"
+            response.headers.setdefault("X-Content-Type-Options", "nosniff")
+            return response
         # From the internet, through the tunnel: nothing without a session.
         refused = await GATE.guard(request)
         if refused is not None:
@@ -835,8 +857,9 @@ async def local_only(request: Request, call_next):
     response = await call_next(request)
     # The page's files are checked against the disk each load, never served stale.
     response.headers.setdefault("Cache-Control", "no-cache")
-    # Only her own pages and the two walls may show her in a frame.
-    response.headers.setdefault("Content-Security-Policy", f"frame-ancestors {FRAME_ANCESTORS}")
+    # Scripts only from her own files, as on the tunnel port (weblogin.SCRIPTS), and
+    # only her own pages and the two walls may show her in a frame.
+    response.headers.setdefault("Content-Security-Policy", f"{weblogin.SCRIPTS}; frame-ancestors {FRAME_ANCESTORS}")
     response.headers.setdefault("X-Content-Type-Options", "nosniff")
     return response
 
@@ -943,6 +966,26 @@ async def mcp_tasks_endpoint(request: Request):
 
 if mcp_tasks.enabled(CFG):
     mcp_tasks.token(create=True)
+
+
+@app.post(webhooks.PATH + "{name}")
+async def webhook_endpoint(name: str, request: Request):
+    """A signed event (failed CI, a Sentry error) becomes a job for her teams
+    (app/webhooks.py). Off unless webhooks.enabled is true in config.json."""
+    if not webhooks.enabled(CFG) or (GATE.remote(request.scope) and not webhooks.through_tunnel(CFG)):
+        return JSONResponse({"error": "not found"}, status_code=404)
+    body = bytearray()
+    async for chunk in request.stream():
+        body += chunk
+        if len(body) > webhooks.MAX_BODY:
+            return JSONResponse({"error": "too large"}, status_code=413)
+    from . import discord_outbox
+    status, answer = await webhooks.handle(CFG, toolkit.ctx.data_dir, name, request.headers, bytes(body),
+                                           notify=discord_outbox.post)
+    return JSONResponse(answer, status_code=status)
+
+
+webhooks.make_keys(CFG)
 
 
 @app.get("/api/plan-usage")

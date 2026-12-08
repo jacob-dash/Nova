@@ -194,6 +194,18 @@ const ALWAYS_ASKS: [&str; 1] = ["send_screenshots"];
 static REPORT_LINE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?m)^Report: (.+)$").unwrap());
 static REPORT_NAME: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^search-[a-f0-9]{32}\.txt$").unwrap());
 static OUTBOX_NAME: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^job-(\d+)\.json$").unwrap());
+static MESSAGE_NAME: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^msg-(\d{1,30})\.json$").unwrap());
+
+/// The owner's words, with the post of hers they reply to quoted in front.
+fn with_replied(words: &str, replied: &str) -> String {
+    let replied = replied.trim();
+    if replied.is_empty() {
+        return words.to_string();
+    }
+    let clipped: String = replied.chars().take(1500).collect();
+    let more = if replied.chars().count() > 1500 { " ..." } else { "" };
+    format!("(Replying to your earlier message: \"{clipped}{more}\")\n{words}")
+}
 static CANCEL_REMINDER: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)^(?:cancel|delete|remove)\s+#?(\d+)$").unwrap());
 static NUMBER: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^#?(\d+)$").unwrap());
 static VOICE_WORD: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)^!(enroll|enrol|forgetvoice)(?:\s+(\w+))?$").unwrap());
@@ -454,6 +466,45 @@ impl App {
         }
         let _busy = Busy::new(self, |st| &mut st.handing);
         self.hand_over().await;
+        self.hand_over_messages().await;
+    }
+
+    /// Messages Nova left for the owner's DM (app/discord_outbox.py): phone
+    /// alerts from the App Monitor and follow-ups on coding agents she started.
+    /// Each is data/discord/outbox/msg-<number>.json with ready-made text,
+    /// posted in number order and then deleted. One that cannot be posted yet
+    /// stays there for the next look.
+    async fn hand_over_messages(self: &Rc<Self>) {
+        let outbox = self.cfg.root.join("data").join("discord").join("outbox");
+        let Ok(entries) = std::fs::read_dir(&outbox) else { return };
+        let mut queued: Vec<(u128, String)> = entries
+            .flatten()
+            .filter_map(|e| {
+                let name = e.file_name().to_string_lossy().into_owned();
+                let number = MESSAGE_NAME.captures(&name)?[1].parse().ok()?;
+                Some((number, name))
+            })
+            .collect();
+        queued.sort();
+        for (_, name) in queued {
+            let file = outbox.join(&name);
+            let words = std::fs::read_to_string(&file)
+                .ok()
+                .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
+                .and_then(|m| m["text"].as_str().map(|t| t.trim().to_string()))
+                .unwrap_or_default();
+            if !words.is_empty() && !self.st.borrow().sent.contains(&name) {
+                let Some(channel) = self.owner_channel("bot").await else { return }; // not signed in yet
+                if let Err(e) = self.post(&channel, &words, false).await {
+                    return log!("could not post a message from Nova yet: {e}");
+                }
+                log!("message from Nova posted: {name}");
+                self.st.borrow_mut().sent.insert(name.clone());
+            }
+            if let Err(e) = std::fs::remove_file(&file) {
+                return log!("could not clear a posted message from Nova: {e}");
+            }
+        }
     }
 
     async fn hand_over(self: &Rc<Self>) {
@@ -1287,11 +1338,16 @@ impl App {
         if msg["guild_id"].is_null() {
             self.tell_helper(json!({ "type": "awake" })); // writing in a DM: a wake-up call can stop ringing
         }
-        let words = msg["content"].as_str().unwrap_or("").trim().to_string();
+        let mut words = msg["content"].as_str().unwrap_or("").trim().to_string();
         let shared = shared_in(&msg); // pictures count in the owner's DM, and elsewhere when she is mentioned
         let id = id_text(&msg["channel_id"]);
         let me = account.me.borrow().clone();
         let called = id_text(&msg["referenced_message"]["author"]["id"]) == me;
+        if called && msg["guild_id"].is_null() && !words.is_empty() {
+            // A reply in the DM to one of her own posts (an agent follow-up, a phone
+            // alert): she sees what it answers, so "tell it to also..." finds its thread.
+            words = with_replied(&words, msg["referenced_message"]["content"].as_str().unwrap_or(""));
+        }
         let via = if account.bot { "bot" } else { "user" };
         let dm = Channel::Discord { account: account.clone(), id: id.clone(), name: None };
         if account.bot {
@@ -1669,6 +1725,24 @@ pub async fn run(cfg: Cfg, test: Option<Test>) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn outbox_message_names_sort_by_number() {
+        assert!(MESSAGE_NAME.is_match("msg-1796631787318001.json"));
+        assert!(!MESSAGE_NAME.is_match("msg-1.tmp"));
+        assert!(!MESSAGE_NAME.is_match("job-1.json"));
+        let n: u128 = MESSAGE_NAME.captures("msg-1796631787318001.json").unwrap()[1].parse().unwrap();
+        assert_eq!(n, 1796631787318001);
+    }
+
+    #[test]
+    fn a_reply_carries_the_post_it_answers() {
+        assert_eq!(with_replied("also add tests", ""), "also add tests");
+        let got = with_replied("also add tests", "✅ Done: Fix login (thread `abc`)");
+        assert!(got.starts_with("(Replying to your earlier message: \"✅ Done: Fix login (thread `abc`)\")\n"));
+        assert!(got.ends_with("also add tests"));
+        assert!(with_replied("x", &"y".repeat(2000)).contains("y ...\")"));
+    }
 
     /// A stand-in call helper: Node running `script`, piped as nova-bridge pipes the real one.
     fn helper(script: &str) -> tokio::process::Child {

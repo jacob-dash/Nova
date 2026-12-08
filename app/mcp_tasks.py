@@ -36,6 +36,7 @@ TOOLS = [
          "title": {"type": "string"},
          "mode": {"type": "string", "enum": ["shared", "read_only"], "description": "For a single job"},
          "start_at": {"type": "string", "description": "now (default), tonight, HH:MM or an ISO time"},
+         "review": {"type": "boolean", "description": "Follow each writing job with an independent reviewer agent"},
          "plan_json": {"type": "string", "description": "Optional JSON array of jobs, as Nova's t3_team_start takes"}},
          "required": ["project", "request"]}},
     {"name": "task_status",
@@ -87,7 +88,7 @@ async def call(name, args, ctx):
         if name == "queue_task":
             if not _room():
                 return _text(f"More than {PER_HOUR} tasks queued in the last hour; wait.", error=True)
-            spec = {k: args.get(k) for k in ("project", "request", "title", "mode", "start_at") if args.get(k)}
+            spec = {k: args.get(k) for k in ("project", "request", "title", "mode", "start_at", "review") if args.get(k)}
             if args.get("plan_json"):
                 if len(str(args["plan_json"])) > 60000:
                     raise ValueError("The plan is too large")

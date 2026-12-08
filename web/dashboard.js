@@ -21,7 +21,7 @@ const MOBILE = window.matchMedia?.('(max-width:640px) and (orientation:portrait)
 // give way to one row per service in the health panel, so every service's uptime strip, status, response
 // time and stats fit on one screen. Set as html.compact so the stylesheet follows the same decision.
 const SHORT = window.matchMedia?.('(max-height:640px) and (min-width:720px)') ?? {matches: false};
-function compact() {
+function useRows() {
   const root = document.documentElement, on = SHORT.matches && !MOBILE.matches && !root.classList.contains('tv');
   root.classList.toggle('compact', on);
   return on;
@@ -63,7 +63,7 @@ function stats(app) {
   if (app.id === 'marketwall') return [[num(m.priced) ? `${m.priced}/${m.tracked}` : '-', 'priced'], [signed(m.average_change), 'avg change'],
     [num(m.advancing) ? `${m.advancing} / ${m.declining}` : '-', 'up / down']];
   if (app.id === 'hytale') return [[num(m.tps) ? m.tps.toFixed(1) : '-', 'TPS'], [num(m.online) ? String(m.online) : '-', 'online'], [duration(m.connected_seconds), 'connected']];
-  if (app.id === 'nova') return [[compact(m.calls_today), 'calls today'], [compact(m.tokens_today), 'tokens today'], [duration(m.uptime_seconds), 'uptime']];
+  if (app.id === 'nova' && 'tokens_today' in m) return [[compact(m.calls_today), 'calls today'], [compact(m.tokens_today), 'tokens today'], [duration(m.uptime_seconds), 'uptime']];
   if (app.id !== 'streamwall') return [[app.detail || '-', 'check'], [num(m.http) ? String(m.http) : '-', 'http status'], [STATUS[app.status] || '-', 'now']];
   return [[num(m.live) ? `${m.live}/${m.capacity}` : num(m.filled) ? `${m.filled}/${m.capacity}` : '-', num(m.live) ? 'live' : 'filled'],
     [compact(m.topics), 'topics'], [app.status === 'up' ? (d.auto ? 'auto' : 'manual') : '-', 'mode']];
@@ -162,7 +162,7 @@ function rowInfo(app) {
 
 function renderHealth(data) {
   const times = slots(data), n = times.length, size = data.bucket_seconds || 300;
-  const rows = [], small = compact(), apps = data.apps || [];
+  const rows = [], small = useRows(), apps = data.apps || [];
   if (small) {
     let up = 0, bad = 0;
     for (const id of APPS) { const s = apps.find(a => a.id === id)?.status; if (s === 'up') up++; else if (s === 'down' || s === 'degraded') bad++; }
@@ -205,7 +205,7 @@ function niceMax(v) {
 
 function renderLatency(data) {
   // Compact: the health rows' colour dots and response times stand in for the legend and end labels.
-  const box = $('latency-chart'), W = box.clientWidth, H = box.clientHeight, phone = MOBILE.matches, small = compact();
+  const box = $('latency-chart'), W = box.clientWidth, H = box.clientHeight, phone = MOBILE.matches, small = useRows();
   // A TV (tv.js) draws the chart's labels at 16 px instead of 11: wider margins and spacing to match.
   const tv = !!document.documentElement?.classList.contains('tv'), line = tv ? 20 : 13, lift = tv ? 6 : 4;
   const times = slots(data), maps = Object.fromEntries(APPS.map(id => [id, indexed(data.series?.[id])]));
