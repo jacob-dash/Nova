@@ -988,8 +988,9 @@ async def claudeusage(args):
 
 
 async def weblogin(args):
-    """Where to sign in to her page on the internet (with GitHub, app/weblogin.py),
-    or with "off" every browser signed out, from the running Nova."""
+    """The address of her page on the internet (signed in at the spherein.space
+    portal, app/weblogin.py), or with "off" every page open there closed, from the
+    running Nova."""
     import httpx
     port = toolkit.ctx.cfg.get("port", 8777)
     off = args[:1] == ["off"]
@@ -1004,11 +1005,13 @@ async def weblogin(args):
         return "This Nova does not have the web page yet; restart her to pick it up."
     data = reply.json()
     if off:
-        count = data.get("signed_out", 0)
-        return f"Signed out {count} browser{'' if count == 1 else 's'}. Signing in again needs GitHub."
-    if not data.get("github"):
-        return f"Signing in to <{data['url']}> is not set up yet: github_client_id and github_user_ids in config.json."
-    return f"Sign in at <{data['url']}> with GitHub. `!weblogin off` signs every browser out."
+        count = data.get("closed", 0)
+        return (f"Closed {count} open page{'' if count == 1 else 's'}. A browser still signed in at "
+                "spherein.space can open it again: sign out there to stop that.")
+    if not data.get("ready"):
+        return f"Nobody can open <{data['url']}> yet: github_user_ids in config.json is empty."
+    return (f"Open <{data['url']}> and sign in at spherein.space. `!weblogin off` closes every open page; "
+            "signing out is done at spherein.space.")
 
 
 async def keys(args):

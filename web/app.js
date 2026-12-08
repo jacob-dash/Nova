@@ -1268,7 +1268,7 @@ function connect() {
     busy = false;
     setState('disconnected, retrying…');
     // Over the internet a refused socket can mean the sign-in has lapsed or was
-    // taken back (!weblogin off): then it is the sign-in page, not another try.
+    // ended at the spherein.space portal: then it is the sign-in page, not another try.
     if (location.protocol === 'https:') {
       fetch('/api/status').then((r) => { if (r.status === 401) location.replace('/login'); }).catch(() => {});
     }

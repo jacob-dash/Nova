@@ -479,32 +479,31 @@ turned on when asked for by name.
 ### Her page in a browser, from anywhere (`web_hostname`)
 
 With `web_hostname` set in `config.json` (for example `nova.example.com`) she
-also listens on a second loopback port, `web_port` (8778), and that port is the
-only one the Cloudflare Tunnel is pointed at (`web_hostname` ->
-`http://127.0.0.1:8778`, plus a proxied CNAME to the tunnel). Her ordinary port
-is never published. Everything arriving on the second port has to be signed in,
-and the only way in is GitHub:
+also listens on a second loopback port, `web_port` (8778). Only the sphere-auth
+gateway is in front of that port (the Cloudflare Tunnel points at the gateway,
+the gateway at `http://127.0.0.1:8778`). Her ordinary port is never published.
+Nova has no sign-in of her own: everything arriving on the second port has to
+carry the gateway's v2 `X-Sphere-Auth` assertion, which it adds for a visitor
+signed in at its portal (GitHub plus a security key).
 
-1. Make a GitHub App (or OAuth App) with the callback URL
-   `https://<web_hostname>/auth/github/callback`. Put its client ID in
-   `github_client_id`, its client secret in
-   `%LOCALAPPDATA%\waifu\github-oauth.key` (or the file named by
-   `github_key_file`; never in `config.json`), and the numeric ids of the
-   accounts allowed in under `github_user_ids` (`gh api users/<name> --jq .id`).
-   Ids rather than usernames, because a username can be renamed and taken.
-2. Open `https://<web_hostname>/login` and press Sign in with GitHub. The browser
-   stays signed in for `web_session_days` (30) through a cookie only that site
-   can read. `!weblogin` in the Discord DM answers with the link.
-3. `!weblogin off` signs every browser out.
+1. Put the numeric GitHub ids of the accounts allowed in under
+   `github_user_ids` (`gh api users/<name> --jq .id`); the assertion's `sub` must
+   be one of them. Ids rather than usernames, because a username can be renamed.
+2. Open `https://<web_hostname>/`. Signed out, the gateway sends the browser to
+   its portal; `/login` on her page goes there too. `!weblogin` in the Discord DM
+   answers with the link.
+3. Sign out at the portal. `!weblogin off` closes every page open over the
+   internet, but a browser still signed in at the portal can open it again.
 
-Not signed in, a visitor gets the sign-in page and nothing else: no files, no
-API, no socket. Five failed sign-ins from one address lock that address out for
-ten minutes. The CLI's tool channel (`/mcp`) and the door that signs browsers
-out (`/api/weblogin`) are never served on that port, signed in or not.
+An assertion counts only when it is v2 (Ed25519, checked with the gateway's
+public key), names `web_hostname` itself (the Host header is not trusted), is
+fresh, and is not a guest's. Without one a visitor gets nothing: no files, no
+API, no socket. The CLI's tool channel (`/mcp`) and the Discord bridge's door
+(`/api/weblogin`) are never served on that port, signed in or not.
 Signed in, it is her whole page with everything she can do on the PC, so treat
-a signed-in browser like the PC itself and use `!weblogin off` if a phone or
-laptop goes missing. The mic key and other PC-side events stay with the page on
-the PC. The code is `app/weblogin.py`; `tests/test_weblogin.py` checks the rules.
+a signed-in browser like the PC itself and sign it out at the portal if a phone
+or laptop goes missing. The mic key and other PC-side events stay with the page
+on the PC. The code is `app/weblogin.py`; `tests/test_weblogin.py` checks the rules.
 
 ### Network, metadata and GitHub contact tools
 

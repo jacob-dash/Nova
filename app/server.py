@@ -68,8 +68,8 @@ FRAME_ANCESTORS = " ".join(
     ["'self'"] + sorted({f"{w.scheme}://{h}:{w.port or 80}" for w in _WALLS for h in ("127.0.0.1", "localhost")})
 )
 LOOPBACK = {"127.0.0.1", "localhost", "::1"}
-# Her page on the internet: a second port, behind a sign-in, for the tunnel (see weblogin.py).
-GATE = weblogin.Gate(CFG, ROOT / "data")
+# Her page on the internet: a second port, behind the sphere-auth gateway, for the tunnel (see weblogin.py).
+GATE = weblogin.Gate(CFG)
 # The App Monitor on the internet: a third port, read-only, for the tunnel (see statuspage.py).
 STATUS = statuspage.StatusPort(CFG)
 
@@ -883,8 +883,9 @@ async def status():
 
 @app.post("/api/weblogin")
 async def web_login(request: Request):
-    """For the Discord bridge's !weblogin: where to sign in to her page over the
-    internet (with GitHub), or with {"action": "off"} every browser signed out.
+    """For the Discord bridge's !weblogin: the address of her page over the internet
+    (signing in is at the sphere-auth gateway's portal), or with {"action": "off"}
+    every page open over the internet closed. Signing out is done at the portal.
     Only ever answered on the local port (weblogin.LOCAL_ONLY_PATHS)."""
     try:
         body = await request.json()
@@ -893,14 +894,14 @@ async def web_login(request: Request):
     if not GATE.enabled or not GATE.listening:
         return JSONResponse({"error": "The web page is not switched on (web_hostname in config.json)."}, status_code=409)
     if isinstance(body, dict) and body.get("action") == "off":
-        count = GATE.sign_out_all()
-        for session in [s for s in sessions if s.web]:
+        closed = [s for s in sessions if s.web]
+        for session in closed:
             try:
                 await session.ws.close(code=1008)
             except Exception:
                 pass  # already gone
-        return {"signed_out": count}
-    return {"url": GATE.origin + "/login", "github": GATE.github_ready}
+        return {"closed": len(closed)}
+    return {"url": GATE.origin + "/", "ready": GATE.ready}
 
 
 @app.get("/api/ipgeolocation")
@@ -1479,7 +1480,7 @@ def main():
             door.set_inheritable(True)
             listen.append(door)
             GATE.listening = True
-            print(f"Her page on the internet: {GATE.origin} (port {GATE.port}, sign in with GitHub)")
+            print(f"Her page on the internet: {GATE.origin} (port {GATE.port}, signed in through the sphere-auth gateway)")
         except OSError as e:
             door.close()
             print(f"[weblogin] port {GATE.port} could not be opened ({e}); the web page is off.")
