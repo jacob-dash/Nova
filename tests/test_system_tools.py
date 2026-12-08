@@ -72,7 +72,21 @@ class SphereAppTests(unittest.TestCase):
         self.assertEqual(tools.approval_level("sphere_app"), "safe")
 
     def test_restart_of_a_hand_started_app_is_refused(self):
-        self.assertIn("Not restarted", run("sphere_app", {"action": "restart", "name": "zenith"}))
+        # an app with a "none" recipe; zenith was the example until it got its SphereNoo task on 2026-12-08
+        fake_run = AsyncMock(side_effect=AssertionError("must not run anything"))
+        service = {"id": "doujinvault", "name": "DoujinVault"}
+        with patch.dict(g, _run=fake_run):
+            out = asyncio.run(g["_restart"](SimpleNamespace(cfg={}), service))
+        self.assertIn("Not restarted", out)
+        fake_run.assert_not_awaited()
+
+    def test_panel_restart_keeps_its_game_instances(self):
+        fake_run = AsyncMock(return_value=(0, "SphereNoo is back"))
+        with patch.dict(g, _run=fake_run), patch.object(Path, "exists", return_value=True):
+            run("sphere_app", {"action": "restart", "name": "zenith"})
+        argv = fake_run.await_args.args[0]
+        self.assertIn("SphereNoo", argv)
+        self.assertIn("-KeepChildren", argv)
 
     def test_task_restart_uses_the_safe_script(self):
         fake_run = AsyncMock(return_value=(0, "VPN is back"))

@@ -7,12 +7,13 @@ starts and stops it and puts it on https://anime.<domain> through the Cloudflare
 Tunnel, with the same publish_subdomain and remove_subdomain tools the user can
 ask for by hand (plugins/cloudflare_sites.py).
 
-The site has its own sign-in, "Continue with GitHub", for the GitHub accounts
-allowed in %LOCALAPPDATA%\\AnimeViewer\\github.json (the same account as
-NewsMap). Nothing but the sign-in page is served without it.
+Sign-in is the sphere-auth gateway's (auth.spherein.space): the site trusts only
+its v2 assertion, for the owner accounts in %LOCALAPPDATA%\\AnimeViewer\\access.json.
 
-Once started it stays started: a note in the data folder says so, and the
-background job brings the server back after a restart of the PC or of Nova.
+Once started it stays started: a note in the data folder (data/anime-site.on) says
+so, and NewsMap (server/animesite.js) brings the server back within seconds whenever
+it is down, started detached so it outlives Nova and NewsMap. NewsMap is its only
+keeper since 2026-12-08; this plugin had a second keep-alive loop of its own.
 
 config.json, all optional: "anime_dir" (default ~/Desktop/AnimeViewer),
 "animdl_dir" (default ~/animdl), "anime_port" (8796), "anime_subdomain" ("anime").
@@ -26,7 +27,6 @@ import httpx
 
 from app import toolkit
 
-CHECK_SECONDS = 60
 ACTIONS = ("start", "stop", "status", "signin_link")   # signin_link now only says how to sign in
 
 
@@ -138,8 +138,8 @@ async def anime_site(args, ctx):
             return (f"AnimeViewer is {'running' if up else 'not running'} on this PC (port {s['port']}), {wanted}. "
                     f"Its address is {address}. " + (await _cloudflare("list_subdomains", {}, ctx) if up else ""))
         if action == "signin_link":
-            return (f"There is no sign-in link any more: open {address} on the device and choose "
-                    "\"Continue with GitHub\" (the user's own GitHub account, the same one NewsMap uses).")
+            return (f"There is no sign-in link any more: open {address} on the device and sign in at the "
+                    "sphere-auth gateway (GitHub + security key), like every spherein.space site.")
         if action == "stop":
             s["flag"].unlink(missing_ok=True)
             stopped = await _kill(ctx, s)
@@ -155,19 +155,6 @@ async def anime_site(args, ctx):
         s["flag"].write_text("on", encoding="utf-8")
         published = await _cloudflare("publish_subdomain", {"name": s["label"], "service": f"http://localhost:{s['port']}"}, ctx)
         return (f"AnimeViewer is running on this PC. {published} Address for the phone: {address} "
-                "(a new device signs in once with \"Continue with GitHub\").")
+                "(a new device signs in once at the sphere-auth gateway).")
     except (OSError, httpx.HTTPError) as e:
         return f"Could not {action.replace('_', ' ')}: {e}"
-
-
-@toolkit.background
-async def keep_running(ctx):
-    """Once started, the server comes back by itself after a restart."""
-    while True:
-        try:
-            s = _settings(ctx)
-            if s["flag"].exists() and not await _healthy(s["port"]):
-                await asyncio.to_thread(_spawn, s)
-        except Exception:   # a missing folder today is not a reason to stop watching
-            pass
-        await asyncio.sleep(CHECK_SECONDS)

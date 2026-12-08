@@ -51,10 +51,12 @@ RESTARTS = {
                                                      "the user said not to restart it without asking while that is up"},
     "doujinvault": {"none": "NewsMap restarts the vault engine by itself about 15 s after it stops, and it is "
                             "usually locked; leave it to the user"},
-    "zenith": {"none": "the Zenith panel is started by hand from its folder; restarting it can take its game "
-                       "instances down with it, so leave that to the user or a coding agent"},
-    "partychat": {"none": "the party chat relay is started by hand from its folder"},
-    "anime": {"none": "Nova's keep-alive starts Anime again by itself; if it is stuck, a coding agent should look"},
+    # Since 2026-12-08 both run under scheduled tasks (Zenith\run-hidden.vbs). The panel is stopped on its own,
+    # without its children, so the zenith.exe game instances keep running and re-attach.
+    "zenith": {"task": "SphereNoo", "port": 8080, "keep_children": True,
+               "note": "Game instances keep running and re-attach to the new panel."},
+    "partychat": {"task": "SphereChat", "port": 8090},
+    "anime": {"none": "NewsMap starts Anime again by itself within seconds (server/animesite.js); if it is stuck, a coding agent should look"},
     "hytale": {"none": "the Hytale proxies are Orbi's instances now: restart orbi instead"},
 }
 
@@ -184,7 +186,8 @@ async def _restart(ctx, service):
         if not RESTART_SCRIPT.exists():
             return f"Not restarted: {RESTART_SCRIPT.name} is missing, and it is the safe way to restart a task-run app."
         code, out = await _run(["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(RESTART_SCRIPT),
-                                "-Task", str(recipe["task"]), "-Port", str(int(recipe["port"]))], 240)
+                                "-Task", str(recipe["task"]), "-Port", str(int(recipe["port"]))]
+                               + (["-KeepChildren"] if recipe.get("keep_children") else []), 240)
         verdict = "is back up" if code == 0 else "did not come back cleanly"
         return f"{service['name']} {verdict} (exit code {code}).{note}\n{out[-1200:]}"
     if recipe.get("npm"):
