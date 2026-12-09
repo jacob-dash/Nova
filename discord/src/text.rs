@@ -32,6 +32,32 @@ pub fn prefix_u16(s: &str, n: usize) -> usize {
     s.len()
 }
 
+re!(STRAY_TAG, Regex, r"\[[a-z]{2,16}\][ \t]*");
+
+/// Her reply without the body tags she made up. The known ones ([happy],
+/// [nod]) are taken out by name (nova.rs); a model now and then invents one
+/// ([shrug]), and that is not for reading either. Taken out: one lowercase
+/// word in square brackets. Left alone: an index (list[i]), a markdown link
+/// or reference ([text](url), [a][b]) and anything inside code.
+pub fn without_stray_tags(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut kept = 0;
+    for found in STRAY_TAG.find_iter(raw) {
+        let before = raw[..found.start()].chars().next_back();
+        let close = found.start() + raw[found.start()..].find(']').unwrap_or(0);
+        let after = raw[close + 1..].chars().next();
+        let in_code = raw[..found.start()].matches('`').count() % 2 == 1;
+        let attached = before.is_some_and(|c| c.is_alphanumeric() || matches!(c, '_' | ')' | ']'));
+        if in_code || attached || matches!(after, Some('(' | '[')) {
+            continue;
+        }
+        out.push_str(&raw[kept..found.start()]);
+        kept = found.end();
+    }
+    out.push_str(&raw[kept..]);
+    out
+}
+
 re!(SENTENCE_END, Fancy, r#"[.!?…]["')\]]*(?= )"#);
 re!(LEADING_GAP, Regex, r"^(?:\s*\n| +)");
 re!(FENCE, Regex, r"(?m)^```.{0,30}$");
@@ -795,6 +821,16 @@ pub fn stamp(ms: f64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_tag_she_made_up_is_not_posted() {
+        assert_eq!(without_stray_tags("[shrug] Turns out I can't."), "Turns out I can't.");
+        assert_eq!(without_stray_tags("Fine. [shrug] Whatever.\n\n[facepalm] Really."), "Fine. Whatever.\n\nReally.");
+        // What is not a tag stays: an index, a link, a reference, code, a number, capitals.
+        for kept in ["list[i] and row[index]", "[the page](https://example.com)", "[one][two]", "`git commit [options]`", "```\nrun [options]\n```", "see [1] and [TODO]", "[two words]"] {
+            assert_eq!(without_stray_tags(kept), kept);
+        }
+    }
 
     #[test]
     fn short_text_is_one_piece() {

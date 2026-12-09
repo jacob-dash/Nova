@@ -702,6 +702,52 @@ async def tell_page(**event) -> bool:
     return True
 
 
+# ------------------------------------------------------------------ mic ----
+# Her mic is one switch for every page of hers on this PC (the Market Wall's, a
+# browser tab), so the mic key, Pepsi's strip (GET /api/mic) and each page's mic
+# button always agree. Only one page listens at a time: one that switches on
+# switches the others off, and every page is told whether any is listening.
+def _local_pages():
+    return [s for s in sessions if not s.remote and not s.web]
+
+
+def _mic_listening(pages=None) -> bool:
+    return any((getattr(s, "mic", None) or (False, False))[0] for s in (pages or _local_pages()))
+
+
+async def mic_key() -> bool:
+    """The mic key: off on every page when any listens, else on in the newest
+    page you can see (the newest page when none says it is shown)."""
+    pages = _local_pages()
+    if not pages:
+        return False
+    if _mic_listening(pages):
+        for page in pages:
+            await page.send(type="mic_set", on=False)
+    else:
+        shown = [s for s in pages if getattr(s, "shown", True)]
+        await (shown or pages)[-1].send(type="mic_set", on=True)
+    return True
+
+
+async def _mic_reported(session, on: bool, hearing: bool, shown: bool):
+    before = _mic_listening()
+    was_on = (getattr(session, "mic", None) or (False, False))[0]
+    session.mic, session.shown = (on, hearing), shown
+    pages = _local_pages()
+    if session not in pages:
+        return
+    if on and not was_on:
+        for page in pages:
+            if page is not session and (getattr(page, "mic", None) or (False, False))[0]:
+                await page.send(type="mic_set", on=False, quiet=True)
+    now = _mic_listening(pages)
+    if now != before:
+        for page in pages:
+            await page.send(type="mic_shared", listening=now)
+
+
+toolkit.ctx.mic_key = mic_key
 toolkit.ctx.cfg, toolkit.ctx.memory = CFG, memory
 toolkit.ctx.data_dir, toolkit.ctx.say = ROOT / "data", speak_up
 toolkit.ctx.tell_page = tell_page
@@ -816,7 +862,12 @@ async def websocket(ws: WebSocket):
             elif kind == "settings":
                 session.auto_approve = bool(msg.get("auto_approve"))
             elif kind == "mic":   # the page's mic switch and whether it hears you (GET /api/mic)
-                session.mic = (bool(msg.get("on")), bool(msg.get("hearing")))
+                await _mic_reported(session, bool(msg.get("on")), bool(msg.get("hearing")),
+                                    msg.get("shown") is not False)
+            elif kind == "mic_off":  # a page's mic button while another page listens
+                if not session.remote and not session.web:
+                    for page in _local_pages():
+                        await page.send(type="mic_set", on=False)
             elif kind == "remote":
                 # Not the page: a client speaking for the user from somewhere
                 # else, such as the Discord bridge (see Session.report).
@@ -825,6 +876,12 @@ async def websocket(ws: WebSocket):
         pass
     finally:
         sessions.remove(session)
+        if (getattr(session, "mic", None) or (False, False))[0] and not session.web and not _mic_listening():
+            for page in _local_pages():   # the page that listened is gone
+                try:
+                    await page.send(type="mic_shared", listening=False)
+                except Exception:
+                    pass
         await session.cancel()
 
 
@@ -1476,7 +1533,7 @@ async def watch_the_loop():
                 continue
             if not dumped:
                 dumped = True
-                print(f"[watchdog] the event loop has not run for {stalled:.0f} s; stacks follow", flush=True)
+                print(f"[watchdog] {time.strftime('%H:%M:%S')} the event loop has not run for {stalled:.0f} s; stacks follow", flush=True)
                 try:
                     faulthandler.dump_traceback(file=sys.stderr, all_threads=True)
                     sys.stderr.flush()

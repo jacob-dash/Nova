@@ -8,7 +8,8 @@ SHAPE is auto, square, portrait or landscape; QUALITY is low, medium, high or
 "-" for the usual one. It prints one line of JSON: {"path": "..."} for the
 file that was made, or {"error": "..."} with a plain reason. The work, the
 subscription-only generation and error wording are in plugins/image_gen.py,
-the same code Nova's generate_image tool runs. There is no image API key."""
+the same code Nova's generate_image tool runs (Codex on the ChatGPT plan by
+default). There is no image API key."""
 import json
 import sys
 from pathlib import Path

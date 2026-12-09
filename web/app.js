@@ -319,6 +319,8 @@ const ECHO_TAIL_MS = 400;          // after she stops talking, wait for the room
 const PHANTOMS = new Set(['you', 'thank you', 'thanks', 'thanks for watching', 'bye', 'okay', 'so', 'the']);
 
 let mic = null;                    // { stream, source, tap } while the mic is on
+let micShared = false;             // some page of hers on this PC is listening (the server says, 'mic_shared')
+let wallShown = true;              // inside the Market Wall: whether she is the one showing
 let hearing = false;               // you are mid-sentence right now
 let transcribing = 0;
 let blocks = [], preRoll = [], pending = [];
@@ -384,10 +386,9 @@ function setMic(on) {
 // The mic key ("listen_hotkey", from any window: plugins/hotkeys.py) flips the switch.
 // You may be looking elsewhere, so the new state is also put up as a note.
 let micNote = null;
-async function toggleMic() {
+async function toggleMic(on = !$('opt-mic').checked) {
   if (!status.stt) return;
   stir();
-  const on = !$('opt-mic').checked;
   await setMic(on);
   if (on && !mic) return;            // blocked: micOn has said why
   micNote?.remove();
@@ -932,6 +933,13 @@ function onEvent(ev) {
       break;
     case 'error': addNote(ev.message); break;
     case 'mic_toggle': toggleMic(); break;
+    // The mic key, or another page switching on: her mic is one switch across her pages (server.py mic_key).
+    case 'mic_set':
+      if (!!ev.on !== $('opt-mic').checked || (ev.on && !mic)) {
+        if (ev.quiet) setMic(!!ev.on); else toggleMic(!!ev.on);
+      }
+      break;
+    case 'mic_shared': micShared = !!ev.listening; refreshState(); break;
     // The stop key ("stop_hotkey", from any window: plugins/hotkeys.py). The server
     // ends the reply itself; here her voice stops and what she had not yet said
     // is dropped, so the 'done' that follows does not speak the rest of it.
@@ -958,7 +966,7 @@ function refreshState() {
   if (!busy && !speaking && !hearing) {
     calmTimer = setTimeout(() => { setEmotion('neutral'); if (!streaming) showCaption(''); }, 6000);
   }
-  $('btn-mic').classList.toggle('on', !!mic);
+  $('btn-mic').classList.toggle('on', !!mic || micShared);   // on while any of her pages on this PC listens
   $('btn-mic').classList.toggle('hearing', hearing);
   $('state').classList.toggle('mic-off', status.stt && !mic);
   reportMic();
@@ -969,9 +977,11 @@ function refreshState() {
 }
 
 // The server keeps what the mic is doing (GET /api/mic) for the left monitor's strip; sent only on a change.
+// It also says whether this page can be seen, so the mic key switches on the page you are looking at.
 let micReported = '';
 function reportMic() {
-  const now = JSON.stringify({ type: 'mic', on: !!mic, hearing: !!hearing });
+  const shown = document.visibilityState === 'visible' && wallShown;
+  const now = JSON.stringify({ type: 'mic', on: !!mic, hearing: !!hearing, shown });
   if (now === micReported || ws?.readyState !== WebSocket.OPEN) return;
   micReported = now;
   ws.send(now);
@@ -1412,7 +1422,12 @@ async function init() {
     armIdleTimer();
   });
 
-  $('btn-mic').addEventListener('click', () => setMic(!$('opt-mic').checked));
+  $('btn-mic').addEventListener('click', () => {
+    // Another page is the one listening: the button switches her mic off there, as the mic key would.
+    if (!mic && micShared && ws?.readyState === WebSocket.OPEN) return ws.send(JSON.stringify({ type: 'mic_off' }));
+    setMic(!$('opt-mic').checked);
+  });
+  document.addEventListener('visibilitychange', reportMic);
   $('opt-mic').addEventListener('change', (e) => setMic(e.target.checked));
   if (status.stt && $('opt-mic').checked) {
     // Browsers only start audio after a click, so resume on the first one if needed.
@@ -1445,7 +1460,11 @@ async function init() {
     setInterval(tellWall, 2000);
     // The wall says whether she is the one showing; behind the charts she is not drawn.
     addEventListener('message', (event) => {
-      if (event.source === window.parent && event.data?.wall === 'view') Avatar.setVisible(!!event.data.shown);
+      if (event.source === window.parent && event.data?.wall === 'view') {
+        Avatar.setVisible(!!event.data.shown);
+        wallShown = !!event.data.shown;
+        reportMic();
+      }
     });
   }
 

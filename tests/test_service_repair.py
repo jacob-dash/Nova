@@ -225,6 +225,19 @@ class RepairTests(unittest.IsolatedAsyncioTestCase):
         await rig.tick([app("hytale", "degraded", fault="disconnected"), app("x", "down")], quiet, times=3)
         self.assertEqual([s["title"].split()[2] for s in rig.started], ["Hytale"])
 
+    async def test_one_timeout_after_a_long_unhealthy_spell_sends_no_job(self):
+        # Flights 2026-12-08: minutes of "ok: false" (left alone by repair_on), then one sample in which every
+        # service timed out because the monitor stalled, sent a job for "disconnected".
+        rig = Rig(self.tmp.name)
+        svc = {"flights": {"id": "flights", "name": "Flights", "repair_on": ["down", "disconnected"], "repair_after_minutes": 5}}
+        await rig.tick([app("flights", "degraded")], svc, times=60)          # 5 min of "unhealthy": not repaired
+        self.assertEqual(rig.started, [])
+        await rig.tick([app("flights", "down")], svc)                          # one timeout
+        self.assertEqual(rig.started, [])
+        self.assertEqual(rig.repairer.snapshot("flights")["streak"], 1)
+        await rig.tick([app("flights", "down")], svc, times=60)               # a real 5-minute outage still gets one
+        self.assertEqual(len(rig.started), 1)
+
     async def test_repair_after_minutes_waits_out_a_short_fault(self):
         rig = Rig(self.tmp.name)
         slow = {"hytale": {"id": "hytale", "name": "Hytale", "repair_after_minutes": 10}}

@@ -79,32 +79,39 @@ screenshots, ordered left to right, and rectangle coordinates use fractions of
 that monitor's width and height. Out-of-bounds regions and screenshots older than
 two minutes are rejected. Outlines last 1–15 seconds and clear automatically.
 
-## Claude illustrations without an image bill
+## Pictures without an image bill
 
-`generate_image`, Discord `!image`, and Discord `!draw` now call the existing
-Claude Code subscription CLI to write a self-contained SVG illustration. The
-local `resvg-py` renderer converts that drawing to a PNG which is saved in
-`%LOCALAPPDATA%\waifu\images` and attached using the existing delivery path.
-
-This supports vector drawings, logos, diagrams, posters and stylized scenes.
-Claude does not natively render photorealistic raster images; this feature does
-not claim equivalent output. It consumes the existing Claude subscription's
-usage allowance. There is no OpenAI/Codex image tool, fal connection, separate
-image API key, or paid fallback. If the subscription CLI is missing, signed out
-or limited, the request fails with an explanation. It never calls the generic
-completion function that could fall back to a billed API.
-
-Configuration:
+`generate_image`, Discord `!image`, and Discord `!draw` make pictures on the
+owner's subscriptions. The PNG is saved in `%LOCALAPPDATA%\waifu\images` and
+attached using the existing delivery path. There is no separate image API key
+or paid fallback: if a provider is signed out or limited, the request fails
+with an explanation.
 
 ```json
 {
-  "image_provider": "claude-svg",
+  "image_provider": "codex",
   "image_hourly_limit": 30
 }
 ```
 
-`image_claude_model` optionally overrides the model; otherwise the configured
-Claude tool model is used. Shape selects square, portrait or landscape PNG.
+**`codex` (default):** real raster images (photos, art, scenes, text in the
+picture) from the Codex CLI's built-in image tool, on the ChatGPT plan. Nova
+runs `codex exec` headless with no shell, plugins or MCP servers, so the
+description can't make it do anything else, then copies the PNG out of
+`~/.codex/generated_images/<thread>` and deletes that folder. About 30-60 s
+a picture, 5 minutes at most.
+
+- Codex must be signed in with ChatGPT once: `codex login` (T3 Code's copy in
+  `~/.t3/tools/codex/<version>/bin/codex.exe` is used unless `codex_path` is set).
+- T3 Code's own Codex threads can't make images: T3 hands Codex a token for
+  `api.openai.com` (its token-sharing provider), and Codex only offers the image
+  tool on a real ChatGPT sign-in. That is why this runs Codex directly.
+- `image_codex_model` picks the model; empty means Codex's configured default.
+
+**`claude-svg`:** the Claude Code subscription writes an SVG, rendered locally
+to PNG with `resvg-py`. Good for vector drawings, logos and diagrams; no
+photorealism. `image_claude_model` optionally overrides the model; otherwise
+the configured Claude tool model is used. Shape selects square, portrait or landscape PNG.
 Legacy quality flags are accepted for Discord compatibility and do not select
 an additional paid tier. Install dependencies with Nova's setup script; the new
 renderer is included in `requirements.txt`. SVG scripts, styles, entities,

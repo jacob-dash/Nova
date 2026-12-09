@@ -7,7 +7,8 @@ the conversation in its own session; Nova's memory.db stays the record of
 truth, and whenever the two could differ (a cancelled reply, a folded
 summary, a turn answered by the API) the process is replaced by a fresh one
 that is handed the conversation as text. A session that is still in step is
-picked up again with --resume after a crash or a restart of Nova.
+picked up again with --resume after a crash or a restart of Nova, and after
+the process was closed for sitting idle (IDLE_MINUTES, see close_if_idle).
 
 The CLI gets no built-in tools. It sees Nova's tools through the MCP endpoint
 that server.py serves at /mcp, and that endpoint cannot run anything: a
@@ -45,6 +46,10 @@ PREFIX = f"mcp__{SERVER}__"
 TOKEN = secrets.token_urlsafe(32)    # only the CLI we start knows it; new on every run
 STREAM_LIMIT = 64 * 1024 * 1024      # one output line can carry a screenshot
 RETRY_SECONDS = 120                  # how long a broken CLI is left alone
+# A live process idle this long is closed; the next turn starts it again with --resume, which costs
+# a second or two once. It held about 350 MB doing nothing between turns (measured 2026-12-08).
+# "claude_cli_idle_minutes" in config.json changes it; 0 keeps it open for good, as before.
+IDLE_MINUTES = 10
 LIMIT_RETRY_SECONDS = 900
 LOGIN_RETRY_SECONDS = 1800
 
@@ -225,6 +230,61 @@ class Backend:
         self.pending = {}       # tool call id -> future of its MCP result
         self.down_until = 0.0
         self.down_reason = ""
+        self.used = time.monotonic()   # when the process last did anything (see close_if_idle)
+        self.idle_seconds = IDLE_MINUTES * 60
+        self.reaper = None
+
+    def touch(self):
+        self.used = time.monotonic()
+
+    # ---- closing an idle process ----
+    def watch_idle(self, cfg):
+        """Start the task that closes the process once it has sat idle (one per process life)."""
+        try:
+            minutes = float(cfg.get("claude_cli_idle_minutes", IDLE_MINUTES))
+        except (TypeError, ValueError):
+            minutes = IDLE_MINUTES
+        self.idle_seconds = max(0.0, minutes) * 60
+        self.touch()
+        if self.idle_seconds and (self.reaper is None or self.reaper.done()):
+            self.reaper = asyncio.create_task(self._reap())
+
+    async def _reap(self):
+        while self.proc is not None:
+            await asyncio.sleep(min(60.0, max(5.0, self.idle_seconds / 4)))
+            if await self.close_if_idle():
+                return
+
+    async def close_if_idle(self, now=None) -> bool:
+        """Close the process if no turn is in flight and nothing has used it for idle_seconds.
+        Done under the lock, so a turn or prepare() that wants it either finishes first or
+        waits and then finds no process: start() resumes the session (the note in
+        session.json stays) exactly as after a restart of Nova. True when it is gone."""
+        def idle():
+            p = self.proc
+            if p is None or not p.alive():
+                return True
+            waiting = any(not f.done() for f in self.pending.values())
+            return p.clean and not waiting and (now or time.monotonic()) - self.used >= self.idle_seconds
+        if not self.idle_seconds or not idle() or self.lock.locked():
+            return self.proc is None
+        async with self.lock:
+            if not idle():   # a turn began while the lock was being taken
+                return False
+            p, self.proc = self.proc, None
+            if p is None:
+                return True
+            if p.alive():
+                print(f"[cli] closing the idle Claude CLI after {round(self.idle_seconds / 60)} min; "
+                      "the next turn resumes its session")
+                p.kill()
+                try:   # gone for good before anything may resume the same session
+                    await asyncio.wait_for(p.p.wait(), 10)
+                except (TimeoutError, OSError):
+                    pass
+            for task in p.tasks:
+                task.cancel()
+            return True
 
     # ---- tool results, handed from Nova's chat loop to the waiting MCP call ----
     def result_for(self, call_id):
@@ -328,7 +388,13 @@ class Backend:
 
     async def start(self, cfg, system, rows, new_user, model):
         """A process whose session matches rows: the live one, a resumed one,
-        or a new one that will be handed the conversation as text."""
+        or a new one that will be handed the conversation as text. Each call
+        counts as use, for closing it when idle."""
+        p = await self._start(cfg, system, rows, new_user, model)
+        self.watch_idle(cfg)
+        return p
+
+    async def _start(self, cfg, system, rows, new_user, model):
         p = self.proc
         if p and p.alive() and not p.fresh and not p.clean:
             await self.settle(p)  # the last turn was cut off
@@ -482,6 +548,7 @@ async def prepare(cfg, system, rows, busy, images=None):
                 warm = CliTurn(cfg, system(), now, PRIME, images() if images else None)
                 await warm._send(p)
                 await asyncio.wait_for(warm._listen(_silent, False), 90)
+            _b.touch()
             _debug(cfg, "prepared", p.model, "fresh" if p.fresh else "in step")
         except (TimeoutError, CliError) as e:
             _b.fail(e if str(e) else "the Claude CLI did not answer in time")
@@ -653,6 +720,7 @@ class CliTurn:
         p.mark = self.rows[-1][0] if self.rows else 0
         p.fresh = p.clean = False
         _b.save(p)
+        _b.touch()
         await p.send({"type": "user", "message": {"role": "user", "content": content}})
         self.proc = p
 
@@ -686,6 +754,7 @@ class CliTurn:
                     raise CliError(str(event.get("result") or event.get("subtype") or "error"))
                 p.clean = True
                 _b.save(p)
+                _b.touch()
                 if self.refused:
                     raise llm.Refused()
                 return text, []

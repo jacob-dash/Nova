@@ -204,13 +204,48 @@ class SessionTests(unittest.IsolatedAsyncioTestCase):
         run.assert_not_awaited()
 
 
+SVG = {'image_provider': 'claude-svg'}
+
+
 class ImageTests(unittest.IsolatedAsyncioTestCase):
+    async def test_codex_picture_is_copied_out_and_its_folder_removed(self):
+        import io as _io
+        png = _io.BytesIO()
+        Image.new('RGB', (8, 8), 'red').save(png, 'PNG')
+        with tempfile.TemporaryDirectory() as home, tempfile.TemporaryDirectory() as folder:
+            made = Path(home) / 'generated_images' / 'thread-1'
+            made.mkdir(parents=True)
+
+            def run(command, task, timeout):
+                (made / 'exec-1.png').write_bytes(png.getvalue())
+                self.assertIn('--disable', command)
+                self.assertEqual(command[-1], '-')
+                self.assertIn('"A fox"', task)
+                self.assertIn('portrait', task)
+                return 0, [{'type': 'thread.started', 'thread_id': 'thread-1'}, {'type': 'turn.completed'}]
+
+            with patch.dict(image_globals, FOLDER=Path(folder), CODEX_HOME=Path(home), _codex_run=run,
+                            _recent=Mock(return_value=0), codex_exe=Mock(return_value='codex.exe')):
+                path = await image_globals['create_async']('A fox', 'portrait', cfg={})
+            self.assertTrue(path.is_file())
+            self.assertEqual(Path(path).parent, Path(folder))
+            self.assertFalse(made.exists())
+
+    async def test_codex_signed_out_says_so(self):
+        events = [{'type': 'thread.started', 'thread_id': 't'},
+                  {'type': 'turn.failed', 'error': {'message': 'Your refresh token was revoked. Please sign in again.'}}]
+        with tempfile.TemporaryDirectory() as home, patch.dict(image_globals, CODEX_HOME=Path(home), _recent=Mock(return_value=0),
+                                                                _codex_run=Mock(return_value=(1, events)), codex_exe=Mock(return_value='codex.exe')):
+            with self.assertRaises(image_globals['ImageError']) as error:
+                await image_globals['create_async']('A fox', cfg={'image_provider': 'codex'})
+        self.assertIn('codex login', str(error.exception))
+
     async def test_claude_subscription_illustration_renders_png(self):
         from app import cli
         svg = '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100"><rect width="100" height="100" fill="pink"/><circle cx="50" cy="50" r="20" fill="purple"/></svg>'
         with tempfile.TemporaryDirectory() as folder, patch.dict(image_globals, FOLDER=Path(folder)):
             with patch.object(cli, 'usable', return_value=True), patch.object(cli, 'complete', AsyncMock(return_value=svg)) as complete:
-                path = await image_globals['create_async']('A fox', 'portrait', cfg={'claude_tool_model': 'sonnet'})
+                path = await image_globals['create_async']('A fox', 'portrait', cfg={'claude_tool_model': 'sonnet', 'image_provider': 'claude-svg'})
                 self.assertTrue(path.is_file())
                 with Image.open(path) as image:
                     self.assertEqual(image.size, (1024, 1536))
@@ -225,13 +260,13 @@ class ImageTests(unittest.IsolatedAsyncioTestCase):
             with patch.object(cli, 'usable', return_value=True), patch.object(cli, 'complete', AsyncMock(side_effect=cli.CliError('limit'))) as complete:
                 with patch('httpx.post') as post:
                     with self.assertRaises(image_globals['ImageError']) as error:
-                        await image_globals['create_async']('A fox')
+                        await image_globals['create_async']('A fox', cfg=SVG)
                     self.assertIn('No paid fallback', str(error.exception))
                     post.assert_not_called()
                     complete.assert_awaited_once()
             with patch.object(cli, 'usable', return_value=False), patch.object(cli, 'complete', AsyncMock()) as complete:
                 with self.assertRaises(image_globals['ImageError']):
-                    await image_globals['create_async']('A fox')
+                    await image_globals['create_async']('A fox', cfg=SVG)
                 complete.assert_not_awaited()
 
     def test_svg_rejects_scripts_external_resources_and_entities(self):

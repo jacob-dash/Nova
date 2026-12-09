@@ -6,6 +6,7 @@ import json
 import math
 import os
 import re
+import ssl
 import time
 from collections import Counter
 from contextlib import asynccontextmanager, suppress
@@ -17,9 +18,12 @@ from fastapi import APIRouter
 from fastapi.responses import FileResponse
 
 from .phone_alerts import Alerter
-from .repair import Repairer
+from .repair import CHECK_SECONDS, Repairer
 
-INTERVAL = 5
+# Seconds between looks at every service. 15 since 2026-12-08 (was 5): phone alerts wait 60 s of
+# trouble anyway (now four looks), and the repairer's check counts are set for this pace (app/repair.py).
+INTERVAL = CHECK_SECONDS
+_TLS = ssl.create_default_context()   # one for every client made here: building one costs ~18 ms of processor
 BUCKET = 300          # 5-minute buckets
 WINDOW = 24 * 3600    # kept and shown: 24 hours
 ROOT = Path(__file__).resolve().parent.parent
@@ -35,6 +39,24 @@ monitor = None   # the running Monitor, for plugins/service_repair.py
 # every 5 s (74 GB a day over loopback, 50 ms of processor and 30 MB of scratch memory a time,
 # measured 2026-12-07) for two numbers that move a few times an hour. Health is still read every tick.
 SLOW_STATS = {"newsmap": 60}
+
+
+def _mtime(path):
+    """A file's modification time (ns), or None when it is not there: what cached readings are keyed on."""
+    try:
+        return os.stat(path).st_mtime_ns
+    except OSError:
+        return None
+
+
+async def _get(client, url, headers=None):
+    """GET on the shared client. A kept connection that the app closed just as it was reused fails
+    before anything is answered; that one is tried once more, on a new connection, so it is never
+    counted as the app being down."""
+    try:
+        return await client.get(url, headers=headers)
+    except (httpx.RemoteProtocolError, httpx.ReadError, httpx.WriteError):
+        return await client.get(url, headers=headers)
 
 
 def number(value):
@@ -98,6 +120,26 @@ class Monitor:
         self.repair.on_event = self.alerts.repair_event
         self.pings = set()
         self.slow_stats = {}   # app id -> (when read, its SLOW_STATS figures), see probe()
+        self._client = None    # one HTTP client for every look, so connections and TLS setup are reused
+        self._listed = None    # (what it was built from, the service list), see services()
+        self._game = None      # (what it was read from, the game folder), see game_folder()
+
+    def client(self):
+        """The shared HTTP client. Connections are kept between looks (longer than the gap between
+        two), so a look is a request on an open socket, not a new connection and a new client."""
+        if self._client is None or self._client.is_closed:
+            self._client = httpx.AsyncClient(
+                timeout=2.5, trust_env=False, follow_redirects=False, verify=_TLS,
+                limits=httpx.Limits(max_connections=64, max_keepalive_connections=48,
+                                    keepalive_expiry=INTERVAL * 2 + 5),
+            )
+        return self._client
+
+    async def close(self):
+        if self._client is not None:
+            with suppress(Exception):
+                await self._client.aclose()
+            self._client = None
 
     def record(self, now, apps):
         start = int(now // BUCKET * BUCKET)
@@ -154,9 +196,25 @@ class Monitor:
         The five built in below have their own readers. "services" in config.json adds
         more (checked over HTTP or by port) and can set any key above on a built-in one
         by using its id. Nothing else has to change for a new service to be monitored,
-        shown and repaired."""
-        from .newsmap import _env
+        shown and repaired.
+
+        Built again only when something it is made from changes (NewsMap's .env, the Discord
+        bridge's settings, or these config keys), not on every look: a copy of the kept list
+        is handed out."""
         news = Path(self.cfg.get("newsmap_dir") or ROOT.parent / "NewsMap")
+        try:
+            given = json.dumps([self.cfg.get(k) for k in ("services", "port", "market_wall_url", "stream_wall_url")],
+                               sort_keys=True, default=str)
+        except (TypeError, ValueError):
+            given = None   # cannot fingerprint it: build every time
+        made_from = (str(news), _mtime(news / ".env"), self._game_key(), given)
+        if given is None or self._listed is None or self._listed[0] != made_from:
+            self._listed = (made_from, self._build_services(news))
+        return [{k: (dict(v) if isinstance(v, dict) else list(v) if isinstance(v, list) else v) for k, v in s.items()}
+                for s in self._listed[1]]
+
+    def _build_services(self, news):
+        from .newsmap import _env
         env = _env(news)
         port = int(env.get("PORT") or 3000)
         public = env.get("PUBLIC_URL") or f"http://localhost:{port}"
@@ -229,7 +287,7 @@ class Monitor:
                 path = str(service.get("health_path") or "/")
                 path = path if path.startswith("/") else "/" + path
                 result.update(url=base, checked=f"GET {base}{path}")
-                response = await client.get(base + path, headers=service.get("headers") or None)
+                response = await _get(client, base + path, service.get("headers") or None)
                 result["metrics"] = {"http": response.status_code}
                 said_no = False
                 with suppress(ValueError):
@@ -246,7 +304,7 @@ class Monitor:
 
     async def read(self, client, base, path, headers, health=False):
         start = time.monotonic()
-        response = await client.get(base + path, headers=headers)
+        response = await _get(client, base + path, headers)
         latency = round((time.monotonic() - start) * 1000, 1)
         if not (response.is_success or health and response.status_code == 503):
             raise ValueError(f"HTTP {response.status_code}")
@@ -327,12 +385,26 @@ class Monitor:
                 result["data"]["stats_unavailable"] = True
         return result
 
+    def _discord_env(self):
+        return Path(self.cfg.get("discord_env") or Path(os.environ.get("LOCALAPPDATA", "")) / "waifu" / "discord.env")
+
+    def _game_key(self):
+        link = str(self.cfg.get("game_link") or "").strip()
+        return (link, None) if link else ("", str(self._discord_env()), _mtime(self._discord_env()))
+
     def game_folder(self):
         """The game companion's control folder: game_link in the config, else DISCORD_GAME_LINK
-        from the Discord bridge's settings. None when neither is set."""
+        from the Discord bridge's settings. None when neither is set. The settings file is read
+        again only when it changes."""
+        key = self._game_key()
+        if self._game is None or self._game[0] != key:
+            self._game = (key, self._read_game_folder())
+        return self._game[1]
+
+    def _read_game_folder(self):
         folder = str(self.cfg.get("game_link") or "").strip()
         if not folder:
-            env = Path(self.cfg.get("discord_env") or Path(os.environ.get("LOCALAPPDATA", "")) / "waifu" / "discord.env")
+            env = self._discord_env()
             try:
                 for line in env.read_text(encoding="utf-8-sig", errors="replace").splitlines():
                     key, _, value = line.partition("=")
@@ -440,9 +512,9 @@ class Monitor:
         async with self.lock:
             if self.latest and time.time() - self.latest["time"] < INTERVAL:
                 return self.latest
-            async with httpx.AsyncClient(timeout=2.5, trust_env=False, follow_redirects=False) as client:
-                services = self.services()
-                apps = await asyncio.gather(*(self.check(client, s) for s in services))
+            client = self.client()
+            services = self.services()
+            apps = await asyncio.gather(*(self.check(client, s) for s in services))
             now = time.time()
             self.record(now, apps)
             if self.repair.opt["enabled"]:
@@ -474,6 +546,7 @@ class Monitor:
                 await asyncio.sleep(max(.5, INTERVAL - (time.monotonic() - start)))
         finally:
             self.save()
+            await self.close()
 
 
 def make_router(cfg=None):

@@ -1,5 +1,6 @@
-:root{color-scheme:dark;--page:#0d0d0d;--panel:#1a1a19;--line:#2c2c2a;--axis:#383835;--ink:#f0efec;--ink2:#c3c2b7;--muted:#898781;--ring:rgba(255,255,255,.10);
---up:#0ca30c;--degraded:#fab219;--down:#d03b3b;--none:#383835;--gap:10px;--pad:12px}
+/* Same warm palette as NewsMap (its --bg/--surface/--border/--text tokens), so the page sits flush inside it. */
+:root{color-scheme:dark;--page:#1b1a18;--panel:#22211e;--raised:#2a2926;--line:#33312d;--axis:#4a4742;--ink:#ece8e1;--ink2:#b8b2a8;--muted:#8a847a;--ring:#3a3834;
+--up:#7fbf8f;--degraded:#d9a657;--down:#e06c6c;--none:#3a3834;--gap:10px;--pad:12px}
 *{box-sizing:border-box}
 html{-webkit-text-size-adjust:100%;text-size-adjust:100%}
 body{margin:0 auto;max-width:1180px;background:var(--page);color:var(--ink);font:13px/1.35 "Segoe UI",-apple-system,system-ui,sans-serif;-webkit-font-smoothing:antialiased;
@@ -32,12 +33,12 @@ h2{font-size:1em;font-weight:600;margin:0;white-space:nowrap;overflow:hidden;tex
 .ico.blank{background:var(--axis)}
 .chips{display:flex;flex-wrap:wrap;gap:4px 10px;color:var(--ink2);font-size:.92em}
 .chip{display:inline-flex;align-items:center;gap:5px;white-space:nowrap}
-.chip.down{color:#ff8a80}
+.chip.down{color:var(--down)}
 .chip.degraded{color:var(--degraded)}
 .chip.unknown{color:var(--muted)}
 .now{display:flex;align-items:center;gap:6px;color:var(--ink2);min-width:0}
 .now span{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
-.row.down .now{color:#ff8a80}
+.row.down .now{color:var(--down)}
 .row.degraded .now{color:var(--degraded)}
 .strip{width:100%;height:22px;display:block;touch-action:pan-y}
 .pct,.ms{text-align:right;font-variant-numeric:tabular-nums;white-space:nowrap}
@@ -53,11 +54,15 @@ h2{font-size:1em;font-weight:600;margin:0;white-space:nowrap;overflow:hidden;tex
 .chart text{fill:var(--muted);font-size:11px;font-family:inherit}
 .chart .grid{stroke:var(--line)}
 .chart .base{stroke:var(--axis)}
-.chart .series{fill:none;stroke-width:1.5;stroke-linejoin:round}
+.chart .series{fill:none;stroke-width:1.5;stroke-linejoin:round;stroke-linecap:round}
 .chart .cross{stroke:var(--muted);stroke-dasharray:2 3}
 .empty{display:grid;place-items:center;height:100%;color:var(--muted)}
+.res-charts{display:grid;grid-template-columns:1fr 1fr;gap:14px}
+.res-charts>div{min-width:0}
+.chart-title{color:var(--ink2);margin-bottom:2px}
+.chart.res{height:150px}
 
-.tip{position:fixed;z-index:10;pointer-events:none;background:#232322;border:1px solid var(--ring);border-radius:6px;padding:8px 10px;min-width:170px;box-shadow:0 6px 24px rgba(0,0,0,.5);font-size:12px}
+.tip{position:fixed;z-index:10;pointer-events:none;background:var(--raised);border:1px solid var(--ring);border-radius:6px;padding:8px 10px;min-width:170px;box-shadow:0 6px 24px rgba(0,0,0,.5);font-size:12px}
 .tip strong{display:block;margin-bottom:4px;font-weight:600}
 .tip div{display:flex;align-items:center;gap:7px;line-height:1.6}
 .tip div span{color:var(--ink2)}
@@ -81,6 +86,8 @@ h2{font-size:1em;font-weight:600;margin:0;white-space:nowrap;overflow:hidden;tex
   .axis{margin:2px 0 0}
   .chart{height:150px}
   .legend{margin-left:0}
+  .res-charts{grid-template-columns:1fr}
+  .chart.res{height:130px}
 }
 html.tv body{font-size:20px;max-width:none}
 html.tv .chart text{font-size:16px}
@@ -93,5 +100,14 @@ html.tv .strip{height:30px}
   .row{padding:4px 0;gap:10px}
   .strip{height:18px}
   .chart{height:max(90px,calc(100vh - 375px))}
+  .res-panel{display:none}
   .panel{padding:8px 10px}
 }
+/* Inside NewsMap (status.js EMBED): the whole frame, no header line, the chart taking the height that is left. */
+html.embed,html.embed body{height:100%}
+html.embed body{max-width:none;grid-template-rows:auto minmax(0,1fr);padding:10px 14px 14px}
+html.embed .bar{display:none}
+html.embed .latency-panel{display:flex;flex-direction:column;min-height:0}
+html.embed .chart{flex:1;height:auto;min-height:120px}
+html.embed body{grid-template-rows:auto minmax(0,1fr) auto}
+html.embed .chart.res{flex:none;height:110px}
