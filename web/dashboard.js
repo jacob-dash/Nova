@@ -306,8 +306,16 @@ async function refresh() {
   render();
 }
 
+// A hidden tab asks nothing; it catches up the moment it is shown.
 let timer;
-async function loop() { clearTimeout(timer); await refresh(); timer = setTimeout(loop, 5000); }
+async function loop() {
+  clearTimeout(timer);
+  if (document.hidden) return;
+  await refresh();
+  clearTimeout(timer);
+  if (!document.hidden) timer = setTimeout(loop, 5000);
+}
+document.addEventListener('visibilitychange', () => { if (!document.hidden) loop(); else clearTimeout(timer); });
 let resizing;
 const redraw = () => { clearTimeout(resizing); resizing = setTimeout(() => state.data && renderLatency(state.data), 80); };
 window.addEventListener('resize', redraw);

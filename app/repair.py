@@ -44,8 +44,10 @@ import time
 from pathlib import Path
 from urllib.parse import urlsplit
 
+CHECK_SECONDS = 15   # the App Monitor's pace (app/dashboard.py INTERVAL); the counts below are set for it
 DEFAULTS = dict(
-    enabled=False, checks=12, unhealthy_checks=60, cooldown_minutes=60, max_jobs=2, max_per_day=3,
+    # checks: 4 looks = 1 minute; unhealthy_checks: 20 = 5 minutes (as 12 and 60 were at one look every 5 s)
+    enabled=False, checks=4, unhealthy_checks=20, cooldown_minutes=60, max_jobs=2, max_per_day=3,
     job_timeout_minutes=120, startup_grace_seconds=180, verify_minutes=5, log_lines=40,
     t3_provider="claudeAgent", t3_model="claude-opus-5-5",   # repair jobs always run on this model
 )
@@ -61,9 +63,9 @@ OPEN = ("starting", "working", "waiting", "verifying")
 THREAD_DONE = {"completed", "interrupted", "failed", "cancelled", "rolled_back"}
 THREAD_BAD = THREAD_DONE - {"completed"}
 POLL_SECONDS = 30
-VERIFY_CHECKS = 6                # consecutive passing checks that count as fixed
+VERIFY_CHECKS = 2                # consecutive passing checks that count as fixed (30 s at CHECK_SECONDS)
 KEEP = 60                        # jobs and events remembered
-SCAN_SECONDS = 10
+SCAN_SECONDS = 30               # a scan costs about 4 CPU-seconds in its child (scan_processes)
 NO_TAIL = re.compile(r"(?i)(\.env$|\.key$|\.pem$|\.kdbx$|\.sqlite|\.db$|token|secret|vault|credential|password)")
 
 _KEYED = re.compile(
@@ -129,7 +131,42 @@ def tail_logs(patterns, lines=40) -> list:
     return out
 
 
+_SCAN_CHILD = r"""
+import json, psutil
+listeners, procs = {}, {}
+for conn in psutil.net_connections("tcp"):
+    if conn.status == psutil.CONN_LISTEN and conn.pid and conn.laddr:
+        listeners.setdefault(str(conn.laddr.port), []).append(conn.pid)
+for proc in psutil.process_iter(["pid", "name", "cmdline", "create_time"]):
+    info = proc.info
+    procs[str(info["pid"])] = [info.get("name") or "", " ".join(info.get("cmdline") or []), info.get("create_time") or 0.0]
+print(json.dumps({"listeners": listeners, "procs": procs}))
+"""
+
+
 def scan_processes() -> dict:
+    """scan_processes_here, run in a child Python. psutil's process walk holds the
+    GIL in long stretches (a first scan of ~600 processes took 32 s, with gaps up
+    to 1 s), so run in a thread of Nova's it starved her event loop: while any
+    service was not up it ran every SCAN_SECONDS, and on 2026-12-08 the loop
+    stalled for 10-46 s at a time until a one-line Discord reply took over two
+    minutes. In a child it shares nothing with her. Falls back to the in-process
+    scan if the child cannot run."""
+    import subprocess
+    import sys
+    try:
+        done = subprocess.run([sys.executable, "-I", "-c", _SCAN_CHILD], capture_output=True, timeout=120,
+                              creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+        if done.returncode == 0:
+            data = json.loads(done.stdout)
+            return {"listeners": {int(port): set(pids) for port, pids in data["listeners"].items()},
+                    "procs": {int(pid): tuple(row) for pid, row in data["procs"].items()}}
+    except (OSError, ValueError, KeyError, subprocess.TimeoutExpired):
+        pass
+    return scan_processes_here()
+
+
+def scan_processes_here() -> dict:
     """Who listens on which local port and what runs right now. Read-only."""
     import psutil
     listeners, procs = {}, {}
@@ -213,7 +250,7 @@ def build_prompt(job, service, app, track, logs, opt, history=()) -> str:
         "",
         f"Service: {name} (id {service['id']})",
         f"State: {LABEL[fault]}",
-        f"Failing for: {track['streak']} consecutive checks, one every 5 seconds, since {_when(track['since'])}",
+        f"Failing for: {track['streak']} consecutive checks, one every {CHECK_SECONDS} seconds, since {_when(track['since'])}",
         f"What was checked: {app.get('checked') or 'the service health check in app/dashboard.py of the Nova project'}",
         f"Result: {defang(redact(str(app.get('detail') or 'no detail')))[:300]}"
         + (f" ({defang(redact(str(app['error'])))[:300]})" if app.get("error") else ""),
@@ -520,6 +557,12 @@ class Repairer:
             track = self.track.setdefault(ident, dict(fault=None, streak=0, since=0.0, up=0, procs=[], skipped=[], hold=None))
             procs, skipped = match_processes(service, app, scan) if scan and app.get("status") != "up" else ([], [])
             fault = classify(app, bool(procs))
+            # A streak counts one kind of fault: "unhealthy" (it answers, saying it is not ok) and not answering
+            # are different faults, so a streak of one never runs on into the other. Otherwise a service that
+            # reports itself unhealthy for minutes (a state its repair_on leaves alone) got a job from a single
+            # timeout, such as the one every service gets when the monitor itself stalls.
+            if (fault == "unhealthy") != (track["fault"] == "unhealthy"):
+                track.update(streak=0, since=0.0)
             track.update(fault=fault, procs=procs, skipped=skipped, hold=None)
             if fault is None:
                 track.update(streak=0, since=0.0, up=track["up"] + 1 if app.get("status") == "up" else 0)

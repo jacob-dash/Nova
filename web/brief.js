@@ -401,7 +401,9 @@ async function load({ fresh = false, view = false } = {}) {
 const asked = new URLSearchParams(location.search);
 load({ fresh: asked.has('fresh'), view: true });
 if (asked.has('fresh')) history.replaceState(null, '', '/brief');
-setInterval(() => { if (!$('mail-shade')) load(); }, 60_000);
+// Not while the tab is hidden; it catches up as soon as it is shown again.
+setInterval(() => { if (!document.hidden && !$('mail-shade')) load(); }, 60_000);
+document.addEventListener('visibilitychange', () => { if (!document.hidden && !$('mail-shade')) load(); });
 setInterval(tickClock, 10_000);
 tickClock();
 $('updated').addEventListener('click', () => load({ fresh: true }));

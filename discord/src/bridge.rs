@@ -1305,7 +1305,7 @@ impl App {
         let place = channel.place();
         // She is told where she is: her answer is not private there.
         let opening = if !words.is_empty() { words.as_str() } else if shared.is_empty() { "Hey Nova." } else { "Look at this." };
-        let told = format!("{opening}\n[written in {place} on Discord, where other people can read your answer]");
+        let told = format!("{opening}\n[written in {place} on Discord, where other people can read your answer. Your reply is posted there as your own message: asked to post, send or say something there, just write it as the reply, with no tool and no lead-in line. Write only what that channel should read: nothing about your tools, your memories or the user, their real name and preferences included]");
         if !shared.is_empty() {
             return self.showed(channel, &told, shared).await;
         }
@@ -1562,28 +1562,106 @@ fn process_runs(pid: u32) -> bool {
         command.creation_flags(NO_WINDOW);
     }
     // Only a bridge counts; a stale file could name an unrelated program.
-    command.output().is_ok_and(|out| {
-        let listed = String::from_utf8_lossy(&out.stdout).to_lowercase();
-        listed.contains("nova-bridge") || listed.contains("node.exe")
-    })
+    let Ok(out) = command.output() else { return false };
+    let name = image_name(&String::from_utf8_lossy(&out.stdout));
+    // Node is the bridge only when it runs bridge.mjs as the bridge, which its command line says.
+    let line = if name == "node.exe" { command_line(pid) } else { None };
+    is_bridge(&name, line.as_deref())
 }
 
+/// The program's name in tasklist's CSV line for one process; a line that lists none gives none.
+fn image_name(listed: &str) -> String {
+    let first = listed.trim().split(',').next().unwrap_or("").trim();
+    first.strip_prefix('"').and_then(|name| name.strip_suffix('"')).unwrap_or("").to_lowercase()
+}
+
+/// The command line of a process: Some("") when it is gone, None when it could not be asked.
+fn command_line(pid: u32) -> Option<String> {
+    let mut command = std::process::Command::new("powershell.exe");
+    command.args(["-NoProfile", "-NonInteractive", "-Command", &format!("(Get-CimInstance Win32_Process -Filter 'ProcessId={pid}' -ErrorAction Stop).CommandLine")]);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        command.creation_flags(NO_WINDOW);
+    }
+    let out = command.output().ok().filter(|out| out.status.success())?;
+    Some(String::from_utf8_lossy(&out.stdout).trim().to_string())
+}
+
+/// Whether a running program is a bridge that holds the lock: nova-bridge itself, or Node
+/// running bridge.mjs as the whole bridge (as the call helper or a test it holds none). Node
+/// whose command line could not be read counts, so a failed look never lets a second copy in.
+fn is_bridge(name: &str, command_line: Option<&str>) -> bool {
+    const NOT_THE_BRIDGE: [&str; 6] = ["--selftest", "--vadtest", "--leavetest", "--voicetest", "--splittest", "--helper"];
+    match (name, command_line) {
+        (name, _) if name.starts_with("nova-bridge") => true,
+        ("node.exe", None) => true,
+        ("node.exe", Some(line)) => line.contains("bridge.mjs") && !NOT_THE_BRIDGE.iter().any(|flag| line.contains(flag)),
+        _ => false,
+    }
+}
+
+/// bridge.pid while this bridge holds it. It stays open for as long as the bridge runs, shared
+/// for reading only: Windows then lets no second copy delete or rewrite it, and NewsMap can
+/// still read the number in it.
+static LOCK: std::sync::Mutex<Option<std::fs::File>> = std::sync::Mutex::new(None);
+
 fn remove_lock(cfg: &Cfg) {
+    drop(LOCK.lock().unwrap_or_else(|e| e.into_inner()).take()); // it cannot be deleted while open
     let lock = cfg.work.join("bridge.pid");
     if std::fs::read_to_string(&lock).is_ok_and(|pid| pid.trim() == std::process::id().to_string()) {
         let _ = std::fs::remove_file(lock);
     }
 }
 
+/// Takes the lock for process `me`: the file is made only if it is not there, so of two copies
+/// starting at once one gets it. A file that is there holds when `runs` says the process in it
+/// is a running bridge, or when it cannot be removed (a bridge has it open). Any other is left
+/// by a bridge that was killed, and is replaced. Ok(None): the file could not be made at all,
+/// and the bridge runs without it, as it always has.
+fn take_lock(lock: &Path, me: u32, runs: &dyn Fn(u32) -> bool) -> Result<Option<std::fs::File>, String> {
+    use std::io::Write;
+    for _ in 0..3 {
+        let mut new = std::fs::OpenOptions::new();
+        new.write(true).create_new(true);
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            new.share_mode(1); // FILE_SHARE_READ
+        }
+        match new.open(lock) {
+            Ok(mut file) => {
+                let _ = file.write_all(me.to_string().as_bytes());
+                let _ = file.flush();
+                return Ok(Some(file));
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                let other: u32 = std::fs::read_to_string(lock).ok().and_then(|pid| pid.trim().parse().ok()).unwrap_or(0);
+                if other != 0 && other != me && runs(other) {
+                    return Err(format!("The bridge is already running (process {other})."));
+                }
+                if let Err(e) = std::fs::remove_file(lock) {
+                    if e.kind() != std::io::ErrorKind::NotFound {
+                        return Err(format!("The bridge is already running ({} is in use: {e}).", lock.display()));
+                    }
+                }
+            }
+            Err(e) => {
+                log!("could not write {}: {e}", lock.display());
+                return Ok(None);
+            }
+        }
+    }
+    Err(format!("The bridge is already running ({} keeps coming back).", lock.display()))
+}
+
 /// Refuse to start beside another copy: two would both answer the same call.
 fn only_one(cfg: &Cfg) {
-    let lock = cfg.work.join("bridge.pid");
-    let other: u32 = std::fs::read_to_string(&lock).ok().and_then(|pid| pid.trim().parse().ok()).unwrap_or(0);
-    if other != 0 && other != std::process::id() && process_runs(other) {
-        fail(&format!("The bridge is already running (process {other})."));
-    }
     let _ = std::fs::create_dir_all(&cfg.work);
-    let _ = std::fs::write(lock, std::process::id().to_string());
+    match take_lock(&cfg.work.join("bridge.pid"), std::process::id(), &process_runs) {
+        Ok(held) => *LOCK.lock().unwrap_or_else(|e| e.into_inner()) = held,
+        Err(why) => fail(&why),
+    }
 }
 
 /// test, for --selftest-text: one written message and the answer to give when
@@ -1725,6 +1803,56 @@ pub async fn run(cfg: Cfg, test: Option<Test>) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_a_bridge_holds_the_lock() {
+        assert_eq!(image_name("\"node.exe\",\"1234\",\"Console\",\"2\",\"24,924 K\"\r\n"), "node.exe");
+        assert_eq!(image_name("\"Nova-Bridge.exe\",\"98444\",\"Console\",\"2\",\"5,424 K\""), "nova-bridge.exe");
+        assert_eq!(image_name("INFO: No tasks are running which match the specified criteria.\r\n"), "");
+        assert!(is_bridge("nova-bridge.exe", None));
+        assert!(is_bridge("node.exe", Some("\"C:\\Program Files\\nodejs\\node.exe\" C:\\x\\discord\\bridge.mjs")));
+        // Node doing anything else, the call helper and the tests included, is not the bridge.
+        assert!(!is_bridge("node.exe", Some("node server/index.js")));
+        assert!(!is_bridge("node.exe", Some("node C:\\x\\discord\\bridge.mjs --helper answer 1")));
+        assert!(!is_bridge("node.exe", Some("node bridge.mjs --selftest-text hi")));
+        assert!(!is_bridge("node.exe", Some("")), "gone by the time it was asked");
+        assert!(is_bridge("node.exe", None), "could not be asked: no second copy on a guess");
+        assert!(!is_bridge("chrome.exe", None) && !is_bridge("", None));
+    }
+
+    #[test]
+    fn the_lock_goes_to_one_copy_and_a_dead_ones_is_replaced() {
+        let dir = std::env::temp_dir().join(format!("nova-bridge-lock-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let lock = dir.join("bridge.pid");
+        let runs = |pid: u32| pid == 100 || pid == 200;
+        let held = take_lock(&lock, 100, &runs).unwrap().expect("a new lock");
+        assert_eq!(std::fs::read_to_string(&lock).unwrap(), "100", "NewsMap can read it while it is held");
+        assert_eq!(take_lock(&lock, 200, &runs).unwrap_err(), "The bridge is already running (process 100).");
+        // Its number means nothing to anyone (not written yet, or not a bridge), but it is open: held.
+        #[cfg(windows)]
+        assert!(take_lock(&lock, 200, &|_| false).unwrap_err().contains("is in use"));
+        drop(held);
+        // Left by a bridge that was killed: process 100 is gone, or is another program now.
+        let again = take_lock(&lock, 200, &|_| false).unwrap().expect("the stale lock is replaced");
+        assert_eq!(std::fs::read_to_string(&lock).unwrap(), "200");
+        drop(again);
+        // A file that names this very process is an older one's, the number given out again.
+        assert!(take_lock(&lock, 200, &runs).unwrap().is_some());
+        std::fs::write(&lock, "not a number").unwrap();
+        assert!(take_lock(&lock, 300, &runs).unwrap().is_some());
+        assert_eq!(std::fs::read_to_string(&lock).unwrap(), "300");
+        // Many at once: exactly one gets it.
+        let _ = std::fs::remove_file(&lock);
+        let got: Vec<_> = std::thread::scope(|scope| {
+            let starters: Vec<_> = (1..=8u32).map(|me| { let lock = &lock; scope.spawn(move || take_lock(lock, me, &|_| true)) }).collect();
+            starters.into_iter().map(|s| s.join().unwrap()).collect()
+        });
+        assert_eq!(got.iter().filter(|g| matches!(g, Ok(Some(_)))).count(), 1, "{got:?}");
+        drop(got);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn outbox_message_names_sort_by_number() {

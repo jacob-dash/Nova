@@ -28,14 +28,23 @@ true / false; one in no group gets a row of its own. Nova's token and call
 counts and everything about automatic repair stay off this page; the signed-in
 dashboards (her own ports) still show all of it.
 
-config.json: status_hostname (blank: all of this is off), status_port (8779).
+The Resources panel (CPU and memory per group over 24 h) comes from the sphere-metrics
+sampler on this PC (Infrastructure/sphere-metrics, metrics_url): its 5-minute rows are
+summed per group here, so only group totals and the whole PC's CPU and memory go out.
+No process names, ids or private services (vpn, vault, tunnel, bridge, ...).
+
+config.json: status_hostname (blank: all of this is off), status_port (8779),
+metrics_url (http://127.0.0.1:8890).
 """
+import asyncio
 import gzip
 import hashlib
 import json
 import math
 import re
 import socket
+import time
+import urllib.request
 
 from starlette.responses import FileResponse, Response
 
@@ -68,6 +77,8 @@ for _icon in sorted((dashboard.ROOT / "web" / "status" / "icons").glob("*")):
 ICONS = {path.rsplit("/", 1)[1].rsplit(".", 1)[0]: path.lstrip("/") for path in PAGES if path.startswith("/status/icons/")}
 API = "/api/dashboard"
 LOCAL_API = "/status/api"   # what the page asks for; API stays for pages loaded before it
+RESOURCES = "/status/api/resources"
+RESOURCES_TTL = 60          # the sampler writes a 1-minute row; asking more often gains nothing
 # What may go out, field by field (see clean). Keep in step with web/dashboard.js.
 TOP_KEYS = ("time", "interval", "bucket_seconds", "window_seconds")
 APP_KEYS = ("id", "status", "latency_ms")
@@ -199,6 +210,33 @@ def clean(snapshot, public=PUBLIC):
     return out
 
 
+def _numbers(row, n):
+    return isinstance(row, list) and len(row) >= n and all(
+        isinstance(x, (int, float)) and not isinstance(x, bool) and math.isfinite(x) for x in row[:n])
+
+
+def clean_resources(data, public=PUBLIC):
+    """The sampler's /api/history cut down to what the Resources panel draws: per public group,
+    [time, CPU % of the PC, private MB] summed over its members; the whole PC as [time, CPU %, used MB]."""
+    data = data if isinstance(data, dict) else {}
+    series = data.get("series") if isinstance(data.get("series"), dict) else {}
+    out = []
+    for g in groups(sorted(i for i in public if i in series)):
+        bins = {}
+        for member in g["members"]:
+            for row in series.get(member) or []:
+                if _numbers(row, 4):
+                    b = bins.setdefault(int(row[0]), [0.0, 0.0])
+                    b[0] += row[1]
+                    b[1] += row[3]
+        out.append({"id": g["id"], "name": g["name"] or NAMES.get(g["id"], g["id"]),
+                    "rows": [[t, round(c, 3), round(m, 1)] for t, (c, m) in sorted(bins.items())]})
+    pc = [row for row in series.get("_pc") or [] if _numbers(row, 5)]
+    return {"time": _value(data.get("time")), "step": _value(data.get("step")), "window_seconds": 86400,
+            "groups": out, "pc": {"rows": [[int(r[0]), round(r[1], 2), round(r[3])] for r in pc],
+                                  "total_mb": round(pc[-1][4]) if pc else None}}
+
+
 def public_ids(cfg):
     """PUBLIC, adjusted by "public": true / false on entries of config.json's services."""
     ids = set(PUBLIC)
@@ -219,6 +257,10 @@ class StatusPort:
         self.snapshot = snapshot or dashboard.snapshot
         self.public = public_ids(cfg)
         self.listening = False   # set once the port is really open (see server.main)
+        self._body = None        # [sample time, JSON text, its gzip or None], see answer()
+        self.metrics_url = str(cfg.get("metrics_url") or "http://127.0.0.1:8890").rstrip("/")
+        self._resources = None   # [monotonic time, JSON bytes or None, gzip or None]
+        self._resources_lock = asyncio.Lock()
 
     @property
     def enabled(self):
@@ -263,7 +305,26 @@ class StatusPort:
     def local(path):
         """The same public page on her other ports, at /status (for the Stream Wall's tile, which
         frames it; the status port itself refuses to be framed)."""
-        return path == "/status" or path == LOCAL_API or (path.startswith("/status/") and path in PAGES)
+        return path in ("/status", LOCAL_API, RESOURCES) or (path.startswith("/status/") and path in PAGES)
+
+    def _fetch_resources(self):
+        with urllib.request.urlopen(f"{self.metrics_url}/api/history?since=24h&step=5m", timeout=4) as r:
+            return json.loads(r.read())
+
+    async def resources(self):
+        """(JSON bytes, gzip bytes or None), or (None, None) when the sampler cannot be reached.
+        One fetch per RESOURCES_TTL however many pages are open; a failure is also kept for that long."""
+        async with self._resources_lock:
+            kept = self._resources
+            if kept is None or time.monotonic() - kept[0] >= RESOURCES_TTL:
+                try:
+                    data = await asyncio.to_thread(self._fetch_resources)
+                    raw = json.dumps(clean_resources(data, self.public), separators=(",", ":")).encode("utf-8")
+                    kept = [time.monotonic(), raw, gzip.compress(raw, 5) if len(raw) > 1024 else None]
+                except Exception:
+                    kept = [time.monotonic(), None, None]
+                self._resources = kept
+            return kept[1], kept[2]
 
     async def answer(self, scope, receive, send, local=False):
         if scope["type"] == "websocket":
@@ -294,15 +355,36 @@ class StatusPort:
                 tag = '"' + hashlib.md5(f"{about.st_mtime}-{about.st_size}".encode(), usedforsecurity=False).hexdigest() + '"'
                 if tag in [part.strip().removeprefix("W/") for part in asked.split(",")]:
                     response = Response(status_code=304, headers={**headers, "ETag": tag})
+        elif path == RESOURCES:
+            body, packed = await self.resources()
+            if body is None:
+                response = Response('{"error":"unavailable"}', status_code=503, media_type="application/json", headers=headers)
+            else:
+                extra = {"Cache-Control": "no-store", "Vary": "Accept-Encoding"}
+                accepts = dict(scope.get("headers") or []).get(b"accept-encoding", b"").decode("latin-1").lower()
+                if packed is not None and "gzip" in [part.split(";")[0].strip() for part in accepts.split(",")]:
+                    body = packed
+                    extra["Content-Encoding"] = "gzip"
+                response = Response(body, media_type="application/json", headers={**headers, **extra})
         elif path in (API, LOCAL_API):
             try:
-                body = json.dumps(clean(await self.snapshot(), self.public), separators=(",", ":")).encode("utf-8")
+                snap = await self.snapshot()
                 extra = {"Cache-Control": "no-store", "Vary": "Accept-Encoding"}
                 # Every open page asks for this every 5 s, and it is a day of 5-minute rows per
-                # service: 88 KB as it is, 20 KB packed (2 ms of work), measured 2026-12-07.
+                # service: 88 KB as it is, 20 KB packed (2 ms of work), measured 2026-12-07. The
+                # monitor takes a new sample only every 15 s, so the text (and its packed form) is
+                # kept per sample and reused by every ask until the next one.
+                stamp = snap.get("time")
+                kept = self._body if stamp is not None and self._body and self._body[0] == stamp else None
+                if kept is None:
+                    raw = json.dumps(clean(snap, self.public), separators=(",", ":")).encode("utf-8")
+                    kept = self._body = [snap.get("time"), raw, None]
+                body = kept[1]
                 accepts = dict(scope.get("headers") or []).get(b"accept-encoding", b"").decode("latin-1").lower()
                 if "gzip" in [part.split(";")[0].strip() for part in accepts.split(",")] and len(body) > 1024:
-                    body = gzip.compress(body, 5)
+                    if kept[2] is None:
+                        kept[2] = gzip.compress(body, 5)
+                    body = kept[2]
                     extra["Content-Encoding"] = "gzip"
                 response = Response(body, media_type="application/json", headers={**headers, **extra})
             except Exception:

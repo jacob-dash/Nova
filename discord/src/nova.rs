@@ -88,10 +88,12 @@ impl Nova {
     }
 
     fn plain(&self, raw: &str) -> String {
-        match self.tags.borrow().as_ref() {
-            Some(tags) => tags.replace_all(raw, "").trim().to_string(),
-            None => raw.trim().to_string(),
-        }
+        let known = match self.tags.borrow().as_ref() {
+            Some(tags) => tags.replace_all(raw, "").into_owned(),
+            None => raw.to_string(),
+        };
+        // And the ones she made up ([shrug]), which the list does not name.
+        crate::text::without_stray_tags(&known).trim().to_string()
     }
 
     async fn connect(self: &Rc<Self>) -> Result<()> {

@@ -1,6 +1,8 @@
 """Background read-only tasks that survive foreground conversation changes."""
 import asyncio
 import json
+import os
+import time
 
 from app import toolkit
 from app.task_queue import ALLOWED, TaskQueue
@@ -96,22 +98,50 @@ async def execute(ctx, db, job):
         db.put(job)
 
 
+def _stamp(path):
+    """What changes whenever the database file is written: its size and time (and its WAL's)."""
+    out = []
+    for p in (path, path.with_name(path.name + '-wal')):
+        try:
+            st = os.stat(p)
+            out += [st.st_mtime_ns, st.st_size]
+        except OSError:
+            out += [None, None]
+    return tuple(out)
+
+
+FULL_LOOK_SECONDS = 60   # a full read now and then, whatever the file says
+
+
 @toolkit.background
 async def task_worker(ctx):
     db = queue(ctx)
     db.recover()
+    # Every 2 s this used to open tasks.db and read up to 200 jobs on her main loop, nearly always to
+    # find nothing. Now it reads only when the file has changed, when something it found still needs
+    # doing (a page that was not open to be told), or once a minute.
+    seen, owed, looked = None, True, 0.0
     try:
         while True:
+            stamp = _stamp(db.path)
+            if not owed and stamp == seen and time.monotonic() - looked < FULL_LOOK_SECONDS:
+                await asyncio.sleep(2)
+                continue
+            seen, looked = stamp, time.monotonic()
             jobs = db.list()
+            owed = False
             for job in jobs:
                 if job['state'] in {'done', 'failed', 'interrupted'} and not job['notified'] and job['origin'] is None:
                     if await ctx.tell_page(type='background_task_done', task_id=job['id'], state=job['state'], title=job['title']):
                         job['notified'] = True
                         db.put(job)
+                    else:
+                        owed = True   # try again next round, as before
             waiting = [j for j in jobs if j['state'] == 'queued']
             if not waiting:
                 await asyncio.sleep(2)
                 continue
+            owed = True   # after a job, look again at once
             job = min(waiting, key=lambda j: j['updated'])
             task = asyncio.create_task(execute(ctx, db, job))
             _running[job['id']] = task

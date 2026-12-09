@@ -262,7 +262,7 @@
     "prompt": "Make me a picture of a cat girl.",
     "expected_tools": ["generate_image"],
     "answer_contains": [],
-    "fixtures": [{"tool": "generate_image", "result": "Image saved. Claude vector illustration, rendered locally to PNG. The user already has it."}]
+    "fixtures": [{"tool": "generate_image", "result": "Image saved. The user already has it."}]
   },
   {
     "id": "settle_old_threads",

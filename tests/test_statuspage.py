@@ -198,6 +198,35 @@ class StatusPortTest(unittest.TestCase):
         self.assertEqual(self.public.get("/status/api").status_code, 200)
         self.assertIn("frame-ancestors 'none'", self.public.get("/").headers["content-security-policy"])
 
+    def test_resources_are_group_totals_of_public_services_only(self):
+        history = {"time": 1000, "step": 300, "cpus": 16, "series": {
+            "west": [[600, 0.5, 2.0, 30.0, 10.0], [900, 0.25, 1.0, 31.0, 10.0]],
+            "manga": [[600, 1.5, 3.0, 20.0, 8.0], ["junk"], [900, None, 0, 0, 0]],
+            "vpn": [[600, 9.0, 9.0, 120.0, 30.0]], "tunnel": [[600, 1.0, 1.0, 80.0, 30.0]],
+            "_pc": [[600, 20.5, 30.0, 28000.4, 65116.0]]}}
+        out = statuspage.clean_resources(history)
+        self.assertEqual(out["groups"], [{"id": "media", "name": "Media", "rows": [[600, 2.0, 50.0], [900, 0.25, 31.0]]}])
+        self.assertEqual(out["pc"], {"rows": [[600, 20.5, 28000]], "total_mb": 65116})
+        for private in ("vpn", "tunnel", "manga", "west", "cpus"):
+            self.assertNotIn(private, json.dumps(out))
+        self.assertEqual(statuspage.clean_resources(None)["groups"], [])
+
+    def test_resources_route_fetches_once_and_survives_a_dead_sampler(self):
+        calls = []
+        def fetch():
+            calls.append(1)
+            if len(calls) > 1:
+                raise OSError("sampler down")
+            return {"time": 1, "step": 300, "series": {"nova": [[0, 1.0, 1.0, 140.0, 100.0]]}}
+        self.status._fetch_resources = fetch
+        r = self.public.get("/status/api/resources")
+        self.assertEqual(r.status_code, 200)
+        self.assertEqual(r.json()["groups"][0]["rows"], [[0, 1.0, 140.0]])
+        self.assertEqual(self.local.get("/status/api/resources").status_code, 200)
+        self.assertEqual(len(calls), 1)                  # kept for RESOURCES_TTL
+        self.status._resources[0] -= statuspage.RESOURCES_TTL
+        self.assertEqual(self.public.get("/status/api/resources").status_code, 503)
+
     def test_off_without_a_hostname(self):
         off = statuspage.StatusPort({"status_port": PORT}, snapshot)
         self.assertFalse(off.enabled)

@@ -69,7 +69,7 @@
 // Nothing else written in a server is acted on, and nobody else's messages are:
 // !market, !calendar, !news and !anime are answered at once from the same
 // sources her tools read (lookup.py), without the language model; !remind
-// draws a vector illustration with the Claude subscription and posts it as an attachment (so
+// makes a picture on the owner's ChatGPT plan through Codex and posts it as an attachment (so
 // does asking her for one in the DM or a call: see "pictures"); !remind
 // keeps a reminder here and posts it in the DM when it is due, so it reaches
 // the owner's phone; with the call account signed in she also rings the owner,
@@ -243,7 +243,11 @@ class Nova {
             case 'speak_now': emit(true); break;
             case 'segment_end': {
               emit(true);
-              const part = raw.replace(this.tagRe, '').trim();
+              // Her known tags by name, then one she made up ([shrug]): one lowercase
+              // word in brackets that is not an index, a link or code (as in text.rs).
+              const part = raw.replace(this.tagRe, '')
+                .replace(/(?<![\p{L}\p{N}_)\]])\[[a-z]{2,16}\](?![(\[])[ \t]*/gu, (tag, at, all) => (all.slice(0, at).split('`').length % 2 ? '' : tag))
+                .trim();
               whole = `${whole} ${part}`.trim();   // lead-in, then the result
               if (part) onText?.(part);
               // What she says once the tool is done starts at once, like a new reply.
@@ -757,7 +761,7 @@ async function sendSherlockReport(channel, answer) {
 }
 
 // ---- pictures. Made through plugins/image_gen.py, the code behind Nova's own
-// generate_image tool (Claude subscription SVG, rendered locally to PNG),
+// generate_image tool (Codex on the ChatGPT plan, or a Claude SVG with image_provider claude-svg),
 // and posted as an attachment. There is no image API key or paid fallback.
 const IMAGE_DIR = path.join(HOME, 'images');      // where image_gen.py saves them
 const IMAGE_USAGE = 'Tell me what to draw, like `!image a fox reading under a lamp, watercolor` or `!image landscape high a rainy neon street at night`.';
@@ -1954,6 +1958,15 @@ async function main(test = null, helper = null) {
   // one is left as a file in data/sherlock/outbox/ and posted here, in the
   // owner's DM, with its report. One that cannot be posted yet stays there.
   const SHERLOCK_OUTBOX = path.join(ROOT, 'data', 'sherlock', 'outbox');
+  // Outbox files already posted while this bridge runs, so one that cannot be deleted
+  // afterwards is not posted again every few seconds. A name is forgotten once its file
+  // is gone, and the oldest go first when there are too many.
+  const sentFiles = new Set();
+  const SENT_FILES_MOST = 500;
+  const rememberSent = (name) => {
+    sentFiles.add(name);
+    for (const oldest of sentFiles) { if (sentFiles.size <= SENT_FILES_MOST) break; sentFiles.delete(oldest); }
+  };
   let handing = false;
   async function handOverSherlock() {
     if (handing) return;
@@ -1966,15 +1979,17 @@ async function main(test = null, helper = null) {
         const file = path.join(SHERLOCK_OUTBOX, name);
         let text;
         try { text = String(JSON.parse(fs.readFileSync(file, 'utf8')).text || '').trim(); } catch { text = ''; }
-        if (text) {
+        if (text && !sentFiles.has(`sherlock/${name}`)) {
           const channel = await ownerChannel('bot');
           if (!channel) return;                 // not signed in yet: at the next look
           try {
             await postLookup(channel, await sendSherlockReport(channel, text));
           } catch (e) { return log('could not post a queued Sherlock result yet:', e.message); }
           log(`queued sherlock result posted: ${name}`);
+          rememberSent(`sherlock/${name}`);
         }
         try { fs.unlinkSync(file); } catch (e) { return log('could not clear a posted Sherlock result:', e.message); }
+        sentFiles.delete(`sherlock/${name}`);
       }
     } finally { handing = false; }
   }
@@ -1997,13 +2012,15 @@ async function main(test = null, helper = null) {
         const file = path.join(MESSAGE_OUTBOX, name);
         let text;
         try { text = String(JSON.parse(fs.readFileSync(file, 'utf8')).text || '').trim(); } catch { text = ''; }
-        if (text) {
+        if (text && !sentFiles.has(`message/${name}`)) {
           const channel = await ownerChannel('bot');
           if (!channel) return;                 // not signed in yet: at the next look
           try { await post(channel, text); } catch (e) { return log('could not post a message from Nova yet:', e.message); }
           log(`message from Nova posted: ${name}`);
+          rememberSent(`message/${name}`);
         }
         try { fs.unlinkSync(file); } catch (e) { return log('could not clear a posted message from Nova:', e.message); }
+        sentFiles.delete(`message/${name}`);
       }
     } finally { handingMessages = false; }
   }
@@ -2265,7 +2282,7 @@ async function main(test = null, helper = null) {
     const plain = [...String(channel.name || '')].filter((c) => /[\p{L}\p{N}_-]/u.test(c)).slice(0, 32).join('');
     const where = channel.name ? (plain ? `#${plain}` : 'a server channel') : 'a group chat';
     // She is told where she is: her answer is not private there.
-    const told = `${words || (shared.length ? 'Look at this.' : 'Hey Nova.')}\n[written in ${where} on Discord, where other people can read your answer]`;
+    const told = `${words || (shared.length ? 'Look at this.' : 'Hey Nova.')}\n[written in ${where} on Discord, where other people can read your answer. Your reply is posted there as your own message: asked to post, send or say something there, just write it as the reply, with no tool and no lead-in line. Write only what that channel should read: nothing about your tools, your memories or the user, their real name and preferences included]`;
     if (shared.length) return showed(channel, told, shared);
     log(`wrote in ${where}: ${words.length > 300 ? `${words.slice(0, 300)}…` : words}`);
     return said(told, { written: channel });

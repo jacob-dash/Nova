@@ -118,7 +118,7 @@ async def _watch(ctx, setting, default, what, announce, action):
 async def listen_key(ctx):
     await _watch(ctx, "listen_hotkey", DEFAULT, "mic",
                  "Mic key: {key} switches her listening on and off, from any window.",
-                 lambda: ctx.tell_page(type="mic_toggle"))
+                 lambda: ctx.mic_key())
 
 
 @toolkit.background

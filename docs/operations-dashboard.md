@@ -20,7 +20,7 @@ available through Nova and Discord: [tooling reference](nova-tooling.md).
 
 ## Collection
 
-The monitor starts with Nova and samples local APIs every five seconds, even
+The monitor starts with Nova and samples local APIs every fifteen seconds, even
 when this page is closed. It retains up to 720 samples and removes data older
 than one hour. History is in memory and resets when Nova restarts. The page can
 show the last 15 minutes or hour, pause rendering, or refresh manually.
