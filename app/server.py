@@ -15,6 +15,12 @@ from datetime import datetime
 from pathlib import Path
 from urllib.parse import urlsplit
 
+# One Nova at a time: take her port before anything below opens her data or starts
+# a background job. A second copy stops right here (see single.py for why uvicorn's
+# own bind does not refuse it on Windows).
+from . import single
+_DOOR = single.claim_or_exit(Path(__file__).resolve().parent.parent / "config.json") if __name__ == "__main__" else None
+
 import httpx
 import uvicorn
 from fastapi import FastAPI, Request, Response, WebSocket, WebSocketDisconnect
@@ -1516,7 +1522,13 @@ def main():
     # otherwise trust to rewrite the client address and scheme (X-Forwarded-*).
     config = uvicorn.Config(STATUS.wrap(app), host=CFG["host"], port=CFG["port"], log_level="warning",
                             proxy_headers=False)
-    listen = [config.bind_socket()]
+    # Her own port was taken, for her alone, before anything else ran (_DOOR above).
+    # config.bind_socket() would set SO_REUSEADDR, which on Windows lets a second copy listen too.
+    try:
+        listen = [_DOOR or single.claim(str(CFG["host"]).strip(), int(CFG["port"]))]
+    except OSError as e:
+        print(f"Port {CFG['port']} is already in use ({e}). Nova is probably running already.", file=sys.stderr, flush=True)
+        sys.exit(single.TAKEN)
     if GATE.enabled:
         # The tunnel's port: loopback too, and everything on it has to sign in.
         door = socket.socket(socket.AF_INET, socket.SOCK_STREAM)

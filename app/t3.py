@@ -15,7 +15,7 @@ import time
 import webbrowser
 from datetime import datetime, UTC
 from pathlib import Path
-from urllib.parse import parse_qs, urlencode, urlsplit
+from urllib.parse import parse_qs, quote, urlencode, urlsplit
 
 import httpx
 
@@ -273,15 +273,94 @@ def _has_work(answer: str) -> bool:
         return True
 
 
+# ---- the pushed thread table (app/t3_feed.py), used instead of the CLI while it is live ----
+USE_FEED = True            # "t3_feed": false in config.json turns it off (plugins/agent_watch.py sets this)
+_feed = {"link": None, "used": 0, "cli": 0, "source": ""}   # link: "https://.../{id}", learned from one CLI answer
+
+
+def _project_titles(db_path: Path | None = None) -> dict:
+    """Project id -> title, for the projects all_threads would list (not deleted, not archived)."""
+    db = sqlite3.connect(f"file:{(db_path or STATE_DB).as_posix()}?mode=ro", uri=True, timeout=5)
+    try:
+        return dict(db.execute(
+            "SELECT project_id, title FROM projection_projects WHERE deleted_at IS NULL AND archived_at IS NULL"
+        ).fetchall())
+    finally:
+        db.close()
+
+
+def _link_id(thread_id: str) -> str:
+    return quote(str(thread_id), safe="")
+
+
+async def _link_pattern(rows: list[dict]) -> str | None:
+    """A thread's link with "{id}" where its id goes. The pushed table has no links, and they
+    all share one form, so it is learned once: from a listing the CLI already gave, or else
+    from one `t3 thread show`."""
+    if _feed["link"]:
+        return _feed["link"]
+    found = None
+    for answer in list(_listed["answers"].values()):
+        try:
+            found = next(((t["threadId"], t["link"]) for t in json.loads(answer) if t.get("link")), None)
+        except (ValueError, TypeError, KeyError, AttributeError):
+            found = None
+        if found:
+            break
+    if not found and rows:
+        tid = rows[0]["threadId"]
+        found = (tid, str((await thread_detail(tid, messages=0))["thread"].get("link") or ""))
+    if found:
+        tid, link = _link_id(found[0]), found[1]   # the id is percent-encoded in a link ("mcp:1" is "mcp%3A1")
+        if link.startswith("https://") and link.count(tid) == 1 and link.endswith(tid):
+            _feed["link"] = link.replace(tid, "{id}")
+    return _feed["link"]
+
+
+async def _fed_threads() -> list[dict] | None:
+    """all_threads' answer from the pushed table, or None when it is not live or anything is
+    unsure (the caller then asks the CLI). Every row carries "fed": True and the thread's
+    "pendingRequestCount" (0 or 1), which a CLI listing does not have."""
+    if not USE_FEED:
+        return None
+    try:
+        from . import t3_feed
+        rows = await asyncio.to_thread(t3_feed.read)
+        if rows is None:
+            return None
+        titles = await asyncio.to_thread(_project_titles)
+        link = await _link_pattern(rows)
+        if not link:
+            return None
+        return [{**row, "project": titles[row["projectId"]], "link": link.replace("{id}", _link_id(row["threadId"])),
+                 "parentThreadId": None, "fed": True}
+                for row in rows if row.get("projectId") in titles]
+    except Exception as e:
+        print(f"[t3] the pushed thread table could not be used ({type(e).__name__}: {e}); asking the CLI")
+        return None
+
+
 async def all_threads(timeout: float = 30) -> tuple[list[dict], list[str]]:
     """Every top-level thread in every project, each with its project's title
-    added as "project". One `t3 thread list` per project, run side by side
-    (about two seconds for twenty projects). Returns (threads, problems): a
-    project that could not be listed is reported, never fatal.
+    added as "project". Returns (threads, problems): a project that could not
+    be listed is reported, never fatal.
+
+    While the T3 pin watcher's pushed table is live (app/t3_feed.py) the answer
+    comes from it and no process is started. Otherwise: one `t3 thread list`
+    per project, run side by side (about two seconds for twenty projects).
 
     A project is only asked again when its answer may have changed: it had an
     event in the last RELIST_SECONDS, it has a thread at work, it failed last
     time, or RELIST_ALL_SECONDS have passed. Otherwise its last answer is used."""
+    fed = await _fed_threads()
+    if fed is not None:
+        if _feed["source"] != "feed":
+            print(f"[t3] thread lists now come from the pin watcher's pushed table ({len(fed)} threads)")
+        _feed.update(source="feed", used=_feed["used"] + 1)
+        return fed, []
+    if _feed["source"] == "feed":
+        print("[t3] the pushed thread table is not live; thread lists come from the CLI until it is back")
+    _feed.update(source="cli", cli=_feed["cli"] + 1)
     known = await asyncio.to_thread(projects)
     now = time.monotonic()
     try:
