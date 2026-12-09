@@ -961,10 +961,20 @@ function refreshState() {
   $('btn-mic').classList.toggle('on', !!mic);
   $('btn-mic').classList.toggle('hearing', hearing);
   $('state').classList.toggle('mic-off', status.stt && !mic);
+  reportMic();
   if (hearing) return setState('hearing you…');
   if (transcribing) return setState('working out what you said…');
   if (speaking) return setState('speaking');
   setState(busy ? 'thinking…' : shownRest ? ['', 'dozing off…', 'asleep'][shownRest] : mic ? 'listening' : status.stt ? 'mic off' : 'online');
+}
+
+// The server keeps what the mic is doing (GET /api/mic) for the left monitor's strip; sent only on a change.
+let micReported = '';
+function reportMic() {
+  const now = JSON.stringify({ type: 'mic', on: !!mic, hearing: !!hearing });
+  if (now === micReported || ws?.readyState !== WebSocket.OPEN) return;
+  micReported = now;
+  ws.send(now);
 }
 
 function setBusy(next) {
@@ -1277,6 +1287,7 @@ function connect() {
   ws = new WebSocket(`${location.protocol === 'https:' ? 'wss' : 'ws'}://${location.host}/ws`);
   ws.onopen = () => {
     ws.send(JSON.stringify({ type: 'settings', auto_approve: $('opt-auto').checked }));
+    micReported = ''; reportMic();
     setBusy(false);
     // A restarted server may have a newer page: load it, wherever this one is
     // showing, so a window that stays open (the Market Wall's) is never left behind.
