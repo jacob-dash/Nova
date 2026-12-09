@@ -24,10 +24,16 @@ Replying to that post on Discord quotes it to her, thread id included, so
 "tell it to also add tests" reaches the right agent. "discord_followups" in
 config.json: "nova" (the default), "all" for every thread, or false.
 
+The thread list comes from the table the T3 pin watcher keeps up to date as
+T3 Code pushes changes (app/t3_feed.py), so a look starts no process. When that
+table is not live (NewsMap or the watcher is down), or with "t3_feed": false,
+she asks the `t3` command-line tool about each project instead, as before. An
+agent's last message is always read with that tool, only when a thread changed.
+
 "agent_watch": false in config.json switches the watcher off. The
 coding_agents tool answers "what are my agents doing?" and can mute the
-announcements for a while. It only reads T3 Code, through its own `t3`
-command-line tool; it never sends anything to a thread."""
+announcements for a while. It only reads T3 Code; it never sends anything to a
+thread."""
 import asyncio
 import json
 import threading
@@ -94,9 +100,17 @@ async def _last_words(thread_id: str) -> str:
     return ""
 
 
-async def _pending(thread_id: str) -> int:
+async def _pending(thread: dict) -> int:
+    """How many questions or approvals the thread is waiting on. A row from the pin watcher's
+    pushed table (app/t3_feed.py) says so itself; one from the CLI's listing does not, and
+    costs a `t3 thread show`."""
+    if "pendingRequestCount" in thread:
+        try:
+            return int(thread["pendingRequestCount"] or 0)
+        except (TypeError, ValueError):
+            return 0
     try:
-        return int((await t3.thread_detail(thread_id, messages=0))["thread"].get("pendingRequestCount") or 0)
+        return int((await t3.thread_detail(thread["threadId"], messages=0))["thread"].get("pendingRequestCount") or 0)
     except Exception:
         return 0
 
@@ -136,9 +150,14 @@ async def sweep(ctx) -> list[dict]:
                 # Started and done between two looks.
                 events.append(("failed" if status in BAD else "finished", thread))
             if working:
-                waiting = await _pending(tid)
+                waiting = await _pending(thread)
                 mark = f"{record['run']}:{waiting}" if waiting else None
-                if waiting and mark != (before or {}).get("asked"):
+                asked = (before or {}).get("asked")
+                if waiting and thread.get("fed") and str(asked or "").startswith(f"{record['run']}:"):
+                    # The pushed table only says "waiting", not on how many. Already announced
+                    # for this run (perhaps with the CLI's count): keep that mark, say nothing new.
+                    mark = asked
+                if waiting and mark != asked:
                     events.append(("waiting", thread))
                 record["asked"] = mark
         now_seen[tid] = record
@@ -292,6 +311,8 @@ async def watch_agents(ctx):
     if ctx.cfg.get("agent_watch") is False:
         return
     every = max(10, float(ctx.cfg.get("agent_watch_seconds") or POLL_SECONDS))
+    if ctx.cfg.get("t3_feed") is False:   # always ask the CLI, never read the pin watcher's table
+        t3.USE_FEED = False
     next_sweep = 0.0
     while True:
         if time.monotonic() >= next_sweep:
