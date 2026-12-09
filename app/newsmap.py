@@ -1,10 +1,7 @@
 """Bridge to NewsMap, the live world-news map on this PC. The news events on
-the map come from its local web server, the anime list from the AniList
-account connected to it, and the user's notes from the same server, which is
-also where a new note is added."""
-import base64
-import json
-import sys
+the map, the anime list (NewsMap is the only AniList client on this PC) and the
+user's notes all come from its local web server, which is also where a new note
+is added."""
 import time
 from datetime import datetime
 from pathlib import Path
@@ -12,16 +9,8 @@ from urllib.parse import urlsplit
 
 import httpx
 
-ANILIST = "https://graphql.anilist.co"
 MAX_CHARS = 3800          # under the tool output limit, so nothing is cut mid-line
-LIST_TTL = 600            # NewsMap caches the list for ten minutes as well
-LIST_QUERY = """query ($userId: Int) {
-  MediaListCollection(userId: $userId, type: ANIME) {
-    lists { name status entries { id status progress score(format: POINT_10) updatedAt
-      media { id title { romaji english native } format episodes status
-              nextAiringEpisode { episode airingAt } } } }
-  }
-}"""
+LIST_TTL = 60             # NewsMap keeps the real copy and updates it on every write, from any app
 # What the user would say, to AniList's own names. Longer words match by prefix.
 STATUSES = {
     "watching": "CURRENT", "current": "CURRENT", "planning": "PLANNING", "planned": "PLANNING",
@@ -33,14 +22,6 @@ LABELS = {
     "PAUSED": "Paused", "DROPPED": "Dropped", "REPEATING": "Rewatching",
 }
 
-MEDIA_FIELDS = """id title { romaji english native } synonyms format seasonYear episodes status
-  mediaListEntry { id status progress score(format: POINT_10) }"""
-SEARCH_QUERY = "query ($search: String) { Page(perPage: 6) { media(search: $search, type: ANIME, sort: SEARCH_MATCH) { %s } } }" % MEDIA_FIELDS
-MEDIA_QUERY = "query ($id: Int) { Media(id: $id, type: ANIME) { %s } }" % MEDIA_FIELDS
-SAVE_MUTATION = """mutation ($mediaId: Int, $status: MediaListStatus) {
-  SaveMediaListEntry(mediaId: $mediaId, status: $status) { id status progress }
-}"""
-DELETE_MUTATION = "mutation ($id: Int) { DeleteMediaListEntry(id: $id) { deleted } }"
 STATUS_HELP = "watching, planning, completed, paused, dropped, rewatching"
 # What to do next, said to whoever asked: the model through its tools, or the
 # owner typing ! commands in the Discord DM (discord/lookup.py).
@@ -223,94 +204,102 @@ async def news(cfg: dict, query: str = "", hours=None) -> str:
 
 
 # ---- Anime list ----
-def _unseal(sealed: str) -> bytes:
-    """NewsMap seals its AniList sign-in with Windows DPAPI for this Windows
-    account. Opening it here works for the same reason it does there."""
-    import ctypes
-    from ctypes import wintypes
+# NewsMap is the only AniList client on this PC (its server/anime.js): it holds
+# the sign-in, paces every request to AniList and keeps the one copy of the list
+# that every write updates, so Nova, AnimeViewer and NewsMap's own calendar never
+# disagree. Nova asks its /api/anime routes over loopback as "this PC" (Host
+# localhost) and never sees the token. The answers are turned back into AniList's
+# own shape here (title parts, nextAiringEpisode, mediaListEntry), which is what
+# the list lines below, the brief and the Discord commands read.
 
-    class Blob(ctypes.Structure):
-        _fields_ = [("size", wintypes.DWORD), ("data", ctypes.POINTER(ctypes.c_char))]
-
-    raw = base64.b64decode(sealed)
-    buffer = ctypes.create_string_buffer(raw, len(raw))
-    source, opened = Blob(len(raw), ctypes.cast(buffer, ctypes.POINTER(ctypes.c_char))), Blob()
-    if not ctypes.windll.crypt32.CryptUnprotectData(
-        ctypes.byref(source), None, None, None, None, 0, ctypes.byref(opened)
-    ):
-        raise RuntimeError("NewsMap's AniList sign-in could not be opened from this Windows account.")
-    try:
-        return ctypes.string_at(opened.data, opened.size)
-    finally:
-        free = ctypes.windll.kernel32.LocalFree
-        free.argtypes = [ctypes.c_void_p]
-        free(ctypes.cast(opened.data, ctypes.c_void_p))
-
-
-def _account(cfg: dict) -> dict:
-    """The AniList account connected in NewsMap. The token stays in memory for
-    the one request and is never stored, logged or shown to the model."""
-    try:
-        saved = json.loads((Path(cfg["newsmap_dir"]) / "data" / "anilist.json").read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        raise RuntimeError("No AniList account is connected in NewsMap. Connect one from its anime calendar.")
-    if isinstance(saved.get("dpapi"), str):
-        if sys.platform != "win32":
-            raise RuntimeError("NewsMap's AniList sign-in is sealed for Windows.")
-        saved = json.loads(_unseal(saved["dpapi"]))
-    expires = saved.get("expiresAt")
-    if not saved.get("accessToken") or not (saved.get("user") or {}).get("id"):
-        raise RuntimeError("No AniList account is connected in NewsMap. Connect one from its anime calendar.")
-    if expires and datetime.fromisoformat(expires.replace("Z", "+00:00")).timestamp() < time.time():
-        raise RuntimeError("NewsMap's AniList sign-in has expired. Reconnect it from the anime calendar.")
-    return saved
-
-
-async def _anilist(cfg: dict, query: str, variables: dict, missing_ok: bool = False) -> dict:
-    """One signed request to AniList as the account connected in NewsMap.
-    Returns the reply's data. missing_ok turns AniList's 'Not Found' into an
-    empty answer instead of an error, for looking one show up by id."""
-    account = _account(cfg)
+async def _anime_api(cfg: dict, method: str, path: str, params=None, body=None, missing_ok: bool = False):
+    env = _env(Path(cfg["newsmap_dir"]))
+    port = env.get("PORT") or "3000"
+    public = urlsplit(env.get("PUBLIC_URL") or "")   # localhost:3000: the only name its server takes as this PC
+    host = public.netloc if public.hostname in ("localhost", "127.0.0.1") else f"localhost:{port}"
     try:
         async with httpx.AsyncClient(timeout=30) as client:
-            reply = await client.post(
-                ANILIST,
-                json={"query": query, "variables": variables},
-                headers={"Authorization": f"Bearer {account['accessToken']}", "Accept": "application/json"},
-            )
+            reply = await client.request(method, f"http://127.0.0.1:{port}{path}", params=params, json=body,
+                                         headers={"Host": host, "Accept": "application/json"})
     except httpx.TransportError:
-        raise RuntimeError("AniList could not be reached (check the internet connection).")
+        raise RuntimeError("NewsMap is not running, so the anime list can't be reached right now. Nothing was read or saved.")
     try:
-        body = reply.json() if "json" in reply.headers.get("content-type", "") else {}
+        data = reply.json()
     except ValueError:
-        body = {}
-    if not isinstance(body, dict):
-        body = {}
-    errors = body.get("errors") or []
-    if missing_ok and errors and all(e.get("status") == 404 for e in errors):
-        return {}
-    if reply.status_code == 429:
+        data = {}
+    if not isinstance(data, dict):
+        data = {}
+    if reply.status_code == 200:
+        return data
+    if reply.status_code == 404 and missing_ok:
+        return None
+    detail = str(data.get("error") or "")
+    if reply.status_code == 429 or "rate limit" in detail.lower():
         raise RuntimeError("AniList is rate limiting requests right now. Try again in a minute.")
-    if reply.status_code == 401 or any(e.get("status") == 401 or "token" in str(e.get("message", "")).lower() for e in errors):
+    if "not connected" in detail.lower():
+        raise RuntimeError(NOT_CONNECTED)
+    if detail == "login required":
+        raise RuntimeError("NewsMap did not take Nova's request as coming from this PC, so nothing was read or saved.")
+    if "token" in detail.lower():
         raise RuntimeError(
             "AniList did not accept NewsMap's sign-in (it may have expired or been revoked). "
             "Reconnect the account from NewsMap's anime calendar."
         )
-    if reply.status_code != 200 or errors:
-        detail = "; ".join(e.get("message", "") for e in errors) or f"HTTP {reply.status_code}"
-        raise RuntimeError(f"AniList refused the request: {detail}")
-    return body.get("data") or {}
+    raise RuntimeError(f"AniList refused the request: {detail or 'HTTP ' + str(reply.status_code)}")
+
+
+NOT_CONNECTED = "No AniList account is connected in NewsMap (or its sign-in expired). Connect one from its anime calendar."
+
+
+def _media(m: dict, entry=None) -> dict:
+    """NewsMap's card for a show, in AniList's own shape."""
+    upcoming, season = m.get("next"), str(m.get("season") or "").split()
+    return {
+        "id": m.get("id"),
+        "title": {"english": m.get("title") or None, "romaji": m.get("romaji") or None, "native": m.get("native") or None},
+        "synonyms": m.get("synonyms") or [], "format": m.get("format") or None,
+        "seasonYear": int(season[-1]) if season and season[-1].isdigit() else None,
+        "episodes": m.get("episodes"), "status": m.get("mediaStatus") or None,
+        "nextAiringEpisode": {"episode": upcoming.get("episode"), "airingAt": upcoming.get("at")} if upcoming else None,
+        "mediaListEntry": entry,
+    }
 
 
 async def _anime_lists(cfg: dict, fresh: bool = False) -> list[dict]:
     global _lists
     if not fresh and _lists and time.time() - _lists[0] < LIST_TTL:
         return _lists[1]
-    account = _account(cfg)
-    data = await _anilist(cfg, LIST_QUERY, {"userId": account["user"]["id"]})
-    lists = (data.get("MediaListCollection") or {}).get("lists") or []
+    data = await _anime_api(cfg, "GET", "/api/anime/list", params={"refresh": "1"} if fresh else None)
+    if not data.get("connected"):
+        raise RuntimeError(NOT_CONNECTED)
+    lists = [{"name": l.get("name"), "status": l.get("status"), "entries": [
+        {"id": e.get("entryId"), "status": e.get("status"), "progress": e.get("progress") or 0, "score": e.get("score") or 0,
+         "updatedAt": e.get("updatedAt") or 0, "media": _media(e)}
+        for e in l.get("entries") or [] if e.get("id")]} for l in data.get("lists") or []]
     _lists = (time.time(), lists)
     return lists
+
+
+async def _entries_by_media(cfg: dict, fresh: bool = False) -> dict:
+    """AniList id -> the list entry (id, status, progress, score), as mediaListEntry would give it."""
+    found = {}
+    for l in await _anime_lists(cfg, fresh):
+        for e in l.get("entries") or []:
+            found.setdefault(e["media"]["id"], {k: e[k] for k in ("id", "status", "progress", "score")})
+    return found
+
+
+async def _show(cfg: dict, media_id: int):
+    m = await _anime_api(cfg, "GET", f"/api/anime/media/{media_id}", missing_ok=True)
+    if not m or not m.get("id"):
+        return None
+    return _media(m, (await _entries_by_media(cfg)).get(m["id"]))
+
+
+async def _search(cfg: dict, title: str) -> list[dict]:
+    results = (await _anime_api(cfg, "GET", "/api/anime/search", params={"q": title[:100], "n": "6"})).get("results") or []
+    mine = await _entries_by_media(cfg) if results else {}
+    return [_media(m, mine.get(m.get("id"))) for m in results if m.get("id")]
 
 
 def _entry_line(entry: dict, with_status: bool = False) -> str:
@@ -429,11 +418,11 @@ async def anime_add(cfg: dict, title: str = "", status: str = "", media_id=None,
         return "Nothing to add: give a title to search for, or an AniList id. Nothing was saved."
 
     if chosen:
-        media = (await _anilist(cfg, MEDIA_QUERY, {"id": chosen}, missing_ok=True)).get("Media")
+        media = await _show(cfg, chosen)
         if not media:
             return f"AniList has no anime with id {chosen}. Nothing was saved."
     else:
-        found = ((await _anilist(cfg, SEARCH_QUERY, {"search": title})).get("Page") or {}).get("media") or []
+        found = await _search(cfg, title)
         if not found:
             return f"AniList has no anime matching '{title}'. Nothing was saved."
         exact = [m for m in found if _plain(title) in {_plain(n) for n in _names(m)}]
@@ -456,7 +445,7 @@ async def anime_add(cfg: dict, title: str = "", status: str = "", media_id=None,
     entry = media.get("mediaListEntry")
     if entry and entry.get("status") == wanted:
         return f"Matched {name}. It is already under {LABELS[wanted]}, so nothing was changed."
-    saved = (await _anilist(cfg, SAVE_MUTATION, {"mediaId": media["id"], "status": wanted})).get("SaveMediaListEntry")
+    saved = await _anime_api(cfg, "POST", "/api/anime/entry", body={"mediaId": media["id"], "status": wanted})
     _lists = None   # the next read shows the change
     if not saved or saved.get("status") != wanted:
         return f"AniList answered, but did not confirm that {name} was saved under {LABELS[wanted]}. Check the list."
@@ -495,14 +484,14 @@ async def anime_remove(cfg: dict, title: str = "", media_id=None, voice: str = "
         )
         return _fit(header, lines, len(lines))
 
-    media = (await _anilist(cfg, MEDIA_QUERY, {"id": chosen}, missing_ok=True)).get("Media")
+    media = await _show(cfg, chosen)
     if not media:
         return f"AniList has no anime with id {chosen}. Nothing was removed."
     name = _title(media)
     entry = media.get("mediaListEntry")
     if not entry:
         return f"{name} (AniList id {chosen}) is not on the anime list, so there was nothing to remove."
-    done = (await _anilist(cfg, DELETE_MUTATION, {"id": entry["id"]})).get("DeleteMediaListEntry") or {}
+    done = await _anime_api(cfg, "DELETE", f"/api/anime/entry/{entry['id']}") or {}
     _lists = None
     if not done.get("deleted"):
         return f"AniList answered, but did not confirm that {name} was removed. Check the list."
