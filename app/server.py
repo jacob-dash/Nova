@@ -809,6 +809,8 @@ async def websocket(ws: WebSocket):
                 await session.cancel()
             elif kind == "settings":
                 session.auto_approve = bool(msg.get("auto_approve"))
+            elif kind == "mic":   # the page's mic switch and whether it hears you (GET /api/mic)
+                session.mic = (bool(msg.get("on")), bool(msg.get("hearing")))
             elif kind == "remote":
                 # Not the page: a client speaking for the user from somewhere
                 # else, such as the Discord bridge (see Session.report).
@@ -909,6 +911,15 @@ async def status():
         "image_max_edge": int(CFG.get("image_max_edge") or vision.MAX_EDGE),
         "max_images": vision.MAX_IMAGES,
     }
+
+
+@app.get("/api/mic")
+async def mic_state():
+    """What her pages on this PC are doing with the mic, for Pepsi's left-monitor strip
+    (polled about once a second, so it stays tiny). Pages through the tunnel don't count."""
+    states = [s.mic for s in sessions if not getattr(s, "web", False) and getattr(s, "mic", None)]
+    return {"listening": any(on for on, _ in states), "hearing": any(on and h for on, h in states),
+            "pages": len(states), "stt": voice.stt_available}
 
 
 @app.post("/api/weblogin")
