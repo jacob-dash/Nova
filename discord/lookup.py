@@ -964,6 +964,13 @@ def operations_handler(kind):
     return handler
 
 
+def _nova_key():
+    """Her local key for /api (app/local_token.py), rewritten at each of her starts."""
+    from app import local_token
+    token = local_token.read()
+    return {"X-Nova-Token": token} if token else {}
+
+
 async def brief(args):
     """The morning brief, gathered fresh by the running Nova (app/brief.py),
     counted as a visit so the next one starts from here."""
@@ -971,7 +978,8 @@ async def brief(args):
     port = toolkit.ctx.cfg.get("port", 8777)
     try:
         async with httpx.AsyncClient(timeout=120) as http:
-            reply = await http.get(f"http://127.0.0.1:{port}/api/brief/text", params={"refresh": 1, "view": 1, "markdown": 1})
+            reply = await http.get(f"http://127.0.0.1:{port}/api/brief/text", params={"refresh": 1, "view": 1, "markdown": 1},
+                                    headers=_nova_key())
             reply.raise_for_status()
     except httpx.HTTPError:
         return "Nova isn't running, so there's no brief to gather. Start her and try again."
@@ -996,7 +1004,8 @@ async def weblogin(args):
     off = args[:1] == ["off"]
     try:
         async with httpx.AsyncClient(timeout=15) as http:
-            reply = await http.post(f"http://127.0.0.1:{port}/api/weblogin", json={"action": "off" if off else "new"})
+            reply = await http.post(f"http://127.0.0.1:{port}/api/weblogin", json={"action": "off" if off else "new"},
+                                     headers=_nova_key())
     except httpx.HTTPError:
         return "Nova isn't running, so there is no page to sign in to. Start her and try again."
     if reply.status_code == 409:
@@ -1111,7 +1120,17 @@ LOOKUPS.update({kind: registry_handler(kind) for kind in _registry_names()})
 
 def main():
     sys.stdout.reconfigure(encoding="utf-8")
-    what, args = (sys.argv[1] if len(sys.argv) > 1 else ""), sys.argv[2:]
+    words = sys.argv[1:]
+    if words == ["--stdin"]:
+        # nova-bridge sends the lookup's name and words as a JSON list on stdin,
+        # not as arguments: a command line can be read by every program on the
+        # PC, and what is looked up (a name, an address, a key) is private.
+        try:
+            given = json.loads(sys.stdin.buffer.read().decode("utf-8-sig"))
+        except ValueError:
+            given = None
+        words = [str(word) for word in given] if isinstance(given, list) else []
+    what, args = (words[0] if words else ""), words[1:]
     if what not in LOOKUPS:
         print(f"Unknown lookup '{what}'.")
         return
@@ -1125,7 +1144,13 @@ def main():
         print(asyncio.run(LOOKUPS[what](args)) or "(nothing)")
         print(f"{what}: {time.time() - started:.1f}s", file=sys.stderr)
     except Exception as e:   # one plain line in the DM, whatever broke
-        print(str(e) if isinstance(e, RuntimeError) else f"That lookup failed ({type(e).__name__}: {e}).")
+        if isinstance(e, RuntimeError):
+            print(str(e))
+        else:
+            # What went wrong can name a whole address, key and all: the channel
+            # gets the kind of error only, and the detail stays on the PC.
+            print(f"That lookup failed ({type(e).__name__}).")
+            print(f"{what} failed: {type(e).__name__}: {e}", file=sys.stderr)
 
 
 if __name__ == "__main__":

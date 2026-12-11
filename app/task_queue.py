@@ -1,48 +1,36 @@
 """Persistent, sequential background plans with explicit restart recovery."""
-import json
-import sqlite3
 import time
 import uuid
-from contextlib import contextmanager
 from pathlib import Path
+from .db import DocStore
 
 # Only read operations are replayable. Interactive actions stay in the chat loop.
 ALLOWED = {"web_search", "read_web_page", "list_directory", "knowledge_search", "usage_report"}
 
 
 class TaskQueue:
-    def __init__(self, data_dir):
-        path = Path(data_dir) / "tasks.db"
-        path.parent.mkdir(parents=True, exist_ok=True)
-        self.path = path
-        with self.connect() as db:
-            db.execute("CREATE TABLE IF NOT EXISTS tasks(id TEXT PRIMARY KEY, updated REAL, body TEXT)")
+    """Kept in PostgreSQL (docs table, store "tasks"), read from RAM (app/db.py)."""
 
-    @contextmanager
-    def connect(self):
-        db = sqlite3.connect(self.path, timeout=30)
-        try:
-            with db:
-                yield db
-        finally:
-            db.close()
+    def __init__(self, data_dir):
+        self.store = DocStore(Path(data_dir), "tasks")
+        self.db = self.store.db
+
+    def stamp(self):
+        return self.store.stamp()
 
     def put(self, job):
         job['updated'] = time.time()
-        with self.connect() as db:
-            db.execute("INSERT OR REPLACE INTO tasks VALUES(?,?,?)", (job['id'], job['updated'], json.dumps(job)))
+        self.store.put(job['id'], job, job['updated'])
         return job
 
     def get(self, key):
-        with self.connect() as db:
-            row = db.execute("SELECT body FROM tasks WHERE id=?", (key,)).fetchone()
-        if row is None:
+        job = self.store.get(key)
+        if job is None:
             raise ValueError("Unknown task id")
-        return json.loads(row[0])
+        return job
 
     def list(self):
-        with self.connect() as db:
-            return [json.loads(r[0]) for r in db.execute("SELECT body FROM tasks ORDER BY updated DESC LIMIT 200")]
+        return [body for _, body in self.store.all(200)]
 
     def submit(self, title, plan, origin, validate):
         if not isinstance(plan, list) or not 1 <= len(plan) <= 20:
@@ -57,6 +45,10 @@ class TaskQueue:
                          "notified": False, "steps": [dict(tool=s['tool'], args=s['args'], state='pending') for s in plan]})
 
     def recover(self):
+        """Jobs left running by the last Nova: once her records are loaded."""
+        self.db.when_ready(self._recover)
+
+    def _recover(self):
         for job in self.list():
             if job['state'] == 'running':
                 job['state'] = 'interrupted'

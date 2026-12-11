@@ -5,6 +5,13 @@ import json
 from app import bot_teams as teams, issue_worker, plan_usage, t3, task_inbox, toolkit
 
 
+def _agent_risk(args, ctx):
+    """A team starts coding agents with full access to this PC, so it is
+    always checked with the owner, whatever auto-approve says."""
+    where = " ".join(str(args.get("project") or "").split())[:80]
+    return f"start a team of coding agents with full access to this PC{' in ' + where if where else ''}"
+
+
 @toolkit.tool(
     "t3_team_start",
     "Split an authorized request into a persistent team of T3 Code jobs with dependencies. "
@@ -20,7 +27,7 @@ from app import bot_teams as teams, issue_worker, plan_usage, t3, task_inbox, to
      "review": ("boolean", "true to follow every writing job with an independent read-only reviewer agent "
                            "(does it meet the assignment, then is it built well). A job sent back fixes the "
                            'findings once. One more agent per job; a job in plan_json can opt out with "review":false')},
-    required=["title", "project", "request", "plan_json"], approval="ask",
+    required=["title", "project", "request", "plan_json"], approval="ask", risk=_agent_risk,
     keywords=["team", "teams", "bots", "parallel", "t3", "jobs"],
     guide="For substantial coding requests that benefit from independent assignments, use t3_team_start. "
           "Keep simple work in t3_start. Choose a small team with clear ownership, acceptance criteria and dependencies. "

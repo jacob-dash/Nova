@@ -37,6 +37,7 @@ from fastapi.responses import JSONResponse, Response, StreamingResponse
 
 from . import llm
 from .tools import NO_WINDOW, OFFERED
+from .sphere_kit import write_json
 
 ROOT = Path(__file__).resolve().parent.parent
 DIR = ROOT / "data" / "cli"          # the CLI's working folder: prompt, MCP config, session note
@@ -326,10 +327,10 @@ class Backend:
     # ---- session note, so a restart can pick the session up again ----
     def save(self, p):
         try:
-            STATE.write_text(json.dumps({
+            write_json(STATE, {
                 "session_id": p.session_id, "clean": p.clean, "first_id": p.first_id,
                 "mark": p.mark, "told": p.told,
-            }), encoding="utf-8")
+            })
         except OSError:
             pass
 

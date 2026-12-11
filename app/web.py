@@ -24,7 +24,7 @@ import httpx
 
 MAX_BYTES = 2_000_000     # downloaded per page; the rest is dropped
 PAGE_CHARS = 6000         # readable text returned per call
-TOTAL_SECONDS = 45        # one read_web_page call: redirects, and a browser when the page needs one
+TOTAL_SECONDS = 60        # one read_web_page call (FireCrawl's scrape timeout): redirects, and a browser when the page needs one
 SEARCH_SECONDS = 30
 MAX_REDIRECTS = 5
 MAX_RESULTS = 6
@@ -99,7 +99,12 @@ def public_client(**options) -> httpx.AsyncClient:
     """An httpx client that can only reach the public internet (see
     _PublicOnly) and ignores proxy settings from the environment."""
     transport = httpx.AsyncHTTPTransport()
-    transport._pool._network_backend = _PublicOnly()
+    pool = getattr(transport, "_pool", None)
+    if not hasattr(pool, "_network_backend"):
+        # httpx or httpcore renamed what this hangs on: without the guard a host could resolve
+        # to this PC after the check (DNS rebinding), so refuse to fetch rather than fetch unguarded.
+        raise RuntimeError("The public-only network guard does not fit this httpx version (app/web.py).")
+    pool._network_backend = _PublicOnly()
     return httpx.AsyncClient(transport=transport, trust_env=False, **options)
 
 

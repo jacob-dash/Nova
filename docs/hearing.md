@@ -29,6 +29,21 @@ The log explains when a turn is rejected. `node discord/bridge.mjs --voicetest
 file.wav ...` checks recordings without signing into Discord (requires an
 existing profile). Avoid its `enroll` argument unless replacing your profile.
 
+## Wake word
+
+By default everything the desktop microphone recognises is a message to her. With
+
+```json
+"wake_word": {"on": true, "words": ["nova", "noah"], "follow_up_seconds": 45}
+```
+
+in `config.json`, speech reaches her only when it says her name as a word of its own
+(list the ways the recogniser mishears it under `words`), or when it comes within
+`follow_up_seconds` of the end of her last reply, so a conversation goes on without the
+name in every sentence. A spoken yes or no to an approval card still counts. Typed
+messages and Discord are never gated. It works on the recognised words (`app/wake.py`),
+so it adds no always-listening model; every utterance is still transcribed, then dropped.
+
 Nova also receives a transient pitch-movement observation for accepted bridge
 turns and desktop microphone turns. It is a limited acoustic cue, not a trained
 emotion/sarcasm detector. Silence and uncertain pitch produce no observation.

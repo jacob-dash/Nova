@@ -38,6 +38,7 @@ from fastapi import APIRouter
 from fastapi.responses import FileResponse, JSONResponse
 
 from . import newsmap, t3, toolkit
+from .sphere_kit import write_json
 
 ROOT = Path(__file__).resolve().parent.parent
 KEEP_SECONDS = 300
@@ -136,7 +137,7 @@ def _since(view: bool) -> float:
         if not current or now - current > SITTING_SECONDS:
             previous = current
         current = now
-        _data("brief_seen.json").write_text(json.dumps({"previous": previous, "current": current}), encoding="utf-8")
+        write_json(_data("brief_seen.json"), {"previous": previous, "current": current})
     since = previous or now - FIRST_LOOK_HOURS * 3600
     return max(since, now - MAX_LOOKBACK_HOURS * 3600)
 
@@ -627,7 +628,7 @@ async def build(fresh: bool = False, view: bool = False) -> dict:
         "name": toolkit.ctx.cfg.get("name", "Nova"), "sections": sections,
     }
     _cache["brief"] = brief
-    _data("brief.json").write_text(json.dumps(brief, indent=1), encoding="utf-8")
+    write_json(_data("brief.json"), brief)
     return brief
 
 
@@ -846,7 +847,7 @@ def make_router():
             order = []
         order = [str(i) for i in order if str(i) != thread_id] if isinstance(order, list) else []
         order.append(thread_id)
-        _data("brief_mail_seen.json").write_text(json.dumps(order[-500:]), encoding="utf-8")
+        write_json(_data("brief_mail_seen.json"), order[-500:])
         brief = _cache.get("brief")
         if brief and (brief.get("sections") or {}).get("inbox", {}).get("flagged"):
             box = brief["sections"]["inbox"]

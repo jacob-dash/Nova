@@ -12,7 +12,7 @@ use futures_util::StreamExt;
 use regex::Regex;
 use serde_json::{json, Value};
 use std::cell::{Cell, RefCell};
-use std::collections::{HashSet, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
@@ -26,6 +26,8 @@ use tokio::task::spawn_local;
 
 const NO_WINDOW: u32 = 0x0800_0000; // nothing the bridge starts ever shows a console
 const HELPER_EXIT_WAIT: Duration = Duration::from_secs(10); // a call helper still running this long after saying it quits is ended
+const HELPER_SILENT_WAIT: Duration = Duration::from_secs(45); // and so is one that has printed nothing for this long: it prints a line every 10 s
+const HELPER_WRITE_WAIT: Duration = Duration::from_secs(10); // a line it does not take in this time is its last
 
 pub struct Test {
     pub text: String,
@@ -36,7 +38,8 @@ pub struct Test {
 /// Somewhere an answer can be posted.
 #[derive(Clone)]
 pub enum Channel {
-    Discord { account: Rc<Account>, id: String, name: Option<String> },
+    /// dm: the owner's own DM with that account, which nobody else reads.
+    Discord { account: Rc<Account>, id: String, name: Option<String>, dm: bool },
     /// --selftest-text: the console stands in for the DM.
     Console { name: Option<String> },
 }
@@ -47,6 +50,13 @@ impl Channel {
             (Channel::Discord { id: a, .. }, Channel::Discord { id: b, .. }) => a == b,
             (Channel::Console { .. }, Channel::Console { .. }) => true,
             _ => false,
+        }
+    }
+    /// Whether only the owner reads what is posted here.
+    fn private(&self) -> bool {
+        match self {
+            Channel::Discord { dm, .. } => *dm,
+            Channel::Console { name } => name.is_none(),
         }
     }
     /// How a place that is not the DM is called: "#general" or "a group chat".
@@ -102,12 +112,46 @@ struct Asking {
     answer: RefCell<Option<oneshot::Sender<bool>>>,
 }
 
+/// The last N names of something, the oldest forgotten first: a note of what
+/// was done already that cannot grow for as long as the bridge runs.
+#[derive(Default)]
+struct Recent<const N: usize> {
+    known: HashSet<String>,
+    order: VecDeque<String>,
+}
+
+impl<const N: usize> Recent<N> {
+    /// Note a name. False when it was there already.
+    fn insert(&mut self, name: String) -> bool {
+        if !self.known.insert(name.clone()) {
+            return false;
+        }
+        self.order.push_back(name);
+        while self.order.len() > N {
+            if let Some(oldest) = self.order.pop_front() {
+                self.known.remove(&oldest);
+            }
+        }
+        true
+    }
+    fn contains(&self, name: &str) -> bool {
+        self.known.contains(name)
+    }
+}
+
+/// An outbox file being posted: its text as it goes out, and how many of its
+/// messages Discord has taken, so a retry goes on where the last try stopped.
+struct Posting {
+    words: String,
+    sent: usize,
+}
+
 #[derive(Default)]
 struct State {
     asking: Option<Rc<Asking>>,
     turn: Option<Rc<Turn>>,
     picture_to: Option<Channel>, // where a picture she makes is posted
-    drawing: HashSet<String>,    // her generate_image calls under way, by id
+    drawing: HashMap<String, Channel>, // her picture tool calls under way, by id, and where each was asked for
     sherlock_waiting: VecDeque<(&'static str, Vec<String>, Channel)>, // engine: sherlock or maigret
     sherlock_running: bool,
     record_search_running: bool,
@@ -118,8 +162,11 @@ struct State {
     handing: bool,
     // Sherlock results and reminders already posted while this bridge runs,
     // so one whose file cannot be deleted or saved afterwards is not posted
-    // again every few seconds.
-    sent: HashSet<String>,
+    // again every few seconds. Also what was complained about in the log
+    // once, so it is not said again at every look.
+    sent: Recent<500>,
+    posting: HashMap<String, Posting>, // outbox files part-way posted, by kind/name
+    handled: Recent<200>,              // ids of the owner's messages already acted on
     counter: u64,
     netguard_seen: Option<bool>, // whether NetGuard's key list answered last time
 }
@@ -128,7 +175,7 @@ pub struct App {
     cfg: Cfg,
     nova: Rc<Nova>,
     web: reqwest::Client, // for Discord's file servers: no redirects followed
-    user: Option<Rc<Account>>,
+    user: RefCell<Option<Rc<Account>>>,
     bot: RefCell<Option<Rc<Account>>>,
     test: Option<Test>,
     voice: bool, // Nova has a voice
@@ -196,15 +243,77 @@ static REPORT_NAME: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^search-[a-f
 static OUTBOX_NAME: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^job-(\d+)\.json$").unwrap());
 static MESSAGE_NAME: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^msg-(\d{1,30})\.json$").unwrap());
 
-/// The owner's words, with the post of hers they reply to quoted in front.
-fn with_replied(words: &str, replied: &str) -> String {
-    let replied = replied.trim();
-    if replied.is_empty() {
-        return words.to_string();
+/// Set once the log has said the reminders file is in trouble: it is read every few seconds.
+static REMINDERS_COMPLAINED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+const PRINTED_MOST: u64 = 1 << 20; // what one Python script may print and have kept
+const NOTES_MOST: u64 = 256 << 10; // and of its notes (stderr)
+const OUTBOX_UNREAD_SECS: u64 = 600; // an outbox file still unreadable at this age is set aside
+const OUTBOX_FAILED_KEEP: usize = 50; // files kept in an outbox's failed folder, the newest
+
+/// End a program the bridge started and everything it started in turn (the
+/// call helper's browser and ffmpeg, a Python script's own children): ending
+/// only the program itself leaves those running with nobody to stop them.
+async fn kill_tree(child: &mut tokio::process::Child) {
+    #[cfg(windows)]
+    {
+        // None once it has ended and been waited for: nothing of it is left to end.
+        if let Some(pid) = child.id() {
+            let mut command = tokio::process::Command::new("taskkill");
+            command.args(["/T", "/F", "/PID", &pid.to_string()]).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).creation_flags(NO_WINDOW);
+            let done = tokio::time::timeout(Duration::from_secs(5), command.status()).await;
+            if matches!(done, Ok(Ok(status)) if status.success()) {
+                return;
+            }
+        }
     }
-    let clipped: String = replied.chars().take(1500).collect();
-    let more = if replied.chars().count() > 1500 { " ..." } else { "" };
-    format!("(Replying to your earlier message: \"{clipped}{more}\")\n{words}")
+    let _ = child.start_kill(); // taskkill missing or refused: the program itself at least
+}
+
+/// Whether Discord refused a post for what is in it, so that sending the same
+/// again can never work. Not being let in (401, 403), a channel that is gone
+/// (404) and being told to slow down are about the connection, not the post.
+fn refused_for_good(error: &anyhow::Error) -> bool {
+    error.downcast_ref::<crate::discord::Refused>().is_some_and(|r| (400..500).contains(&r.status) && ![401, 403, 404, 408, 429].contains(&r.status))
+}
+
+/// Move an outbox file that can never be posted into the outbox's failed
+/// folder, out of the way of the ones behind it, and keep that folder small.
+fn set_aside(file: &Path) -> std::io::Result<()> {
+    let folder = file.parent().unwrap_or(Path::new(".")).join("failed");
+    std::fs::create_dir_all(&folder)?;
+    std::fs::rename(file, folder.join(file.file_name().unwrap_or_default()))?;
+    let mut kept: Vec<(SystemTime, PathBuf)> = std::fs::read_dir(&folder)?
+        .flatten()
+        .filter(|e| e.file_type().is_ok_and(|t| t.is_file()))
+        .map(|e| (e.metadata().and_then(|m| m.modified()).unwrap_or(UNIX_EPOCH), e.path()))
+        .collect();
+    kept.sort();
+    let extra = kept.len().saturating_sub(OUTBOX_FAILED_KEEP);
+    for (_, old) in kept.into_iter().take(extra) {
+        let _ = std::fs::remove_file(old);
+    }
+    Ok(())
+}
+
+/// What an outbox file holds.
+enum Queued {
+    Words(String),
+    Nothing,    // read, and it has no text to post
+    Unreadable, // not read or not JSON: half-written, locked or broken
+}
+
+fn queued_in(file: &Path) -> Queued {
+    let Some(value) = std::fs::read_to_string(file).ok().and_then(|raw| serde_json::from_str::<Value>(raw.trim_start_matches('\u{feff}')).ok()) else {
+        return Queued::Unreadable;
+    };
+    match value["text"].as_str().map(str::trim) {
+        Some(words) if !words.is_empty() => Queued::Words(words.to_string()),
+        _ => Queued::Nothing,
+    }
+}
+
+fn older_than(file: &Path, seconds: u64) -> bool {
+    std::fs::metadata(file).and_then(|m| m.modified()).ok().and_then(|at| at.elapsed().ok()).is_some_and(|age| age.as_secs() > seconds)
 }
 static CANCEL_REMINDER: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)^(?:cancel|delete|remove)\s+#?(\d+)$").unwrap());
 static NUMBER: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^#?(\d+)$").unwrap());
@@ -241,13 +350,19 @@ impl App {
         self.cfg.on(key, fallback)
     }
     fn calls(&self) -> bool {
-        self.user.is_some()
+        self.user.borrow().is_some()
     }
     fn rings(&self) -> bool {
         self.calls() && self.on("DISCORD_REMINDER_CALL", true)
     }
     fn in_call(&self) -> bool {
         self.st.borrow().helper.is_some()
+    }
+    /// Note that a message of the owner's (by its id) is being acted on.
+    /// False when it was already: Discord handed it over twice, or both
+    /// accounts read it. One with no id (a test) is always new.
+    fn first_time(&self, message: &str) -> bool {
+        message.is_empty() || self.st.borrow_mut().handled.insert(message.to_string())
     }
 
     // ------------------------------------------------------------- posting ----
@@ -331,14 +446,21 @@ impl App {
     /// Run one of the Python scripts beside the bridge with Nova's Python. No
     /// shell: the words go to it as separate arguments, exactly as written.
     /// Gives back what it printed, its notes when asked for, and why it failed.
-    async fn python(&self, script: &str, words: &[String], seconds: u64, notes: bool) -> (String, String, Option<String>) {
+    /// piped: the words go to it on its stdin instead (a JSON list, for a
+    /// script started with --stdin), so that what is looked up is not in the
+    /// command line, where every program on the PC can read it.
+    async fn python(&self, script: &str, words: &[String], seconds: u64, notes: bool, piped: bool) -> (String, String, Option<String>) {
         let mut command = tokio::process::Command::new(self.cfg.python());
+        command.arg(self.cfg.here.join(script));
+        if piped {
+            command.arg("--stdin");
+        } else {
+            command.args(words);
+        }
         command
-            .arg(self.cfg.here.join(script))
-            .args(words)
             .current_dir(&self.cfg.root)
             .env("PYTHONIOENCODING", "utf-8")
-            .stdin(Stdio::null())
+            .stdin(if piped { Stdio::piped() } else { Stdio::null() })
             .stdout(Stdio::piped())
             .stderr(if notes { Stdio::piped() } else { Stdio::null() })
             .kill_on_drop(true);
@@ -349,24 +471,47 @@ impl App {
             Err(e) => return (String::new(), String::new(), Some(format!("Python did not start ({e})"))),
         };
         let (mut out, mut err) = (Vec::new(), Vec::new());
-        let (mut stdout, stderr) = (child.stdout.take().unwrap(), child.stderr.take());
+        let (mut stdout, stderr, stdin) = (child.stdout.take().unwrap(), child.stderr.take(), child.stdin.take());
         let read = async {
-            let notes = async {
-                if let Some(mut stderr) = stderr {
-                    let _ = stderr.read_to_end(&mut err).await;
+            // Written while its output is read, so neither side waits on a full pipe.
+            let given = async {
+                if let Some(mut stdin) = stdin {
+                    let _ = stdin.write_all(json!(words).to_string().as_bytes()).await;
+                    let _ = stdin.shutdown().await;
                 }
             };
-            // At most 1 MB is kept, however much it prints.
-            let mut limited = (&mut stdout).take(1 << 20);
-            let _ = tokio::join!(limited.read_to_end(&mut out), notes);
+            // At most 1 MB is kept, however much it prints. True when it printed that much.
+            let printed = async {
+                let mut limited = (&mut stdout).take(PRINTED_MOST);
+                let _ = limited.read_to_end(&mut out).await;
+                out.len() as u64 >= PRINTED_MOST
+            };
+            // Its notes: the first 256 KB are kept and the rest is read and
+            // dropped, so it never stands still on notes nobody takes.
+            let notes = async {
+                if let Some(mut stderr) = stderr {
+                    let _ = (&mut stderr).take(NOTES_MOST).read_to_end(&mut err).await;
+                    let _ = tokio::io::copy(&mut stderr, &mut tokio::io::sink()).await;
+                }
+            };
+            let printed = async { tokio::join!(printed, given).0 };
+            tokio::pin!(printed, notes);
+            tokio::select! {
+                // Printed too much: it is ended now, not when its notes end.
+                full = &mut printed => if !full { notes.await },
+                _ = &mut notes => { printed.await; }
+            }
         };
-        let why = match tokio::time::timeout(Duration::from_secs(seconds), read).await {
+        let finished = tokio::time::timeout(Duration::from_secs(seconds), read).await;
+        let why = match finished {
             Err(_) => {
-                let _ = child.kill().await;
+                kill_tree(&mut child).await;
+                let _ = tokio::time::timeout(Duration::from_secs(5), child.wait()).await;
                 Some("it took too long".to_string())
             }
-            Ok(()) if out.len() >= 1 << 20 => {
-                let _ = child.kill().await; // it would wait forever to print the rest
+            Ok(()) if out.len() as u64 >= PRINTED_MOST => {
+                kill_tree(&mut child).await; // it would wait forever to print the rest
+                let _ = tokio::time::timeout(Duration::from_secs(5), child.wait()).await;
                 None
             }
             Ok(()) => match child.wait().await {
@@ -382,7 +527,7 @@ impl App {
     async fn lookup(&self, what: &str, words: &[String]) -> String {
         let mut all = vec![what.to_string()];
         all.extend_from_slice(words);
-        let (out, _, why) = self.python("lookup.py", &all, text::lookup_seconds(what), false).await;
+        let (out, _, why) = self.python("lookup.py", &all, text::lookup_seconds(what), false, true).await;
         if !out.trim().is_empty() {
             // At most about ten messages of it are posted.
             let answer = out.trim();
@@ -395,7 +540,7 @@ impl App {
     /// Make a picture: the saved file's path, or one plain line saying why not.
     async fn make_image(&self, shape: &str, quality: &str, prompt: &str) -> Result<String, String> {
         let words = [shape.to_string(), quality.to_string(), prompt.to_string()];
-        let (out, notes, why) = self.python("image.py", &words, 420, true).await;
+        let (out, notes, why) = self.python("image.py", &words, 420, true, false).await;
         // Diagnostic output; never contains a provider API key.
         for note in notes.lines().filter(|n| n.starts_with("[image]")) {
             log!(" {}", cut(note.trim(), 300).trim_end_matches('…'));
@@ -475,68 +620,105 @@ impl App {
     /// posted in number order and then deleted. One that cannot be posted yet
     /// stays there for the next look.
     async fn hand_over_messages(self: &Rc<Self>) {
-        let outbox = self.cfg.root.join("data").join("discord").join("outbox");
-        let Ok(entries) = std::fs::read_dir(&outbox) else { return };
+        self.hand_over_from(&self.cfg.root.join("data").join("discord").join("outbox"), false).await;
+    }
+
+    async fn hand_over(self: &Rc<Self>) {
+        self.hand_over_from(&self.cfg.root.join("data").join("sherlock").join("outbox"), true).await;
+    }
+
+    /// Post what waits in one outbox folder, oldest first, each file deleted
+    /// once it is posted. A look ends early only for what the next look can
+    /// mend (not signed in, Discord not reachable or asking to slow down): the
+    /// files then stay as they are, and one that was part-way posted goes on
+    /// from its next message. What can never be posted does not hold up the
+    /// files behind it: a file Discord refuses for its content, or one still
+    /// unreadable ten minutes on, is moved to the outbox's failed folder.
+    async fn hand_over_from(self: &Rc<Self>, outbox: &Path, sherlock: bool) {
+        let (kind, what) = if sherlock { ("sherlock", "a queued Sherlock result") } else { ("message", "a message from Nova") };
+        let Ok(entries) = std::fs::read_dir(outbox) else { return };
         let mut queued: Vec<(u128, String)> = entries
             .flatten()
             .filter_map(|e| {
                 let name = e.file_name().to_string_lossy().into_owned();
-                let number = MESSAGE_NAME.captures(&name)?[1].parse().ok()?;
+                let number = if sherlock { OUTBOX_NAME.captures(&name) } else { MESSAGE_NAME.captures(&name) }?[1].parse().ok()?;
                 Some((number, name))
             })
             .collect();
-        queued.sort();
+        queued.sort(); // in the order they were asked for
+        // What was part-way posted and is gone from the folder since is forgotten.
+        self.st.borrow_mut().posting.retain(|key, _| key.split_once('/').is_none_or(|(k, name)| k != kind || queued.iter().any(|(_, n)| n == name)));
         for (_, name) in queued {
             let file = outbox.join(&name);
-            let words = std::fs::read_to_string(&file)
-                .ok()
-                .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
-                .and_then(|m| m["text"].as_str().map(|t| t.trim().to_string()))
-                .unwrap_or_default();
-            if !words.is_empty() && !self.st.borrow().sent.contains(&name) {
-                let Some(channel) = self.owner_channel("bot").await else { return }; // not signed in yet
-                if let Err(e) = self.post(&channel, &words, false).await {
-                    return log!("could not post a message from Nova yet: {e}");
+            let key = format!("{kind}/{name}");
+            // Said once in the log, not at every look.
+            let once = |note: String| {
+                if self.st.borrow_mut().sent.insert(format!("noted/{key}")) {
+                    log!("{note}");
                 }
-                log!("message from Nova posted: {name}");
-                self.st.borrow_mut().sent.insert(name.clone());
+            };
+            if !self.st.borrow().sent.contains(&key) {
+                let words = match queued_in(&file) {
+                    Queued::Words(words) => words,
+                    Queued::Nothing => String::new(),
+                    Queued::Unreadable => {
+                        // Still being written, or broken: left for the next look, and set aside when it stays that way.
+                        if older_than(&file, OUTBOX_UNREAD_SECS) {
+                            match set_aside(&file) {
+                                Ok(()) => log!("{what} could not be read for {} minutes; moved to the outbox's failed folder: {name}", OUTBOX_UNREAD_SECS / 60),
+                                Err(e) => once(format!("{what} cannot be read, and could not be moved out of the way ({e}): {name}")),
+                            }
+                        }
+                        continue;
+                    }
+                };
+                if !words.is_empty() {
+                    let Some(channel) = self.owner_channel("bot").await else { return }; // not signed in yet: at the next look
+                    // A Sherlock result's report is attached once, before its first message.
+                    let begun = self.st.borrow().posting.get(&key).map(|p| (p.words.clone(), p.sent));
+                    let (answer, done) = match begun {
+                        Some(begun) => begun,
+                        None => {
+                            let answer = if sherlock { self.send_sherlock_report(&channel, &words).await } else { words };
+                            self.st.borrow_mut().posting.insert(key.clone(), Posting { words: answer.clone(), sent: 0 });
+                            (answer, 0)
+                        }
+                    };
+                    let mut refused = None;
+                    // Lookup content can hold any text, so a Sherlock result pings nobody.
+                    for piece in pieces(&answer, MESSAGE_ROOM).iter().skip(done) {
+                        match self.send(&channel, piece, sherlock).await {
+                            Ok(()) => {
+                                if let Some(posting) = self.st.borrow_mut().posting.get_mut(&key) {
+                                    posting.sent += 1;
+                                }
+                            }
+                            Err(e) if refused_for_good(&e) => {
+                                refused = Some(e);
+                                break;
+                            }
+                            Err(e) => return log!("could not post {what} yet: {e}"),
+                        }
+                    }
+                    self.st.borrow_mut().posting.remove(&key);
+                    if let Some(e) = refused {
+                        match set_aside(&file) {
+                            Ok(()) => log!("Discord will not take {what} ({e}); moved to the outbox's failed folder: {name}"),
+                            Err(aside) => {
+                                // Not tried again at every look: it is cleared at the next one instead.
+                                self.st.borrow_mut().sent.insert(key.clone());
+                                once(format!("Discord will not take {what} ({e}), and it could not be moved out of the way ({aside}): {name}"));
+                            }
+                        }
+                        continue;
+                    }
+                    log!("{} posted: {name}", if sherlock { "queued sherlock result" } else { "message from Nova" });
+                    self.st.borrow_mut().sent.insert(key.clone());
+                }
             }
             if let Err(e) = std::fs::remove_file(&file) {
-                return log!("could not clear a posted message from Nova: {e}");
-            }
-        }
-    }
-
-    async fn hand_over(self: &Rc<Self>) {
-        let outbox = self.cfg.root.join("data").join("sherlock").join("outbox");
-        let Ok(entries) = std::fs::read_dir(&outbox) else { return };
-        let mut jobs: Vec<(u64, String)> = entries
-            .flatten()
-            .filter_map(|e| {
-                let name = e.file_name().to_string_lossy().into_owned();
-                let number = OUTBOX_NAME.captures(&name)?[1].parse().ok()?;
-                Some((number, name))
-            })
-            .collect();
-        jobs.sort(); // in the order they were asked for
-        for (_, name) in jobs {
-            let file = outbox.join(&name);
-            let words = std::fs::read_to_string(&file)
-                .ok()
-                .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
-                .and_then(|job| job["text"].as_str().map(|t| t.trim().to_string()))
-                .unwrap_or_default();
-            if !words.is_empty() && !self.st.borrow().sent.contains(&name) {
-                let Some(channel) = self.owner_channel("bot").await else { return }; // not signed in yet: at the next look
-                let answer = self.send_sherlock_report(&channel, &words).await;
-                if let Err(e) = self.post(&channel, &answer, true).await {
-                    return log!("could not post a queued Sherlock result yet: {e}");
-                }
-                log!("queued sherlock result posted: {name}");
-                self.st.borrow_mut().sent.insert(name.clone());
-            }
-            if let Err(e) = std::fs::remove_file(&file) {
-                return log!("could not clear a posted Sherlock result: {e}");
+                // It is not posted twice (see State.sent), and the ones behind it still go out.
+                once(format!("could not clear {what} that is dealt with ({e}): {name}"));
             }
         }
     }
@@ -674,8 +856,35 @@ impl App {
     }
 
     fn reminders(&self) -> Vec<Value> {
-        let saved: Value = std::fs::read_to_string(self.reminders_file()).ok().and_then(|raw| serde_json::from_str(&raw).ok()).unwrap_or(Value::Null);
-        saved.as_array().map(|list| list.iter().filter(|r| r["due"].is_number() && r["text"].is_string()).cloned().collect()).unwrap_or_default()
+        let file = self.reminders_file();
+        let raw = match std::fs::read_to_string(&file) {
+            Ok(raw) => raw,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Vec::new(), // none set yet
+            Err(e) => {
+                if !REMINDERS_COMPLAINED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                    log!("could not read the reminders ({e})");
+                }
+                return Vec::new();
+            }
+        };
+        let saved: Option<Value> = serde_json::from_str(raw.trim_start_matches('\u{feff}')).ok();
+        if let Some(list) = saved.as_ref().and_then(Value::as_array) {
+            return list.iter().filter(|r| r["due"].is_number() && r["text"].is_string()).cloned().collect();
+        }
+        // Not a list of reminders (cut short, or edited by hand): the next
+        // reminder set would be written over it, so it is kept under another
+        // name first, where it can be mended and put back.
+        let seconds = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs());
+        let kept = file.with_file_name(format!("{}.corrupt-{seconds}.json", if self.test.is_some() { "reminders.test" } else { "reminders" }));
+        match std::fs::rename(&file, &kept) {
+            Ok(()) => log!("the reminders file could not be read as a list; kept as {} and starting with none", kept.file_name().unwrap_or_default().to_string_lossy()),
+            Err(e) => {
+                if !REMINDERS_COMPLAINED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                    log!("the reminders file could not be read as a list, and could not be set aside ({e})");
+                }
+            }
+        }
+        Vec::new()
     }
 
     fn save_reminders(&self, list: &[Value]) {
@@ -776,11 +985,11 @@ impl App {
             return Some(Channel::Console { name: None });
         }
         let ready = |a: Option<Rc<Account>>| a.filter(|a| a.ready.get());
-        let (bot, user) = (ready(self.bot.borrow().clone()), ready(self.user.clone()));
+        let (bot, user) = (ready(self.bot.borrow().clone()), ready(self.user.borrow().clone()));
         let first = if via == "bot" { bot.clone() } else { user.clone() };
         for account in [first, bot, user].into_iter().flatten() {
             if let Ok(id) = account.owner_dm(&self.cfg.owner).await {
-                return Some(Channel::Discord { account, id, name: None });
+                return Some(Channel::Discord { account, id, name: None, dm: true });
             }
         }
         None
@@ -854,7 +1063,7 @@ impl App {
         // The text is in the DM whatever happens next; now say it out loud too:
         // in the call she is in, or by ringing the owner for it. A wake-up
         // call rings first and the brief is gathered while the phone rings.
-        if !told.is_empty() && self.rings() && self.voice && self.user.as_ref().is_some_and(|u| u.ready.get())
+        if !told.is_empty() && self.rings() && self.voice && self.user.borrow().as_ref().is_some_and(|u| u.ready.get())
             && !self.tell_helper(json!({ "type": "announce", "items": told })) {
                 self.start_helper(json!({ "action": "announce", "items": told }));
             }
@@ -880,9 +1089,11 @@ impl App {
         if self.in_call() || self.test.is_some() {
             return;
         }
-        let order = base64::engine::general_purpose::STANDARD.encode(action.to_string());
+        // What it is to do is the first line on its stdin, not an argument: a
+        // reminder's text would otherwise sit in its command line, where
+        // every program on the PC can read it.
         let mut command = tokio::process::Command::new(self.cfg.node());
-        command.arg(self.cfg.here.join("bridge.mjs")).arg("--helper").arg(order).current_dir(&self.cfg.here).stdin(Stdio::piped()).stdout(Stdio::piped());
+        command.arg(self.cfg.here.join("bridge.mjs")).arg("--helper").arg("--stdin").current_dir(&self.cfg.here).stdin(Stdio::piped()).stdout(Stdio::piped());
         // Whatever Node prints when it crashes goes to the log, through scrub().
         command.stderr(Stdio::piped());
         #[cfg(windows)]
@@ -911,6 +1122,7 @@ impl App {
         let what = action["action"].as_str().unwrap_or("call").to_string();
         log!("call helper started ({what}, process {})", child.id().unwrap_or(0));
         let (tx, lines) = mpsc::unbounded_channel::<String>();
+        let _ = tx.send(action.to_string());
         self.st.borrow_mut().helper = Some(tx.clone());
         let app = self.clone();
         let began = Instant::now();
@@ -921,14 +1133,16 @@ impl App {
             }
         };
         spawn_local(async move {
-            let end = supervise_helper(child, lines, HELPER_EXIT_WAIT, clear.clone()).await;
+            let end = supervise_helper(child, lines, HELPER_EXIT_WAIT, HELPER_SILENT_WAIT, clear.clone()).await;
             clear();
-            if end.killed {
+            if end.hung {
+                log!("call helper gave no sign of life for {} s; ended it, and what you write is answered in writing again", HELPER_SILENT_WAIT.as_secs());
+            } else if end.killed {
                 log!("call helper was still running {} s after its call was over; ended it", HELPER_EXIT_WAIT.as_secs());
             }
             // The helper ends itself outright (see quit() in bridge.mjs), so
             // after "quitting" any exit code is a normal finish.
-            let normal = end.said_quitting || matches!(end.code, Some(0) | None);
+            let normal = !end.hung && (end.said_quitting || matches!(end.code, Some(0) | None));
             log!("call helper finished after {} s{}", began.elapsed().as_secs(), if normal { String::new() } else { format!(" (exit code {})", end.code.unwrap_or(0)) });
         });
     }
@@ -1109,6 +1323,11 @@ impl App {
     /// She needs the owner's OK for a tool call: put the question where she was
     /// written to and wait for their yes or no. False as well when nobody
     /// answers in time or the turn it belongs to is over.
+    ///
+    /// The question shows what the tool would do: a command, a file's content.
+    /// Written to in a server channel or group chat, where other people read
+    /// along, she posts only the tool's name there and puts the question
+    /// itself in the owner's DM. A yes or no counts in either place.
     async fn ask_owner(self: &Rc<Self>, tool: Option<Value>, reason: Option<String>, place: Channel, turn: Rc<Turn>) -> bool {
         let (answer, answered) = oneshot::channel();
         let id = {
@@ -1117,20 +1336,42 @@ impl App {
             st.asking = Some(Rc::new(Asking { id: st.counter, place: place.clone(), answer: RefCell::new(Some(answer)) }));
             st.counter
         };
+        let take_back = || {
+            let mut st = self.st.borrow_mut();
+            if st.asking.as_ref().is_some_and(|a| a.id == id) {
+                st.asking = None;
+            }
+        };
+        let name = tool.as_ref().and_then(|t| t["name"].as_str()).unwrap_or("a tool");
         let wait = self.cfg.ok_wait();
-        self.say(&place, &turn, &text::ok_question(tool.as_ref(), reason.as_deref(), wait.as_secs() / 60)).await;
+        let question = text::ok_question(tool.as_ref(), reason.as_deref(), wait.as_secs() / 60);
+        if place.private() {
+            self.say(&place, &turn, &question).await;
+        } else {
+            let via = match &place {
+                Channel::Discord { account, .. } if !account.bot => "user",
+                _ => "bot",
+            };
+            let asked = match self.owner_channel(via).await {
+                Some(dm) if !turn.aborted.get() => self.post(&dm, &format!("(About what you asked me in {}.)\n{question}", place.place()), false).await,
+                Some(_) => Ok(()),
+                None => Err(anyhow!("the DM could not be opened")),
+            };
+            if let Err(e) = asked {
+                // Never put where everyone reads it instead: without the question there is no OK.
+                take_back();
+                log!("  your OK for {name}: could not be asked for in the DM ({e})");
+                self.say(&place, &turn, "I need your OK for that, and I could not reach our DM to ask for it. I left it alone.").await;
+                return false;
+            }
+            self.say(&place, &turn, &text::ok_notice(tool.as_ref(), wait.as_secs() / 60)).await;
+        }
         let (allow, unanswered) = tokio::select! {
             said = answered => (said.unwrap_or(false), false),
             _ = tokio::time::sleep(wait) => (false, true),
             _ = turn.cancelled() => (false, false),
         };
-        {
-            let mut st = self.st.borrow_mut();
-            if st.asking.as_ref().is_some_and(|a| a.id == id) {
-                st.asking = None;
-            }
-        }
-        let name = tool.as_ref().and_then(|t| t["name"].as_str()).unwrap_or("a tool");
+        take_back();
         log!("  your OK for {name}: {}", if allow { "yes" } else if unanswered { "no answer" } else { "no" });
         if unanswered {
             self.say(&place, &turn, "No answer from you, so I left that alone.").await;
@@ -1141,8 +1382,10 @@ impl App {
     /// The owner wrote something to her: she answers in the same place. She
     /// shows as typing while she works, and each part of her answer is posted
     /// as soon as it is finished, in the order it was said. images are the
-    /// pictures that came with the message, as base64.
-    async fn said(self: &Rc<Self>, words: &str, written: &Channel, images: &[String]) {
+    /// pictures that came with the message, as base64; quoted is the post of
+    /// hers the message replies to ("" for none), which she is given beside
+    /// the owner's words and never as part of them.
+    async fn said(self: &Rc<Self>, words: &str, written: &Channel, images: &[String], quoted: &str) {
         let mine = Turn::new();
         let before = {
             let mut st = self.st.borrow_mut();
@@ -1159,7 +1402,7 @@ impl App {
         // she does for the owner over Discord waits for a yes. What was let
         // through is logged. The one exception is ALWAYS_ASKS (screenshots).
         let approve_all = self.on("DISCORD_APPROVE_ALL", false);
-        match self.nova.ask(words, approve_all || !self.on("DISCORD_ASK_FIRST", true), images).await {
+        match self.nova.ask(words, approve_all || !self.on("DISCORD_ASK_FIRST", true), images, quoted).await {
             Err(e) => log!("reply failed: {e}"),
             Ok(mut replies) => {
                 while let Some(reply) = replies.recv().await {
@@ -1194,7 +1437,7 @@ impl App {
     /// The owner sent pictures (shared), with or without words. She is shown
     /// them with the words; with none, Nova puts in the page's own "Look at
     /// this." and keeps its [user shared an image] note.
-    async fn showed(self: &Rc<Self>, channel: &Channel, words: &str, shared: &[Shared]) {
+    async fn showed(self: &Rc<Self>, channel: &Channel, words: &str, shared: &[Shared], quoted: &str) {
         let typed = self.show_typing(channel, false);
         let (files, problems) = self.fetch_all_shared(shared).await;
         drop(typed);
@@ -1216,16 +1459,16 @@ impl App {
         }
         let images: Vec<String> = files.iter().filter_map(|f| std::fs::read(f).ok()).map(|data| base64::engine::general_purpose::STANDARD.encode(data)).collect();
         if !images.is_empty() {
-            self.said(words, channel, &images).await;
+            self.said(words, channel, &images, quoted).await;
         } else if !words.is_empty() {
-            self.said(&format!("{words}\n[user attached an image that could not be shown to you]"), channel, &[]).await;
+            self.said(&format!("{words}\n[user attached an image that could not be shown to you]"), channel, &[], quoted).await;
         }
         for file in files {
             let _ = std::fs::remove_file(file);
         }
     }
 
-    fn forward(&self, channel: &Channel, words: &str, shared: &[Shared], elsewhere: Option<(&str, bool)>) -> bool {
+    fn forward(&self, channel: &Channel, words: &str, shared: &[Shared], elsewhere: Option<(&str, bool)>, quoted: &str) -> bool {
         let Channel::Discord { account, id, .. } = channel else { return false };
         if account.bot {
             return false;
@@ -1237,13 +1480,15 @@ impl App {
             "text": words,
             "shared": pictures,
             "elsewhere": elsewhere.map(|(me, called)| json!({ "me": me, "called": called })),
+            "quoted": crate::nova::quoted_field(quoted), // the post of hers it replies to, or null
         }))
     }
 
     /// The owner wrote in a DM, to either account (via says which: bot or
     /// user). A ! command is answered here. A yes or no answers the question
-    /// she is waiting on; everything else is something said to her.
-    async fn wrote(self: &Rc<Self>, channel: &Channel, words: &str, via: &str, shared: &[Shared]) {
+    /// she is waiting on; everything else is something said to her. quoted is
+    /// the post of hers the message replies to, "" when it replies to none.
+    async fn wrote(self: &Rc<Self>, channel: &Channel, words: &str, via: &str, shared: &[Shared], quoted: &str) {
         if let Some((name, rest)) = text::command_in(words) {
             return self.command(name, &rest, channel, via, false, shared).await; // leaves a question she is waiting on open
         }
@@ -1257,22 +1502,22 @@ impl App {
             return;
         }
         // In a call she answers aloud as well: that is the call helper's.
-        if self.forward(channel, words, shared, None) {
+        if self.forward(channel, words, shared, None, quoted) {
             return;
         }
         if waiting {
             self.settle(false); // something new takes the question back
         }
         if !shared.is_empty() {
-            return self.showed(channel, words, shared).await;
+            return self.showed(channel, words, shared, quoted).await;
         }
         log!("wrote: {}", cut(words, 300));
-        self.said(words, channel, &[]).await;
+        self.said(words, channel, &[], quoted).await;
     }
 
     fn wrote_boxed(self: &Rc<Self>, channel: Channel, words: String, via: &'static str, shared: Vec<Shared>) -> Pin<Box<dyn Future<Output = ()>>> {
         let app = self.clone();
-        Box::pin(async move { app.wrote(&channel, &words, via, &shared).await })
+        Box::pin(async move { app.wrote(&channel, &words, via, &shared, "").await })
     }
 
     /// The owner wrote somewhere that is not the DM: a server channel or a group
@@ -1281,12 +1526,21 @@ impl App {
     /// is something said to her, pictures and all, and she answers in that
     /// channel; so is the owner's yes or no to a question she put there. All
     /// other chat is left alone and never reaches Nova.
-    async fn wrote_elsewhere(self: &Rc<Self>, channel: &Channel, written: &str, via: &str, me: &str, called: bool, shared: &[Shared]) {
+    ///
+    /// Both accounts can be in the same server and then both read the same
+    /// message: message is its id ("" in a test), and what one account has
+    /// acted on the other leaves alone.
+    #[allow(clippy::too_many_arguments)]
+    async fn wrote_elsewhere(self: &Rc<Self>, channel: &Channel, written: &str, via: &str, me: &str, called: bool, shared: &[Shared], message: &str) {
+        let first = || self.first_time(message);
         let tag = if me.is_empty() { None } else { Regex::new(&format!("<@!?{}>", regex::escape(me))).ok() };
         let mentioned = called || tag.as_ref().is_some_and(|t| t.is_match(written));
         let words = tag.as_ref().map_or(written.to_string(), |t| t.replace_all(written, " ").trim().to_string());
         if let Some((name, rest)) = text::command_in(&words) {
-            return self.command(name, &rest, channel, via, true, shared).await;
+            if first() {
+                self.command(name, &rest, channel, via, true, shared).await;
+            }
+            return;
         }
         let asked_here = self.st.borrow().asking.as_ref().is_some_and(|a| a.place.is(channel));
         if asked_here {
@@ -1295,10 +1549,10 @@ impl App {
                 return;
             }
         }
-        if self.forward(channel, written, shared, Some((me, called))) {
+        if self.forward(channel, written, shared, Some((me, called)), "") {
             return;
         }
-        if !mentioned {
+        if !mentioned || !first() {
             return;
         }
         self.settle(false); // as in the DM: something new takes the question back
@@ -1307,10 +1561,10 @@ impl App {
         let opening = if !words.is_empty() { words.as_str() } else if shared.is_empty() { "Hey Nova." } else { "Look at this." };
         let told = format!("{opening}\n[written in {place} on Discord, where other people can read your answer. Your reply is posted there as your own message: asked to post, send or say something there, just write it as the reply, with no tool and no lead-in line. Write only what that channel should read: nothing about your tools, your memories or the user, their real name and preferences included]");
         if !shared.is_empty() {
-            return self.showed(channel, &told, shared).await;
+            return self.showed(channel, &told, shared, "").await;
         }
         log!("wrote in {place}: {}", cut(&words, 300));
-        self.said(&told, channel, &[]).await;
+        self.said(&told, channel, &[], "").await;
     }
 
     /// !enroll, !enroll cancel and !forgetvoice outside a call. Learning a
@@ -1338,37 +1592,44 @@ impl App {
         if msg["guild_id"].is_null() {
             self.tell_helper(json!({ "type": "awake" })); // writing in a DM: a wake-up call can stop ringing
         }
-        let mut words = msg["content"].as_str().unwrap_or("").trim().to_string();
+        let words = msg["content"].as_str().unwrap_or("").trim().to_string();
         let shared = shared_in(&msg); // pictures count in the owner's DM, and elsewhere when she is mentioned
         let id = id_text(&msg["channel_id"]);
+        let message = msg["id"].as_str().unwrap_or("").to_string();
         let me = account.me.borrow().clone();
         let called = id_text(&msg["referenced_message"]["author"]["id"]) == me;
-        if called && msg["guild_id"].is_null() && !words.is_empty() {
-            // A reply in the DM to one of her own posts (an agent follow-up, a phone
-            // alert): she sees what it answers, so "tell it to also..." finds its thread.
-            words = with_replied(&words, msg["referenced_message"]["content"].as_str().unwrap_or(""));
-        }
+        // A reply in the DM to one of her own posts (an agent follow-up, a phone
+        // alert): she is given what it answers, so "tell it to also..." finds its
+        // thread. That post can hold anyone's text (a lookup result, an alert
+        // from outside), so it goes to Nova apart from the owner's own words.
+        let quoted = if called && msg["guild_id"].is_null() && !words.is_empty() { msg["referenced_message"]["content"].as_str().unwrap_or("") } else { "" };
         let via = if account.bot { "bot" } else { "user" };
-        let dm = Channel::Discord { account: account.clone(), id: id.clone(), name: None };
+        let dm = Channel::Discord { account: account.clone(), id: id.clone(), name: None, dm: true };
         if account.bot {
             if !msg["guild_id"].is_null() {
                 let name = account.channel(&id).await.name;
-                return self.wrote_elsewhere(&Channel::Discord { account, id, name }, &words, via, &me, called, &shared).await;
+                return self.wrote_elsewhere(&Channel::Discord { account, id, name, dm: false }, &words, via, &me, called, &shared, &message).await;
+            }
+            if !self.first_time(&message) {
+                return;
             }
             if words.is_empty() && shared.is_empty() {
                 let _ = self.send(&dm, "I can only read text and pictures here, so write it out for me.", false).await;
                 return;
             }
-            return self.wrote(&dm, &words, via, &shared).await;
+            return self.wrote(&dm, &words, via, &shared, quoted).await;
         }
         if words.is_empty() && shared.is_empty() {
             return;
         }
         let info = account.channel(&id).await;
         if !msg["guild_id"].is_null() || info.kind != 1 {
-            return self.wrote_elsewhere(&Channel::Discord { account, id, name: info.name }, &words, via, &me, called, &shared).await;
+            return self.wrote_elsewhere(&Channel::Discord { account, id, name: info.name, dm: false }, &words, via, &me, called, &shared, &message).await;
         }
         // The owner's DM with the account she takes calls on.
+        if !self.first_time(&message) {
+            return;
+        }
         if words.eq_ignore_ascii_case("!call") {
             return self.start_helper(json!({ "action": "ring", "channelId": id }));
         }
@@ -1388,7 +1649,7 @@ impl App {
             }
             return;
         }
-        self.wrote(&dm, &words, via, &shared).await;
+        self.wrote(&dm, &words, via, &shared, quoted).await;
     }
 
     /// What Nova does that is not part of a reply.
@@ -1411,20 +1672,22 @@ impl App {
                 let id = id_text(&ev["id"]);
                 if ev["type"] == "tool_start" {
                     if ev["name"].as_str().is_some_and(|n| PICTURE_TOOLS.contains(&n)) {
-                        self.st.borrow_mut().drawing.insert(id);
+                        // Where she was asked for it is noted now: by the time it is
+                        // made, a message somewhere else may be the one being answered.
+                        let mut st = self.st.borrow_mut();
+                        if let Some(place) = st.picture_to.clone() {
+                            st.drawing.insert(id, place);
+                        }
                     }
                     return;
                 }
                 let drawn = self.st.borrow_mut().drawing.remove(&id);
-                if !drawn || ev["ok"] != true {
-                    return;
-                }
+                let Some(place) = drawn.filter(|_| ev["ok"] == true) else { return };
                 let result = ev["result"].as_str().unwrap_or("");
                 let files: Vec<String> = IMAGE_SAVED.captures_iter(result).map(|m| m[1].trim().to_string()).collect();
                 if files.is_empty() {
                     return;
                 }
-                let Some(place) = self.st.borrow().picture_to.clone() else { return };
                 let app = self.clone();
                 spawn_local(async move {
                     let mut failed = 0;
@@ -1494,11 +1757,13 @@ impl App {
 }
 
 /// How a call helper ended: its exit code, whether it had said it was
-/// quitting, and whether it had to be ended from here.
+/// quitting, whether it had to be ended from here, and whether that was
+/// because it had stopped giving any sign of life.
 struct HelperEnd {
     code: Option<i32>,
     said_quitting: bool,
     killed: bool,
+    hung: bool,
 }
 
 /// Run one call helper to its end: pass it the lines sent on `lines` (one
@@ -1510,46 +1775,77 @@ struct HelperEnd {
 /// `exit_wait` later it is ended from here. Until 2026-12-04 every reminder
 /// call left a helper that never exited (Node hung in its own exit), and her
 /// DMs went to it unanswered for hours.
-async fn supervise_helper(mut child: tokio::process::Child, mut lines: mpsc::UnboundedReceiver<String>, exit_wait: Duration, quitting: impl FnOnce()) -> HelperEnd {
-    let (quit_tx, mut quit_rx) = mpsc::unbounded_channel::<()>();
+///
+/// A helper that stands still in the middle of a call would swallow them the
+/// same way. So it prints a line every ten seconds ({"type":"alive"} when it
+/// has nothing else to say), and one that has printed nothing at all for
+/// `silent_wait` is ended from here too, browser and all, and `quitting` is
+/// called. Its stdin is written by a task of its own with a time limit, so a
+/// helper that takes nothing in cannot hold this up either.
+async fn supervise_helper(mut child: tokio::process::Child, mut lines: mpsc::UnboundedReceiver<String>, exit_wait: Duration, silent_wait: Duration, quitting: impl FnOnce()) -> HelperEnd {
+    let (heard_tx, mut heard_rx) = mpsc::unbounded_channel::<bool>(); // one per line it prints: true for "quitting"
     if let Some(out) = child.stdout.take() {
         spawn_local(async move {
             use tokio::io::AsyncBufReadExt;
             let mut out = tokio::io::BufReader::new(out).lines();
             while let Ok(Some(line)) = out.next_line().await {
-                if line.trim() == r#"{"type":"quitting"}"# {
-                    let _ = quit_tx.send(());
+                if heard_tx.send(line.trim() == r#"{"type":"quitting"}"#).is_err() {
+                    break;
                 }
             }
         });
     }
-    let mut stdin = child.stdin.take();
+    let writer = child.stdin.take().map(|mut pipe| {
+        spawn_local(async move {
+            while let Some(line) = lines.recv().await {
+                let written = tokio::time::timeout(HELPER_WRITE_WAIT, pipe.write_all(format!("{line}\n").as_bytes())).await;
+                if !matches!(written, Ok(Ok(()))) {
+                    return; // it takes nothing more: its stdin closes, and the rest is dropped
+                }
+            }
+            // Nothing more will be sent. Its stdin stays open all the same:
+            // to the helper, a closed one means nova-bridge is gone.
+            std::future::pending::<()>().await;
+        })
+    });
     let mut quitting = Some(quitting);
     let mut deadline: Option<Pin<Box<tokio::time::Sleep>>> = None;
-    let mut killed = false;
-    let mut lines_open = true;
+    let (mut killed, mut hung, mut said_quitting) = (false, false, false);
+    let mut heard_open = true;
+    let silent = tokio::time::sleep(silent_wait);
+    tokio::pin!(silent);
     let code = loop {
         tokio::select! {
             exit = child.wait() => break exit.ok().and_then(|s| s.code()),
-            Some(()) = quit_rx.recv(), if quitting.is_some() => {
-                if let Some(said) = quitting.take() { said(); }
-                deadline = Some(Box::pin(tokio::time::sleep(exit_wait)));
-            }
+            heard = heard_rx.recv(), if heard_open => match heard {
+                None => heard_open = false, // its stdout is closed: no more signs of life can come
+                Some(is_quitting) => {
+                    silent.as_mut().reset(tokio::time::Instant::now() + silent_wait);
+                    if is_quitting && !said_quitting {
+                        said_quitting = true;
+                        if let Some(said) = quitting.take() { said(); }
+                        deadline = Some(Box::pin(tokio::time::sleep(exit_wait)));
+                    }
+                }
+            },
             _ = async { deadline.as_mut().unwrap().await }, if deadline.is_some() => {
                 deadline = None;
                 killed = true;
-                let _ = child.start_kill();
+                kill_tree(&mut child).await;
             }
-            line = lines.recv(), if lines_open => match (line, stdin.as_mut()) {
-                (None, _) => lines_open = false,
-                (Some(line), Some(pipe)) => {
-                    if pipe.write_all(format!("{line}\n").as_bytes()).await.is_err() { stdin = None; }
-                }
-                (Some(_), None) => {}
-            },
+            _ = &mut silent, if !killed => {
+                killed = true;
+                hung = !said_quitting;
+                deadline = None;
+                if let Some(said) = quitting.take() { said(); }
+                kill_tree(&mut child).await;
+            }
         }
     };
-    HelperEnd { code, said_quitting: quitting.is_none(), killed }
+    if let Some(writer) = writer {
+        writer.abort();
+    }
+    HelperEnd { code, said_quitting, killed, hung }
 }
 
 // -------------------------------------------------------------- starting ----
@@ -1696,7 +1992,7 @@ pub async fn run(cfg: Cfg, test: Option<Test>) -> Result<()> {
     let testing = test.is_some();
     let user = if cfg.token.is_empty() || testing { None } else { Some(Account::new(&cfg.token, false)) };
     let web = reqwest::Client::builder().redirect(reqwest::redirect::Policy::none()).timeout(Duration::from_secs(30)).build()?;
-    let app = Rc::new(App { cfg, nova, web, user, bot: RefCell::new(None), test, voice: status["tts"].as_bool().unwrap_or(false) || status["tts"].is_string(), st: RefCell::new(State::default()) });
+    let app = Rc::new(App { cfg, nova, web, user: RefCell::new(user), bot: RefCell::new(None), test, voice: status["tts"].as_bool().unwrap_or(false) || status["tts"].is_string(), st: RefCell::new(State::default()) });
     app.sweep_shared(); // pictures the owner shared that outlived their answer
     {
         let app = app.clone();
@@ -1715,9 +2011,9 @@ pub async fn run(cfg: Cfg, test: Option<Test>) -> Result<()> {
         let place = app.cfg.get("DISCORD_TEST_CHANNEL").to_string();
         let words = test.text.trim();
         if !place.is_empty() {
-            app.wrote_elsewhere(&Channel::Console { name: Some(place) }, words, "user", "0", false, &shared).await;
+            app.wrote_elsewhere(&Channel::Console { name: Some(place) }, words, "user", "0", false, &shared, "").await;
         } else if !words.is_empty() || !shared.is_empty() {
-            app.wrote(&Channel::Console { name: None }, words, "user", &shared).await;
+            app.wrote(&Channel::Console { name: None }, words, "user", &shared, "").await;
         } else {
             println!("(nothing to send: no words and no picture)");
         }
@@ -1750,7 +2046,7 @@ pub async fn run(cfg: Cfg, test: Option<Test>) -> Result<()> {
             }
             *app.bot.borrow_mut() = None;
             // With a call account as well, calls still work; alone, there is nothing to run.
-            if app.user.is_none() {
+            if app.user.borrow().is_none() {
                 remove_lock(&app.cfg);
                 fail(&format!("Discord did not accept DISCORD_BOT_TOKEN ({why}). Check it in {}.", app.cfg.env_file.display()));
             }
@@ -1758,15 +2054,21 @@ pub async fn run(cfg: Cfg, test: Option<Test>) -> Result<()> {
         });
     }
     // ---- calls: the user account.
-    if let Some(account) = app.user.clone() {
+    let call_account = app.user.borrow().clone();
+    if let Some(account) = call_account {
         let (app, events) = (app.clone(), events.clone());
         spawn_local(async move {
             let why = match run_gateway(account, None, app.cfg.status(), events).await {
                 Fatal::Token(reason) => reason,
                 Fatal::Intents => "the connection was refused".into(),
             };
-            remove_lock(&app.cfg);
-            fail(&format!("Discord did not accept DISCORD_TOKEN ({why}). Check it in {}.", app.cfg.env_file.display()));
+            *app.user.borrow_mut() = None;
+            // With the bot signed in, writing, reminders and Nova's alerts still work; alone, there is nothing to run.
+            if app.bot.borrow().is_none() {
+                remove_lock(&app.cfg);
+                fail(&format!("Discord did not accept DISCORD_TOKEN ({why}). Check it in {}.", app.cfg.env_file.display()));
+            }
+            log!("Discord did not accept DISCORD_TOKEN ({why}); calls will not work, writing still does. Check it in {}.", app.cfg.env_file.display());
         });
     }
     drop(events);
@@ -1864,12 +2166,58 @@ mod tests {
     }
 
     #[test]
-    fn a_reply_carries_the_post_it_answers() {
-        assert_eq!(with_replied("also add tests", ""), "also add tests");
-        let got = with_replied("also add tests", "✅ Done: Fix login (thread `abc`)");
-        assert!(got.starts_with("(Replying to your earlier message: \"✅ Done: Fix login (thread `abc`)\")\n"));
-        assert!(got.ends_with("also add tests"));
-        assert!(with_replied("x", &"y".repeat(2000)).contains("y ...\")"));
+    fn a_replied_to_post_travels_apart_from_the_owners_words() {
+        use crate::nova::quoted_field;
+        assert_eq!(quoted_field(""), None);
+        assert_eq!(quoted_field("  \n"), None);
+        assert_eq!(quoted_field(" Done: Fix login (thread `abc`) ").as_deref(), Some("Done: Fix login (thread `abc`)"));
+        assert_eq!(quoted_field(&"é".repeat(2000)).map(|q| q.chars().count()), Some(1500));
+    }
+
+    #[test]
+    fn what_was_done_already_is_remembered_up_to_a_point() {
+        let mut recent: Recent<3> = Recent::default();
+        assert!(recent.insert("a".into()) && recent.insert("b".into()) && recent.insert("c".into()));
+        assert!(!recent.insert("a".into()), "a repeat is told apart");
+        assert!(recent.insert("d".into()));
+        assert!(!recent.contains("a") && recent.contains("b") && recent.contains("d"), "the oldest is forgotten first");
+        assert_eq!((recent.known.len(), recent.order.len()), (3, 3));
+    }
+
+    #[test]
+    fn only_a_post_discord_refuses_for_itself_is_given_up_on() {
+        let refused = |status: u16| anyhow::Error::new(crate::discord::Refused { status, message: "no".into() });
+        assert!(refused_for_good(&refused(400)) && refused_for_good(&refused(413)));
+        for status in [401, 403, 404, 408, 429, 500, 502, 503] {
+            assert!(!refused_for_good(&refused(status)), "{status}");
+        }
+        assert!(!refused_for_good(&anyhow!("Discord could not be reached")));
+    }
+
+    #[test]
+    fn an_outbox_file_is_read_set_aside_and_the_failed_folder_kept_small() {
+        let dir = std::env::temp_dir().join(format!("nova-bridge-outbox-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = |name: &str, raw: &str| {
+            let path = dir.join(name);
+            std::fs::write(&path, raw).unwrap();
+            path
+        };
+        assert!(matches!(queued_in(&file("msg-1.json", "{\"text\": \" hello \"}")), Queued::Words(w) if w == "hello"));
+        assert!(matches!(queued_in(&file("msg-2.json", "{\"text\": \"  \"}")), Queued::Nothing));
+        assert!(matches!(queued_in(&file("msg-3.json", "{\"kind\": \"alert\"}")), Queued::Nothing));
+        assert!(matches!(queued_in(&file("msg-4.json", "{\"text\": \"cut sho")), Queued::Unreadable));
+        assert!(matches!(queued_in(&dir.join("msg-5.json")), Queued::Unreadable));
+        assert!(!older_than(&dir.join("msg-4.json"), 60) && !older_than(&dir.join("msg-5.json"), 0));
+        for n in 0..OUTBOX_FAILED_KEEP + 5 {
+            set_aside(&file(&format!("msg-{}.json", 100 + n), "{}")).unwrap();
+        }
+        assert!(!dir.join("msg-100.json").exists());
+        let kept = std::fs::read_dir(dir.join("failed")).unwrap().count();
+        assert_eq!(kept, OUTBOX_FAILED_KEEP);
+        assert!(dir.join("failed").join(format!("msg-{}.json", 100 + OUTBOX_FAILED_KEEP + 4)).exists(), "the newest is kept");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// A stand-in call helper: Node running `script`, piped as nova-bridge pipes the real one.
@@ -1891,7 +2239,7 @@ mod tests {
             let told = Rc::new(Cell::new(false));
             let t = told.clone();
             let began = Instant::now();
-            let end = tokio::time::timeout(Duration::from_secs(20), supervise_helper(child, lines, Duration::from_millis(500), move || t.set(true))).await.expect("it was never ended");
+            let end = tokio::time::timeout(Duration::from_secs(20), supervise_helper(child, lines, Duration::from_millis(500), Duration::from_secs(45), move || t.set(true))).await.expect("it was never ended");
             assert!(told.get(), "her messages were not taken back from it");
             assert!(end.said_quitting && end.killed);
             assert!(began.elapsed() < Duration::from_secs(10));
@@ -1904,7 +2252,7 @@ mod tests {
             // The new quit() in bridge.mjs: say so, then end the process outright.
             let child = helper(r#"const end = () => process.kill(process.pid, 'SIGKILL'); setTimeout(end, 500); process.stdout.write('{"type":"quitting"}\n', end); setInterval(() => {}, 1000);"#);
             let (_tx, lines) = mpsc::unbounded_channel();
-            let end = tokio::time::timeout(Duration::from_secs(20), supervise_helper(child, lines, Duration::from_secs(5), || {})).await.expect("it never ended");
+            let end = tokio::time::timeout(Duration::from_secs(20), supervise_helper(child, lines, Duration::from_secs(5), Duration::from_secs(45), || {})).await.expect("it never ended");
             assert!(end.said_quitting && !end.killed);
         });
     }
@@ -1922,10 +2270,53 @@ mod tests {
                 sender.send(json!({ "type": "ended" }).to_string()).unwrap();
             });
             let began = Instant::now();
-            let end = tokio::time::timeout(Duration::from_secs(20), supervise_helper(child, lines, Duration::from_millis(300), || {})).await.expect("it never ended");
+            let end = tokio::time::timeout(Duration::from_secs(20), supervise_helper(child, lines, Duration::from_millis(300), Duration::from_secs(45), || {})).await.expect("it never ended");
             assert!(began.elapsed() >= Duration::from_millis(1400), "ended before the call was over");
             assert_eq!(end.code, Some(0));
             assert!(!end.killed);
+        });
+    }
+
+    #[test]
+    fn a_helper_that_goes_silent_mid_call_is_ended_with_what_it_started() {
+        run(async {
+            // It starts a program of its own (as the real one starts a browser), says which, and stands still.
+            let note = std::env::temp_dir().join(format!("nova-bridge-kid-{}.txt", std::process::id()));
+            let _ = std::fs::remove_file(&note);
+            let child = helper(r#"const kid = require('child_process').spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { stdio: 'ignore' }); require('fs').writeFileSync(require('path').join(require('os').tmpdir(), 'nova-bridge-kid-' + process.ppid + '.txt'), String(kid.pid)); for (;;) {}"#);
+            let (tx, lines) = mpsc::unbounded_channel();
+            // More than a pipe holds: writing to it must not hold anything up.
+            for _ in 0..64 {
+                tx.send("x".repeat(64 << 10)).unwrap();
+            }
+            let told = Rc::new(Cell::new(false));
+            let t = told.clone();
+            let began = Instant::now();
+            let end = tokio::time::timeout(Duration::from_secs(30), supervise_helper(child, lines, Duration::from_secs(5), Duration::from_secs(3), move || t.set(true))).await.expect("it was never ended");
+            assert!(told.get(), "her messages were not taken back from it");
+            assert!(end.hung && end.killed && !end.said_quitting);
+            assert!(began.elapsed() >= Duration::from_secs(3) && began.elapsed() < Duration::from_secs(20));
+            let kid: u32 = std::fs::read_to_string(&note).ok().and_then(|pid| pid.trim().parse().ok()).expect("the stand-in never said what it started");
+            let _ = std::fs::remove_file(&note);
+            #[cfg(windows)]
+            {
+                tokio::time::sleep(Duration::from_millis(500)).await;
+                let listed = std::process::Command::new("tasklist").args(["/FI", &format!("PID eq {kid}"), "/FO", "CSV", "/NH"]).output().unwrap();
+                assert_eq!(image_name(&String::from_utf8_lossy(&listed.stdout)), "", "what the helper started outlived it");
+            }
+            #[cfg(not(windows))]
+            let _ = kid;
+        });
+    }
+
+    #[test]
+    fn a_helper_that_keeps_saying_it_is_alive_is_left_alone() {
+        run(async {
+            let child = helper(r#"setInterval(() => console.log('{"type":"alive"}'), 300); setTimeout(() => process.exit(0), 2500);"#);
+            let (_tx, lines) = mpsc::unbounded_channel();
+            let end = tokio::time::timeout(Duration::from_secs(20), supervise_helper(child, lines, Duration::from_secs(5), Duration::from_secs(1), || {})).await.expect("it never ended");
+            assert!(!end.killed && !end.hung);
+            assert_eq!(end.code, Some(0));
         });
     }
 }

@@ -57,7 +57,23 @@ class FishFailed(RuntimeError):
 
 
 def _fish_key(cfg) -> str:
-    return (os.environ.get("FISH_API_KEY") or str(cfg.get("fish_api_key") or "")).strip()
+    """FISH_API_KEY from the environment, else the file named by fish_key_file (the key alone,
+    or a FISH_API_KEY=... line), else the inline fish_api_key of older configs."""
+    key = os.environ.get("FISH_API_KEY", "").strip()
+    key_file = str(cfg.get("fish_key_file") or "").strip()
+    if not key and key_file:
+        try:
+            for line in Path(os.path.expandvars(key_file)).read_text(encoding="utf-8-sig").splitlines():
+                if line.lstrip().startswith("#"):
+                    continue
+                name, sep, value = line.partition("=")
+                found = (value if sep and name.strip() == "FISH_API_KEY" else line if not sep else "").strip().strip("\"'")
+                if found:
+                    key = found
+                    break
+        except OSError:
+            pass
+    return key or str(cfg.get("fish_api_key") or "").strip()
 
 
 def _log(message):

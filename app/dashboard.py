@@ -17,6 +17,8 @@ import httpx
 from fastapi import APIRouter
 from fastapi.responses import FileResponse
 
+from . import cluster, registry
+from .sphere_kit import write_json
 from .phone_alerts import Alerter
 from .repair import CHECK_SECONDS, Repairer
 
@@ -29,7 +31,9 @@ WINDOW = 24 * 3600    # kept and shown: 24 hours
 ROOT = Path(__file__).resolve().parent.parent
 SERVICE_ID = re.compile(r"[a-z][a-z0-9_-]{0,30}")
 SERVICE_KEYS = ("name", "url", "health_path", "port", "project", "process", "logs", "repair", "repair_on",
-                "repair_after_minutes", "notes", "headers", "alert")
+                "repair_after_minutes", "notes", "headers", "alert", "task")
+# What a site in the gateway's sphere.config.json gives the service with its id (app/registry.py).
+SITE_KEYS = ("name", "url", "health_path", "task")
 HEADER_NAME = re.compile(r"[A-Za-z0-9-]{1,40}")
 RECONNECT_GIVE_UP = 30 * 60   # a proxy still reconnecting after this long is a fault again
 _RECONNECT_AT = re.compile(r"^(\d\d):(\d\d):(\d\d)\.\d+ .*AutoReconnect")
@@ -39,6 +43,16 @@ monitor = None   # the running Monitor, for plugins/service_repair.py
 # every 5 s (74 GB a day over loopback, 50 ms of processor and 30 MB of scratch memory a time,
 # measured 2026-12-07) for two numbers that move a few times an hour. Health is still read every tick.
 SLOW_STATS = {"newsmap": 60}
+# Response times are what the status page shows, so they must be the app's and not this process's. Two things
+# inflated them (measured 2026-12-09): every check was started at once, so each timer also ran while the loop
+# parsed the other answers (8-12 ms shown for apps that answer in 0.1-0.3 ms; one at a time, 0.6-1 ms), and a
+# stall of Nova herself (GIL, a long tool call) landed in every app's figure at once (peaks of 3-31 s, past
+# the 2.5 s timeout, in all twelve services in the same minute). So the looks now go one after another, a
+# heartbeat on the loop notes how late it ran during each, and a look it ran late for is taken again; if that
+# one is late too, the look keeps its status but gives no time. asyncio's timers on Windows run ~5-6 ms late
+# on their own, so only lateness above STALL counts.
+BEAT = 0.01
+STALL = 0.02
 
 
 def _mtime(path):
@@ -123,6 +137,8 @@ class Monitor:
         self._client = None    # one HTTP client for every look, so connections and TLS setup are reused
         self._listed = None    # (what it was built from, the service list), see services()
         self._game = None      # (what it was read from, the game folder), see game_folder()
+        self.late = 0.0        # how late the heartbeat ran during the current look, in seconds (see STALL)
+        self.beat_at = 0.0     # when the heartbeat last ran (monotonic)
 
     def client(self):
         """The shared HTTP client. Connections are kept between looks (longer than the gap between
@@ -171,9 +187,7 @@ class Monitor:
     def save(self):
         try:
             self.path.parent.mkdir(parents=True, exist_ok=True)
-            tmp = self.path.with_suffix(".tmp")
-            tmp.write_text(json.dumps({"buckets": self.buckets}), encoding="utf-8")
-            tmp.replace(self.path)
+            write_json(self.path, {"buckets": self.buckets})
         except OSError:
             pass
 
@@ -193,10 +207,11 @@ class Monitor:
             headers         request headers for its health check, e.g. {"Host": "auth.example.com"}
                             for an app that routes by host name
 
-        The five built in below have their own readers. "services" in config.json adds
-        more (checked over HTTP or by port) and can set any key above on a built-in one
-        by using its id. Nothing else has to change for a new service to be monitored,
-        shown and repaired.
+        The five built in below have their own readers. The web sites come from the gateway's
+        sphere.config.json (app/registry.py: url, health_path, task), and "services" in
+        config.json adds more (checked over HTTP or by port) and can set any key above on a
+        site or a built-in one by using its id. Nothing else has to change for a new service
+        to be monitored, shown and repaired.
 
         Built again only when something it is made from changes (NewsMap's .env, the Discord
         bridge's settings, or these config keys), not on every look: a copy of the kept list
@@ -207,7 +222,7 @@ class Monitor:
                                sort_keys=True, default=str)
         except (TypeError, ValueError):
             given = None   # cannot fingerprint it: build every time
-        made_from = (str(news), _mtime(news / ".env"), self._game_key(), given)
+        made_from = (str(news), _mtime(news / ".env"), self._game_key(), given, registry.mtime(self.cfg))
         if given is None or self._listed is None or self._listed[0] != made_from:
             self._listed = (made_from, self._build_services(news))
         return [{k: (dict(v) if isinstance(v, dict) else list(v) if isinstance(v, list) else v) for k, v in s.items()}
@@ -232,14 +247,49 @@ class Monitor:
                  logs=[str(game.parent / "meridian-proxy.log"), str(game.parent / "logs" / "launcher.log")] if game else [],
                  notes="This is the game companion (the Meridian proxy) and its link to a game server, read "
                        "through its control port. Never put the server's address in anything you write."),
+            # Since 2026-12-09: the k3s cluster in the WSL2 distro "sphere" (gateway, tunnel, PostgreSQL).
+            dict(id="cluster", name="Cluster", kind="cluster", project=str(ROOT.parent / "sphere-server" / "k8s"),
+                 repair_after_minutes=5,
+                 # Pods not ready (a rollout, an app another agent is deploying) only show and alert: a repair job
+                 # goes out when the cluster itself is gone (SphereCluster stopped, kubectl not answering).
+                 repair_on=["down", "disconnected"],
+                 notes="Single-node k3s in the WSL2 distro 'sphere' (kit and README: Infrastructure\sphere-server\k8s). "
+                       "It runs the sphere-auth gateway (StatefulSet sphere/gateway), the Cloudflare tunnel "
+                       "connectors and PostgreSQL (CloudNativePG cluster sphere-data/pg). Look with `sk get pods -A` "
+                       "and `sk -n <ns> logs <pod>` from Git Bash. WSL stops the distro about 15 s after its last "
+                       "session, so the task SphereCluster must stay running (Start-ScheduledTask SphereCluster). "
+                       "Never run wsl --shutdown or wsl --terminate sphere: every pod goes down. Never start the "
+                       "old Windows gateway (task SphereAuth, disabled on purpose)."),
+            dict(id="hostlink", name="Hostlink", kind="hostlink", project=str(ROOT.parent / "sphere-server" / "k8s"),
+                 repair_after_minutes=3,
+                 notes="The task SphereHostlink runs a Windows ssh reverse tunnel into the distro's sshd "
+                       "(127.0.0.1:2222) so pods reach apps still on Windows at 10.77.0.1:<port>; its port list is "
+                       "Infrastructure\sphere-server\k8s\scripts\hostlink.ps1. Restart it with "
+                       "Stop-ScheduledTask SphereHostlink; Start-ScheduledTask SphereHostlink."),
         ]
+        sites = {s["id"]: s for s in registry.sites(self.cfg) if SERVICE_ID.fullmatch(s["id"])}
         for service in listed:
             service.setdefault("kind", service["id"])
-        extra = self.cfg.get("services")
-        for entry in extra if isinstance(extra, list) else []:
-            if not isinstance(entry, dict) or not SERVICE_ID.fullmatch(str(entry.get("id") or "")):
+            if sites.get(service["id"], {}).get("task"):
+                service["task"] = sites[service["id"]]["task"]   # its own reader and address; only how it restarts
+        given = self.cfg.get("services")
+        extra = [e for e in given if isinstance(e, dict)] if isinstance(given, list) else []
+        named = {str(e.get("id")) for e in extra}
+        # a site with no entry in config.json is monitored all the same, after the ones that have one
+        extra += [{"id": i} for i in sites if i not in named and not any(s["id"] == i for s in listed)]
+        for entry in extra:
+            if not SERVICE_ID.fullmatch(str(entry.get("id") or "")):
                 continue
-            given = {k: entry[k] for k in SERVICE_KEYS if k in entry}
+            site = sites.get(entry["id"]) if not any(s["id"] == entry["id"] for s in listed) else None
+            given = {k: site[k] for k in SITE_KEYS if site and k in site}
+            given.update({k: entry[k] for k in SERVICE_KEYS if k in entry})
+            if site and site.get("cluster"):
+                # in k3s: checked through the gateway with its Host, never repaired as a Windows process
+                # (app/registry.py); a Windows url/port/task left in config.json must not win
+                for key in ("port", "task"):
+                    given.pop(key, None)
+                given.update(url=site["url"], repair=False,
+                             headers={**(given.get("headers") or {}), **site["headers"]})
             for key in ("process", "logs"):
                 if key in given:
                     given[key] = [str(v) for v in (given[key] if isinstance(given[key], list) else [given[key]])]
@@ -257,9 +307,30 @@ class Monitor:
             if known:
                 known.update(given)
             else:
-                listed.append({"id": entry["id"], "kind": "http" if entry.get("url") else "tcp", **given,
-                               "name": str(entry.get("name") or entry["id"])[:40]})
+                listed.append({"id": entry["id"], "kind": "http" if given.get("url") else "tcp", **given,
+                               "name": str(given.get("name") or entry["id"])[:40]})
         return listed
+
+    async def beat(self):
+        """Runs while the looks are taken: notes the worst lateness of the loop in self.late."""
+        while True:
+            self.beat_at = time.monotonic()
+            await asyncio.sleep(BEAT)
+            self.late = max(self.late, time.monotonic() - self.beat_at - BEAT)
+
+    async def measured(self, client, service):
+        """One look whose time is the app's: taken again when this process stalled during it (see STALL)."""
+        for attempt in range(2):
+            if attempt:
+                await asyncio.sleep(BEAT * 2)   # lets the heartbeat run again after the stall
+            self.late = 0.0
+            result = await self.check(client, service)
+            # A stall that lasted until the look ended has not been seen by the heartbeat yet.
+            late = max(self.late, time.monotonic() - self.beat_at - BEAT)
+            if result.get("latency_ms") is None or late < STALL:
+                return result
+        result["latency_ms"] = None
+        return result
 
     async def check(self, client, service):
         kind = service["kind"]
@@ -267,6 +338,10 @@ class Monitor:
             return await self.game()
         if kind in ("http", "tcp"):
             return await self.simple(client, service)
+        if kind == "cluster":
+            return await cluster.cluster_check(service)
+        if kind == "hostlink":
+            return await cluster.hostlink_check(service)
         return await self.probe(client, service)
 
     async def simple(self, client, service):
@@ -318,6 +393,10 @@ class Monitor:
         if isinstance(source, dict):
             source = (source["id"], source["name"], source["url"], source.get("headers") or {})
         ident, name, base, headers = source
+        if ident == "nova":   # her /api/usage wants her local key, new at each start (local_token.py)
+            from . import local_token
+            token = local_token.read()
+            headers = {**headers, "X-Nova-Token": token} if token else headers
         result = dict(id=ident, name=name, status="down", latency_ms=None, metrics={}, detail="No response", data={})
         try:
             base = local_base(base)
@@ -514,7 +593,12 @@ class Monitor:
                 return self.latest
             client = self.client()
             services = self.services()
-            apps = await asyncio.gather(*(self.check(client, s) for s in services))
+            self.beat_at = time.monotonic()
+            beat = asyncio.create_task(self.beat())
+            try:
+                apps = [await self.measured(client, s) for s in services]
+            finally:
+                beat.cancel()
             now = time.time()
             self.record(now, apps)
             if self.repair.opt["enabled"]:

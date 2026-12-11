@@ -30,6 +30,8 @@
       <button type="button" data-companion-tab="memory" aria-pressed="false">Notebook</button>
       <button type="button" data-companion-tab="tasks" aria-pressed="false">Task shelf</button>
       <button type="button" data-companion-tab="routines" aria-pressed="false">Routines</button>
+      <button type="button" data-companion-tab="skills" aria-pressed="false">Skills</button>
+      <button type="button" data-companion-tab="schedule" aria-pressed="false">Schedule</button>
     </nav>
     <div id="companion-quiet"><label><input type="checkbox" id="quiet-company"> Quiet company</label>
       <label><input type="checkbox" id="auto-quiet" checked> Respect Windows busy / fullscreen</label>
@@ -96,8 +98,17 @@
   </button>
   <section id="jobs-panel" class="tv-modal" aria-label="T3 Code jobs" hidden>
     <header><strong>T3 Code jobs</strong><span id="jobs-when"></span>
+      <button type="button" id="jobs-new-toggle" title="Start a new job in T3 Code" aria-expanded="false" aria-controls="jobs-new">New</button>
       <button type="button" id="jobs-refresh" title="Ask T3 Code again now">Refresh</button>
       <button type="button" id="jobs-close" aria-label="Close the job list">×</button></header>
+    <form id="jobs-new" hidden>
+      <div class="jobs-new-row">
+        <select id="jobs-new-project" aria-label="Project" required></select>
+        <input id="jobs-new-model" placeholder="Model (optional)" aria-label="Model, optional" autocomplete="off">
+      </div>
+      <textarea id="jobs-new-message" rows="3" placeholder="What should the agent do?" aria-label="The job" required></textarea>
+      <div class="job-actions"><button type="submit" class="primary">Start</button><span id="jobs-new-said" role="status"></span></div>
+    </form>
     <div id="jobs-tiles"></div>
     <div id="jobs-filter"><div id="jobs-projects" aria-label="Project"></div><select id="jobs-hours" aria-label="How far back finished jobs go"></select></div>
     <p id="jobs-error" role="alert" hidden></p>
@@ -141,6 +152,7 @@
 <script src="vendor/pixi.min.js"></script>
 <script src="vendor/cubism4.min.js"></script>
 <script src="avatar.js"></script>
+<script src="poll.js"></script>
 <script src="app.js"></script>
 <script src="companion.js"></script>
 <script src="jobs.js"></script>

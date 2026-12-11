@@ -1,7 +1,6 @@
 """Personal document and conversation retrieval."""
 import asyncio
 import json
-from pathlib import Path
 
 from app import knowledge, toolkit
 
@@ -14,21 +13,14 @@ async def knowledge_manage(args, ctx):
     action = args["action"]
     if action == "index":
         return json.dumps(await asyncio.to_thread(knowledge.index, ctx.data_dir, args["path"]))
-    with knowledge.connect(ctx.data_dir) as db:
-        if action == "sources":
-            return json.dumps([dict(r) for r in db.execute("SELECT source, COUNT(*) AS chunks FROM chunks GROUP BY source LIMIT 200")])
-        if action == "clear":
-            for table in ("chunks", "chunks_fts", "vectors"):
-                db.execute(f"DELETE FROM {table}")
-        elif action == "remove":
-            path = str(Path(args["path"]).expanduser().resolve())
-            ids = [r[0] for r in db.execute("SELECT id FROM chunks WHERE source=?", (path,))]
-            for key in ids:
-                db.execute("DELETE FROM chunks_fts WHERE id=?", (key,))
-                db.execute("DELETE FROM vectors WHERE id=?", (key,))
-            db.execute("DELETE FROM chunks WHERE source=?", (path,))
-        else:
-            raise ValueError("Unknown index action")
+    if action == "sources":
+        return json.dumps(await asyncio.to_thread(knowledge.sources, ctx.data_dir))
+    if action == "clear":
+        await asyncio.to_thread(knowledge.clear, ctx.data_dir)
+    elif action == "remove":
+        await asyncio.to_thread(knowledge.remove, ctx.data_dir, args["path"])
+    else:
+        raise ValueError("Unknown index action")
     return "Index updated"
 
 

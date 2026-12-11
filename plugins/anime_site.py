@@ -19,6 +19,7 @@ config.json, all optional: "anime_dir" (default ~/Desktop/AnimeViewer),
 "animdl_dir" (default ~/animdl), "anime_port" (8796), "anime_subdomain" ("anime").
 """
 import asyncio
+import json
 import os
 import subprocess
 from pathlib import Path
@@ -52,9 +53,21 @@ async def _healthy(port):
     try:
         async with httpx.AsyncClient(timeout=4, trust_env=False) as http:
             r = await http.get(f"http://127.0.0.1:{port}/healthz")
-            return r.status_code == 200 and r.text.strip() == "ok"
+            return r.status_code == 200 and _health_body(r.text)
     except httpx.HTTPError:
         return False
+
+
+def _health_body(text):
+    """The shared {"ok": true} JSON body (docs/conventions.md), or the plain `ok` older copies answer with."""
+    t = (text or "").strip()
+    if t == "ok":
+        return True
+    try:
+        body = json.loads(t)
+    except ValueError:
+        return False
+    return isinstance(body, dict) and body.get("ok") is True
 
 
 def _spawn(s):

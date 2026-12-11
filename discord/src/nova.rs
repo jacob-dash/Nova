@@ -7,9 +7,13 @@ use serde_json::{json, Value};
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::rc::Rc;
+use std::time::Duration;
 use tokio::sync::mpsc;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::Message;
+
+const LINE_WAIT: Duration = Duration::from_secs(15); // her /ws not open by then counts as failed
+const QUOTED_MOST: usize = 1500; // characters of a replied-to post that are passed on
 
 /// A part of her reply, as it arrives.
 pub enum Reply {
@@ -51,6 +55,22 @@ pub struct Nova {
     notices: mpsc::UnboundedSender<Notice>,
 }
 
+/// Nova's local key from %LOCALAPPDATA%\waifu\nova-local.token, or None when there is none yet.
+fn local_token() -> Option<String> {
+    let dir = std::env::var_os("LOCALAPPDATA")?;
+    let path = std::path::Path::new(&dir).join("waifu").join("nova-local.token");
+    let token = std::fs::read_to_string(path).ok()?;
+    let token = token.trim_start_matches('\u{feff}').trim();
+    (!token.is_empty()).then(|| token.to_string())
+}
+
+/// What goes in a user message's "quoted" field for a replied-to post: its
+/// text, cut to QUOTED_MOST characters, or None when there is none to send.
+pub fn quoted_field(replied: &str) -> Option<String> {
+    let replied = replied.trim();
+    (!replied.is_empty()).then(|| replied.chars().take(QUOTED_MOST).collect())
+}
+
 fn key(id: &Value) -> String {
     id.as_str().map_or_else(|| id.to_string(), str::to_string)
 }
@@ -59,7 +79,12 @@ impl Nova {
     pub fn new(base: String, notices: mpsc::UnboundedSender<Notice>) -> Rc<Self> {
         Rc::new(Nova {
             base,
-            http: reqwest::Client::new(),
+            // She is on this PC: one that does not answer in seconds is not going to.
+            http: reqwest::Client::builder()
+                .connect_timeout(Duration::from_secs(5))
+                .timeout(Duration::from_secs(15))
+                .build()
+                .expect("the web client could not be made"),
             status: RefCell::new(json!({})),
             tags: RefCell::new(None),
             line: RefCell::new(None),
@@ -102,7 +127,14 @@ impl Nova {
         }
         let mut request = format!("{}/ws", self.base.replacen("http", "ws", 1)).into_client_request()?;
         request.headers_mut().insert("Origin", self.base.parse()?);
-        let (socket, _) = tokio_tungstenite::connect_async(request).await.map_err(|e| anyhow!("Nova's line could not be opened ({e})"))?;
+        // Her local key (app/local_token.py), written anew at each of her starts: read at every connect.
+        if let Some(token) = local_token() {
+            request.headers_mut().insert("X-Nova-Token", token.parse()?);
+        }
+        let (socket, _) = tokio::time::timeout(LINE_WAIT, tokio_tungstenite::connect_async(request))
+            .await
+            .map_err(|_| anyhow!("Nova's line could not be opened (no answer in {} s)", LINE_WAIT.as_secs()))?
+            .map_err(|e| anyhow!("Nova's line could not be opened ({e})"))?;
         let (mut sink, mut stream) = socket.split();
         // Not the page on the PC: Nova shows that page what her tools are
         // doing for us, and keeps sending it what is meant for the page.
@@ -207,7 +239,11 @@ impl Nova {
     /// part, and the channel closes when she is done. auto_approve false makes
     /// every tool that is not marked safe ask, as the page's switch does.
     /// images: pictures that come with the message, each as base64.
-    pub async fn ask(self: &Rc<Self>, text: &str, auto_approve: bool, images: &[String]) -> Result<mpsc::UnboundedReceiver<Reply>> {
+    /// quoted: the post of hers the message replies to, or "" for none. It
+    /// travels in its own field, apart from the owner's words: such a post
+    /// can hold anyone's text (a lookup result, an alert), and Nova must not
+    /// take that for something the owner wrote.
+    pub async fn ask(self: &Rc<Self>, text: &str, auto_approve: bool, images: &[String], quoted: &str) -> Result<mpsc::UnboundedReceiver<Reply>> {
         self.connect().await?;
         let (out, replies) = mpsc::unbounded_channel();
         // A reply still under way is cut off by the new message. Nova then sends a
@@ -219,6 +255,9 @@ impl Nova {
         // Nova checks and shrinks them and shows them to her (app/vision.py).
         if !images.is_empty() {
             message["images"] = images.iter().map(|data| json!({ "data": data })).collect();
+        }
+        if let Some(quoted) = quoted_field(quoted) {
+            message["quoted"] = json!(quoted);
         }
         if !self.tell(json!({ "type": "settings", "auto_approve": auto_approve })) || !self.tell(message) {
             self.busy.borrow_mut().take();

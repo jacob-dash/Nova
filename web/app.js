@@ -14,13 +14,15 @@ const isSound = (tag) => !!status.sounds?.includes(tag);
 let tagRe = /\[(neutral)\]\s*/gi;
 let gesturesDone = 0;       // gesture tags already acted out in the current reply
 const toolCards = new Map();
+const toolCalls = new Map();       // id -> { name, via } of each tool with a card
+let toolLevels = new Map();        // tool name -> 'safe' | 'ask' | 'always' | 'varies', once /api/tools has answered
 
 // ------------------------------------------------------------- avatar ----
 // The body lives in avatar.js; here we only tell it what is going on.
 let mouthOpen = 0;                 // 0..1, driven by audio level
 let lastTyped = 0;                 // when the user last typed, for "watching you type"
 let calmTimer = null;
-const approvals = new Set();       // tool cards waiting for Allow / Deny
+const approvals = new Map();       // tool cards waiting for Allow / Deny, oldest first: id -> { answer(allow), click }
 const setEmotion = (e) => Avatar.setEmotion(e);
 
 function setState(text) { $('state').textContent = text; tellWall(); }
@@ -343,13 +345,29 @@ async function micOn() {
     localStorage.setItem('opt-mic', '0');
     return addNote('Microphone access was blocked. Allow it in the address bar and switch the mic on again.');
   }
-  await audioCtx.audioWorklet.addModule('mic-worklet.js');
-  // Starting takes a moment; it may have been switched off again meanwhile.
-  if (mic || !$('opt-mic').checked) return stream.getTracks().forEach((t) => t.stop());
-  const source = audioCtx.createMediaStreamSource(stream);
-  const tap = new AudioWorkletNode(audioCtx, 'mic-tap');
-  tap.port.onmessage = (e) => onMicSamples(e.data);
-  source.connect(tap);             // not connected to the speakers, so you don't hear yourself
+  let source = null, tap = null;
+  try {
+    await audioCtx.audioWorklet.addModule('mic-worklet.js');
+    // Starting takes a moment; it may have been switched off again meanwhile.
+    if (mic || !$('opt-mic').checked) return stream.getTracks().forEach((t) => t.stop());
+    source = audioCtx.createMediaStreamSource(stream);
+    tap = new AudioWorkletNode(audioCtx, 'mic-tap');
+    tap.port.onmessage = (e) => onMicSamples(e.data);
+    source.connect(tap);           // not connected to the speakers, so you don't hear yourself
+  } catch (e) {
+    // The microphone is already open: let go of it, or Windows shows it in use while the switch says off.
+    stream.getTracks().forEach((t) => t.stop());
+    try { source?.disconnect(); } catch { /* never connected */ }
+    // The audio it could not be set up in is closed too and made again at the next use (ensureAudio),
+    // unless her voice is sounding through it right now.
+    if (!speaking && !queued) {
+      audioCtx.close().catch(() => {});
+      audioCtx = analyser = levels = voiceGain = null;
+    }
+    $('opt-mic').checked = false;
+    localStorage.setItem('opt-mic', '0');
+    return addNote(`The microphone could not be started (${e.message}). Switch the mic on again to retry.`);
+  }
   mic = { stream, source, tap };
   warmHearing();
   resetHearing();
@@ -377,10 +395,13 @@ function micOff() {
 
 // The mic is a switch: on means she listens until you turn it off. The Mic box
 // under the gear holds what you asked for, since switching on takes a moment.
+// The promise it gives never rejects: whatever went wrong is put up as a note here, for every caller
+// (the button, the box, the mic key, the start of the page).
 function setMic(on) {
   $('opt-mic').checked = on;
   localStorage.setItem('opt-mic', on ? '1' : '0');
-  return Promise.resolve(on ? micOn() : micOff());
+  return new Promise((done) => done(on ? micOn() : micOff()))
+    .catch((e) => { addNote(`The microphone could not be switched ${on ? 'on' : 'off'}: ${e.message}`); });
 }
 
 // The mic key ("listen_hotkey", from any window: plugins/hotkeys.py) flips the switch.
@@ -495,12 +516,36 @@ function toWav(parts) {
   return new Blob([view], { type: 'audio/wav' });
 }
 
-// When she is waiting for your OK on a task, a spoken yes or no answers it.
+// When she is waiting for your OK on a task, a spoken yes or no answers it. Only a short answer
+// counts: all of what was heard must be one of these phrases, with at most a "please", a "thanks" or
+// her name after it ("yes please", "go ahead Nova"). "Okay, what is that?", "yesterday" and
+// "nothing yet" are talk, not answers.
+const SPOKEN_YES = ['yes', 'yeah', 'yep', 'yup', 'sure', 'ok', 'okay', 'allow', 'allow it', 'approve', 'approved',
+  'go ahead', 'go for it', 'do it'];
+const SPOKEN_NO = ['no', 'nope', 'nah', 'deny', 'deny it', 'denied', 'dont', "don't", 'do not', 'stop', 'cancel'];
+const SPOKEN_MOST = 4;             // words; anything longer is a sentence
+
+/** true for a spoken yes, false for a spoken no, null for anything else.
+ *  words: what was heard, in lower case with the punctuation taken out. */
+function spokenAnswer(words) {
+  const said = words.split(' ').filter(Boolean);
+  if (!said.length || said.length > SPOKEN_MOST) return null;
+  const extras = ['please', 'thanks', String(status.name || '').toLowerCase()];
+  while (said.length > 1 && extras.includes(said.at(-1))) said.pop();
+  const phrase = said.join(' ');
+  return SPOKEN_YES.includes(phrase) ? true : SPOKEN_NO.includes(phrase) ? false : null;
+}
+
+// It answers the newest request only, never all that are waiting. A no may turn down any card. A yes
+// allows only an ordinary one: a card that needs a click (see askApproval) says so and stays.
+// True when the words were an answer, so they are not also sent to her as a message.
 function answerApprovalByVoice(words) {
-  const yes = /^(yes|yeah|yep|yup|sure|ok|okay|allow|approved?|go ahead|go for it|do it)/.test(words);
-  const no = /^(no|nope|nah|deny|denied|dont|don't|do not|stop|cancel)/.test(words);
-  if (!yes && !no) return false;
-  for (const id of [...approvals]) toolCards.get(id)?.querySelector(yes ? '.allow' : '.deny')?.click();
+  const allow = spokenAnswer(words);
+  const newest = [...approvals.keys()].at(-1);
+  if (allow === null || newest === undefined) return false;
+  const asked = approvals.get(newest);
+  if (!allow || !asked.click) asked.answer(allow);
+  else toolCards.get(newest).querySelector('.title span').textContent = '— click Allow for this one';
   return true;
 }
 
@@ -526,8 +571,10 @@ function transcribe(parts, spokeFor, early = null) {
       const data = await heard;
       const words = data.text.toLowerCase().replace(/[^a-z' ]/g, '').trim();
       const phantom = spokeFor < 1200 && PHANTOMS.has(words);
-      if (approvals.size && answerApprovalByVoice(words)) { /* that was a yes or no to her request */ }
-      else if (words && !phantom) sendUser(data.text, false, data.delivery);
+      // A short "okay" may be recognition making words out of a noise: that never answers a request.
+      if (approvals.size && !phantom && answerApprovalByVoice(words)) { /* that was a yes or no to her request */ }
+      // ignored: the wake word is on and this was not said to her (app/wake.py)
+      else if (words && !phantom && !data.ignored) sendUser(data.text, false, data.delivery);
     } catch (e) {
       addNote(`Couldn't make out what you said: ${e.message}`);
     }
@@ -600,7 +647,7 @@ function toolCard(id, name, args) {
   return el;
 }
 
-function askApproval(id, reason) {
+function askApproval(id, reason, canRemember) {
   const el = toolCards.get(id);
   if (!el) return;
   el.querySelector('.title span').textContent = '— wants your OK';
@@ -608,20 +655,32 @@ function askApproval(id, reason) {
     const why = Object.assign(document.createElement('div'), { className: 'why', textContent: `Risky: ${reason}` });
     el.querySelector('.title').after(why);
   }
-  approvals.add(id);
   const row = document.createElement('div');
   row.className = 'ask';
-  const answer = (allow) => {
+  const answer = (allow, always = false) => {
     row.remove();
     approvals.delete(id);
     el.querySelector('.title span').textContent = allow ? '— running…' : '';
-    ws.send(JSON.stringify({ type: 'approval', id, allow }));
+    ws.send(JSON.stringify({ type: 'approval', id, allow, always }));
   };
+  // Which requests a spoken yes may not allow (answerApprovalByVoice): an action flagged as risky,
+  // a tool that asks every time (or a family, whose member may be one), a call made for a
+  // conversation held elsewhere, and anything asked while auto-approve is on, since she then asks
+  // only for those. The tool's level is what /api/tools said; unknown, the rest decides.
+  const call = toolCalls.get(id) || {};
+  const click = !!reason || !!call.via || $('opt-auto').checked || ['always', 'varies'].includes(toolLevels.get(call.name));
+  approvals.set(id, { answer, click });
   const allow = Object.assign(document.createElement('button'), { className: 'allow', textContent: 'Allow', type: 'button' });
   const deny = Object.assign(document.createElement('button'), { className: 'deny', textContent: 'Deny', type: 'button' });
   allow.onclick = () => answer(true);
   deny.onclick = () => answer(false);
   row.append(allow, deny);
+  if (canRemember) {   // this exact call, without a card from now on (app/approvals.py)
+    const always = Object.assign(document.createElement('button'), { className: 'always', textContent: 'Always allow', type: 'button',
+      title: 'Run this exact action without asking from now on' });
+    always.onclick = () => answer(true, true);
+    row.append(always);
+  }
   el.append(row);
   setState('waiting for your OK');
 }
@@ -630,6 +689,7 @@ function finishTool(id, ok, result) {
   const el = toolCards.get(id);
   if (!el) return;
   toolCards.delete(id);
+  toolCalls.delete(id);
   approvals.delete(id);
   Avatar.gesture(ok ? 'nod' : 'shake');
   el.querySelector('.ask')?.remove();
@@ -718,6 +778,7 @@ async function setUpTools() {
   let data;
   try { data = await (await fetch('/api/tools')).json(); }
   catch { return; }
+  toolLevels = new Map(data.tools.map((t) => [t.name, t.approval]));   // also for spoken answers (askApproval)
   const row = (className, text, title) => Object.assign(document.createElement('li'), { className, textContent: text, title: title || '' });
   const rows = data.problems.map((p) => row('problem', p));
   const group = (heading, tools) => {
@@ -907,15 +968,23 @@ function onEvent(ev) {
     // call). Its card is shown here like any other; this page is not the one waiting.
     case 'tool_start': {
       const card = toolCard(ev.id, ev.name, ev.args);
+      toolCalls.set(ev.id, { name: ev.name, via: ev.via });
       if (ev.via) card.querySelector('.title b').textContent += ` (${ev.via})`;
       else setState('working…');
       break;
     }
-    case 'approval_request': askApproval(ev.id, ev.reason); break;
+    case 'approval_request': askApproval(ev.id, ev.reason, ev.can_remember); break;
     case 'tool_result': finishTool(ev.id, ev.ok, ev.result); if (!ev.via) setState('thinking…'); break;
     case 'research_changed':
       if (window.NovaCompanion?.quiet) { window.NovaCompanion.defer(); break; }
       addNote('Research workspace updated', 'notice', 5000); break;
+    case 'skill_learned':   // the after-turn review wrote or fixed one of her skills (app/skills.py)
+      if (window.NovaCompanion?.quiet) { window.NovaCompanion.defer(); break; }
+      addNote(ev.state === 'proposed'
+        ? `Nova drafted the skill "${ev.name}". It waits for your OK under Companion, Skills.`
+        : `Nova ${ev.action === 'updated' ? 'improved' : 'learned'} the skill "${ev.name}".`, 'notice', ev.state === 'proposed' ? 60000 : 12000);
+      window.NovaCompanion?.refresh(true);
+      break;
     case 'background_task_done':
       if (window.NovaCompanion?.quiet) { window.NovaCompanion.defer(); break; }
       addNote(`Task ${ev.task_id}: ${ev.title} (${ev.state}). Ask Nova for the results.`, 'notice', 60000);
@@ -1293,9 +1362,13 @@ function armIdleTimer() {
 }
 
 // -------------------------------------------------------------- setup ----
+const RETRY_FIRST_MS = 2000, RETRY_LONGEST_MS = 30000;
+let retryMs = RETRY_FIRST_MS;      // the wait before the next try at a socket: doubled by each failure, put back when one opens
+
 function connect() {
   ws = new WebSocket(`${location.protocol === 'https:' ? 'wss' : 'ws'}://${location.host}/ws`);
   ws.onopen = () => {
+    retryMs = RETRY_FIRST_MS;
     ws.send(JSON.stringify({ type: 'settings', auto_approve: $('opt-auto').checked }));
     micReported = ''; reportMic();
     setBusy(false);
@@ -1319,12 +1392,27 @@ function connect() {
     if (location.protocol === 'https:') {
       fetch('/api/status').then((r) => { if (r.status === 401) location.replace('/login'); }).catch(() => {});
     }
-    setTimeout(connect, 2000);
+    setTimeout(connect, retryMs);
+    retryMs = Math.min(retryMs * 2, RETRY_LONGEST_MS);
   };
 }
 
+// What the server says of itself, asked until it answers: a server that is restarting as the page
+// loads would otherwise leave the page with nothing on it. The wait doubles from 1 s to 15 s.
+async function readStatus() {
+  for (let wait = 1000; ; wait = Math.min(wait * 2, 15000)) {
+    try {
+      const r = await fetch('/api/status');
+      if (typeof NovaPoll !== 'undefined') NovaPoll.seen(r);   // signed out over the internet: to the sign-in page
+      if (r.ok) return await r.json();
+    } catch { /* not up yet, or not her answer: ask again */ }
+    setState('disconnected, retrying…');
+    await new Promise((again) => setTimeout(again, wait));
+  }
+}
+
 async function init() {
-  status = await (await fetch('/api/status')).json();
+  status = await readStatus();
   document.title = status.name;
   $('name').textContent = status.name;
   input.placeholder = `Talk to ${status.name}…`;
@@ -1480,6 +1568,10 @@ async function init() {
   const tell = (text) => fetch('/api/page-log', {
     method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ text }),
   }).catch(() => {});
+  // A slow return from behind the Market Wall's charts goes to the log, to see how slow it really is there.
+  Avatar.onShown = (ms, away) => {
+    if (ms > 500) tell(`avatar took ${(ms / 1000).toFixed(1)} s to appear (hidden ${Math.round(away / 60000)} min, page up ${Math.round(performance.now() / 60000)} min)`);
+  };
   Avatar.keep(status.avatar_model,
     (why, tries) => {
       console.error('avatar', why);

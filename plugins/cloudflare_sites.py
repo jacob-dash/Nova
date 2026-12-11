@@ -36,6 +36,16 @@ NEVER_PUBLISH = {
     8777: "it is Nova's own unguarded port (her page through the tunnel is 8778, which signs people in)",
     9222: "it is a browser's remote-debugging port",
     9229: "it is Node's debugger",
+    # Ports on this PC that take whoever reaches them from this PC as the owner, or have no sign-in at
+    # all. Their sites go out through the sphere-auth gateway (8700), which signs people in first.
+    3000: "NewsMap takes this PC as its admin; its site is published through the gateway",
+    3001: "NewsMap's own port takes this PC as its admin",
+    5432: "it is PostgreSQL",
+    6432: "it is PostgreSQL's pooler",
+    8765: "it is the vault engine",
+    8875: "the thread tracker has no sign-in",
+    8890: "the metrics service has no sign-in",
+    20128: "it is the model gateway, which holds the provider keys",
 }
 
 
@@ -180,6 +190,11 @@ def _publish_risk(args, ctx):
     return "this makes a service on the PC reachable by anyone on the internet"
 
 
+def _remove_risk(args, ctx):
+    name = " ".join(str(args.get("name") or "").split())[:80]
+    return f"take {name or 'a site'} off the internet (its tunnel rule and DNS record are deleted)"
+
+
 @toolkit.tool(
     "publish_subdomain",
     "Publish a website running on this PC (or the home network) on a public HTTPS subdomain of the user's "
@@ -229,7 +244,7 @@ async def publish_subdomain(args, ctx):
     "Take a subdomain published through the Cloudflare Tunnel offline: removes its tunnel rule and its DNS "
     "record. Only touches records that point at the tunnel.",
     {"name": ("string", "Subdomain label or full hostname, such as 'blog'")},
-    required=["name"], approval="ask",
+    required=["name"], approval="ask", risk=_remove_risk,
     keywords=["unpublish", "take down", "remove subdomain"],
 )
 async def remove_subdomain(args, ctx):

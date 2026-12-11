@@ -186,8 +186,9 @@ def nova_prompt():
 def turn_text(prompt):
     """The user's words as the CLI path sends them: after a <context> block
     that carries the turn's tool hint (server._respond, cli.CliTurn._content)."""
+    from . import schedules
     from .tools import hint_line
-    hint = hint_line(prompt)
+    hint = "\n".join(part for part in (hint_line(prompt), schedules.hint(prompt)) if part)
     return f"<context>\n{hint}\n</context>\n\n{prompt}" if hint else prompt
 
 

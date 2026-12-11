@@ -95,6 +95,33 @@
 .job-foot { display: flex; flex-wrap: wrap; gap: 4px 10px; align-items: center; margin-top: 8px; font-size: 12.5px; color: var(--ink-soft); }
 .job-foot a { margin: 0 0 0 auto; }
 
+/* What a waiting agent asks, with its choices; a reply box and Stop on every card; the new-job form. */
+.job-ask { margin: 0 0 6px; padding: 8px 10px 10px; border-radius: 11px; background: var(--note-bg); color: var(--note-ink); }
+.job-ask .job-label { margin-top: 0; color: inherit; opacity: .8; }
+.job-code { font-family: Consolas, "Cascadia Mono", monospace; font-size: 12.5px; max-height: 12em; overflow: auto; }
+.job-actions { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; margin-top: 6px; }
+.job-body .job-actions button { margin-top: 0; }
+.job-body button.primary, #jobs-new button.primary { background: var(--accent-deep); border-color: var(--accent-deep); color: #fff; }
+.job-body button.danger { color: var(--danger); border-color: var(--danger); }
+.job-body button:disabled, #jobs-new button:disabled { opacity: .5; }
+.job-body button, #jobs-new button { -webkit-tap-highlight-color: transparent; }
+.job-body textarea, #jobs-new textarea, #jobs-new select, #jobs-new input {
+  width: 100%; box-sizing: border-box; padding: 7px 9px; border-radius: 10px; border: 1px solid var(--surface-line);
+  background: var(--surface); color: var(--ink); font: inherit; font-size: 14px; resize: vertical;
+}
+.job-ask textarea { margin-top: 6px; }
+.job-reply { margin-top: 10px; padding-top: 8px; border-top: 1px solid var(--surface-line); }
+.job-said { margin: 6px 0 0; font-size: 13px; color: var(--ok); overflow-wrap: anywhere; }
+.job-said.bad { color: var(--danger); }
+#jobs-new { display: flex; flex-direction: column; gap: 6px; padding: 0 12px 10px; }
+#jobs-new[hidden] { display: none; }
+.jobs-new-row { display: flex; gap: 6px; }
+.jobs-new-row select { flex: 1.4; min-width: 0; }
+.jobs-new-row input { flex: 1; min-width: 0; }
+#jobs-new button.primary { padding: 5px 16px; border-radius: 999px; }
+#jobs-new-said { font-size: 13px; color: var(--ink-soft); overflow-wrap: anywhere; }
+#jobs-new-toggle.on { background: var(--pressed); border-color: var(--accent-deep); }
+
 @media (max-width: 560px) {
   /* A phone: the whole screen between the buttons and the message bar. */
   #jobs-panel { left: 8px; right: 8px; width: auto; bottom: calc(74px + var(--keyboard, 0px)); border-radius: 18px; }

@@ -123,6 +123,91 @@ class JobsUITests(unittest.IsolatedAsyncioTestCase):
             finally:
                 await browser.close()
 
+    async def test_answering_and_starting_jobs(self):
+        """The sheet's buttons: approve what a job waits on, answer a question, message, stop, start a new job."""
+        state, posts = listing(), []
+        state['groups']['needs'].append(job('n2', 'needs', 'Pick the database', 2))
+        state['counts']['needs'] = 2
+        approval = dict(ref='abc123', kind='approval', request_kind='command', prompt='npm test <b>x</b>', reason='to check it',
+                        options=[dict(decision='accept', label='Yes'), dict(decision='acceptForSession', label='Yes, this session'),
+                                 dict(decision='decline', label='No')], questions=[], user_only=False)
+        question = dict(ref='def456', kind='question', request_kind='user_input', prompt='', reason='', options=[], user_only=False,
+                        questions=[dict(id='q1', header='DB', question='Which database?', options=['SQLite', 'Postgres'], multi=False)])
+        base = dict(status='running', pending=1, branch='', runs=1, error='', asked='do it', said='')
+        html = re.sub(r'<script[^>]*>.*?</script>', '', (ROOT / 'web/index.html').read_text(encoding='utf-8'), flags=re.S)
+        async with async_playwright() as playwright:
+            browser = await playwright.chromium.launch(headless=True)
+            try:
+                page = await browser.new_page(viewport=dict(width=390, height=844), has_touch=True, is_mobile=True)
+
+                async def route(request_route):
+                    request, url = request_route.request, request_route.request.url
+                    if request.method == 'POST':
+                        posts.append((url.split('/api/t3/')[1], request.post_data_json))
+                        if url.endswith('/stop'):
+                            await request_route.fulfill(status=409, json=dict(error='It is not running.'))
+                        else:
+                            await request_route.fulfill(json=dict(ok=True, message='Done: ' + url.rsplit('/', 1)[-1]))
+                    elif url.endswith('/api/t3/projects'):
+                        await request_route.fulfill(json=dict(projects=['Flights', 'nova']))
+                    elif '/api/t3/jobs/' in url:
+                        tid = url.rsplit('/', 1)[-1]
+                        extra = dict(request=approval) if tid == 'n1' else dict(request=question) if tid == 'n2' else dict(pending=0)
+                        await request_route.fulfill(json=dict(base, id=tid, title='t', **extra))
+                    elif '/api/t3/jobs' in url:
+                        await request_route.fulfill(json=state)
+                    elif url.endswith('.css'):
+                        await request_route.fulfill(body=(ROOT / 'web' / url.rsplit('/', 1)[-1]).read_text(encoding='utf-8'), content_type='text/css')
+                    else:
+                        await request_route.fulfill(body=html, content_type='text/html')
+                await page.route('http://nova.test/**', route)
+                await page.goto('http://nova.test/')
+                await page.add_script_tag(content=(ROOT / 'web/jobs.js').read_text(encoding='utf-8'))
+                await page.locator('#btn-jobs').tap()
+                # An approval: what it wants to run (as text), and T3 Code's own choices.
+                await page.get_by_text('Move the status page to its own port', exact=True).tap()
+                await page.get_by_text('npm test <b>x</b>', exact=True).wait_for()
+                ask = page.locator('.job.open .job-ask')
+                self.assertEqual(await ask.locator('button').all_text_contents(), ['Yes', 'Yes, this session', 'No'])
+                await ask.get_by_role('button', name='Yes, this session', exact=True).tap()
+                await page.get_by_text('Done: respond', exact=True).wait_for()
+                self.assertEqual(posts[-1], ('jobs/n1/respond', dict(decision='acceptForSession', ref='abc123')))
+                # A question: an option is one tap.
+                await page.get_by_text('Pick the database', exact=True).tap()
+                await page.get_by_text('Which database?', exact=True).wait_for()
+                await page.locator('.job.open .job-ask').nth(-1).get_by_role('button', name='SQLite', exact=True).tap()
+                await page.wait_for_function('true')
+                await page.locator('.job-said').nth(-1).wait_for()
+                self.assertEqual(posts[-1], ('jobs/n2/respond', dict(answer='SQLite', ref='def456')))
+                # A message to a working job, and a Stop that T3 Code refuses, said in place.
+                await page.get_by_text('Start noosphere because it is down', exact=True).tap()
+                reply = page.locator('.job.open[data-job="w2"] .job-reply')
+                await reply.locator('textarea').fill('also restart chat')
+                await reply.get_by_role('button', name='Send', exact=True).tap()
+                await reply.get_by_text('Done: send', exact=True).wait_for()
+                self.assertEqual(posts[-1], ('jobs/w2/send', dict(message='also restart chat')))
+                self.assertEqual(await reply.locator('textarea').input_value(), '')
+                await reply.get_by_role('button', name='Stop', exact=True).tap()
+                await reply.get_by_text('It is not running.', exact=True).wait_for()
+                # Finished jobs take a message but have no Stop.
+                await page.get_by_text('Fix the reminder clock', exact=True).tap()
+                done = page.locator('.job.open[data-job="d2"] .job-reply')
+                await done.wait_for()
+                self.assertEqual(await done.get_by_role('button', name='Stop').count(), 0)
+                # A new job.
+                await page.get_by_role('button', name='New', exact=True).tap()
+                await page.locator('#jobs-new-project option').first.wait_for(state='attached')
+                await page.locator('#jobs-new-project').select_option('Flights')
+                await page.locator('#jobs-new-message').fill('make the stays tab faster')
+                await page.locator('#jobs-new').get_by_role('button', name='Start', exact=True).tap()
+                await page.get_by_text('Done: new', exact=True).wait_for()
+                self.assertEqual(posts[-1], ('jobs/new', dict(project='Flights', message='make the stays tab faster', model='')))
+                self.assertFalse(await page.evaluate('document.documentElement.scrollWidth > 390'))
+                if os.environ.get('JOBS_SHOT'):
+                    await page.screenshot(path=os.environ['JOBS_SHOT'].replace('.png', '-actions.png'))
+            finally:
+                await browser.close()
+
 
 if __name__ == '__main__':
     unittest.main()

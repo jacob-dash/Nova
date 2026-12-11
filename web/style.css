@@ -177,6 +177,7 @@ button svg {
 .tool details summary { cursor: pointer; color: var(--ink-soft); margin-top: 5px; }
 .tool .ask, .shown .ask { display: flex; gap: 8px; margin-top: 8px; }
 .tool .ask .allow { background: var(--ok); color: #fff; border-color: transparent; font-weight: 700; }
+.tool .ask .always { margin-left: auto; opacity: .8; }
 .leaving { opacity: 0; transform: translateX(-12px); transition: opacity .5s, transform .5s; }
 @keyframes pop { from { opacity: 0; transform: translateY(-6px); } }
 

@@ -19,6 +19,8 @@ from urllib.parse import parse_qs, quote, urlencode, urlsplit
 
 import httpx
 
+from .sphere_kit import write_json
+
 T3_HOME = Path(os.environ.get("T3CODE_HOME") or Path.home() / ".t3")
 LAUNCHER = T3_HOME / "bin" / "t3.cmd"
 STATE_DB = T3_HOME / "userdata" / "statev2.sqlite"
@@ -53,9 +55,7 @@ def remember(thread_id: str, project: str = "", title: str = "", request: str = 
         for old in list(known)[:-STARTED_KEEP]:
             del known[old]
         path.parent.mkdir(parents=True, exist_ok=True)
-        scratch = path.with_suffix(".tmp")
-        scratch.write_text(json.dumps(known, indent=1), encoding="utf-8")
-        scratch.replace(path)
+        write_json(path, known)
     except Exception as e:
         print(f"[t3] could not note thread {thread_id}: {type(e).__name__}: {e}")
 

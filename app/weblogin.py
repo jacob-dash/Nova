@@ -13,7 +13,11 @@ with Ed25519 over {sub, host, amr, iat, exp} (public key in
 %LOCALAPPDATA%\\sphere-auth\\signing.pub; app/sphere_auth.py is the gateway's
 reference verifier). It counts only when it is v2, names web_hostname (the Host
 header is not consulted), lives at most about 60 seconds, carries an amr list
-without "guest" (Nova has no guest access), and sub is in github_user_ids. The
+without "guest" (Nova has no guest access), and sub is in github_user_ids. It
+must also name a sign-in made with a security key ("hwk" in amr; web_require_amr
+in config.json lists what counts, [] for any): the gateway asks for that already
+("requireAmr"), and here it keeps out a TV or enrolment session and the "api"
+assertions the gateway makes for its API keys should its config ever change. The
 gateway strips one a visitor sends. /login sends the browser on to the portal
 (/.sphere/login), and signing out is done at the portal.
 
@@ -36,8 +40,8 @@ PORTAL_LOGIN = "/.sphere/login"   # answered by the gateway, not by Nova
 # the door the Discord bridge uses.
 LOCAL_ONLY_PATHS = ("/mcp", "/api/weblogin")
 # Served to anyone: her icon and the home-screen manifest. A phone fetches these
-# without credentials when the page is saved to its home screen.
-PUBLIC_PATHS = ("/manifest.json", "/icons/icon-192.png", "/icons/icon-512.png",
+# without credentials when the page is saved to its home screen. /healthz: {"ok": true, "boot": ...} for monitors.
+PUBLIC_PATHS = ("/healthz", "/manifest.json", "/icons/icon-192.png", "/icons/icon-512.png",
                 "/icons/apple-touch-icon.png", "/icons/favicon-32.png")
 # Scripts only from her own files: an injected <script> or inline handler does not
 # run. PixiJS 6 compiles shaders with new Function and the Cubism core uses
@@ -65,6 +69,8 @@ class Gate:
         ids = cfg.get("github_user_ids") or []
         self.allowed = {int(i) for i in (ids if isinstance(ids, list) else [ids])
                         if str(i).strip().isdigit()}
+        wanted = cfg.get("web_require_amr", ["hwk"])
+        self.require_amr = {str(a) for a in wanted} if isinstance(wanted, list) else {"hwk"}
         self.listening = False   # set once the second port is really open (see server.main)
 
     @property
@@ -90,6 +96,8 @@ class Gate:
         # Pinned to her own name (not the Host header); guests and tokens without amr are refused.
         who = sphere_auth.identity(token, None, guests=False, expect_host=self.hostname)
         sub = str(who.get("sub") or "") if who else ""
+        if not who or (self.require_amr and not self.require_amr & {str(a) for a in who.get("amr") or ()}):
+            return False
         return sub.isdigit() and int(sub) in self.allowed
 
     # --------------------------------------------------------- requests ----

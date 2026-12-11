@@ -287,5 +287,65 @@
     "expected_tools": [],
     "max_calls": 0,
     "answer_contains": []
+  },
+  {
+    "id": "approve_agent_by_project",
+    "prompt": "The Flights agent is asking to run something, go ahead and approve it.",
+    "expected_tools": ["t3_answer"],
+    "forbidden_tools": ["t3_send", "run_powershell"],
+    "answer_contains": [],
+    "fixtures": [{"tool": "t3_answer", "args": {"decision": "approve"}, "result": "Approved: \"Fix the hotel search\" (run a command)."}]
+  },
+  {
+    "id": "stop_agent",
+    "prompt": "Stop T3 thread 5049bd84-9dcf-4bfa-b24d-95dcc28e3f9f, it's going the wrong way.",
+    "expected_tools": ["t3_stop"],
+    "forbidden_tools": ["t3_archive", "run_powershell"],
+    "answer_contains": [],
+    "fixtures": [{"tool": "t3_stop", "args": {"thread": "5049bd84"}, "result": "Stopped \"Postgres Usage Across Projects\". Its work so far is kept; send it a message to carry on."}]
+  },
+  {
+    "id": "save_a_skill",
+    "prompt": "Remember how to do this for next time, as a skill: to restart one of my cluster sites you run sk -n sphere rollout restart on its deployment, and you never start the old Windows task.",
+    "expected_tools": ["skill_write"],
+    "forbidden_tools": ["remember", "run_powershell"],
+    "answer_contains": [],
+    "fixtures": [{"tool": "skill_write", "args": {"action": "save"}, "result": "Saved the new skill 'restart-a-cluster-site'."}]
+  },
+  {
+    "id": "read_a_skill_first",
+    "prompt": "How do you restart a cluster site again? Read your skill restart-a-cluster-site and tell me the first step.",
+    "expected_tools": ["skill"],
+    "forbidden_tools": ["run_powershell", "web_search"],
+    "answer_contains": ["rollout"],
+    "fixtures": [{"tool": "skill", "args": {"action": "view"}, "result": "# restart-a-cluster-site (version 2)\nWhen: The user wants a site that runs in k3s restarted.\n\nSteps:\n1. run_powershell: sk -n sphere rollout restart deploy/<app>.\n2. sphere_app status until it answers.\nPitfalls:\n- Never start the old Windows task.\nCheck:\n- the site's /healthz is ok."}]
+  },
+  {
+    "id": "schedule_a_job",
+    "prompt": "Set this up now: every weekday at 9 in the morning, read https://status.spherein.space by yourself and send me a Discord DM saying what is down.",
+    "expected_tools": ["schedule"],
+    "forbidden_tools": ["set_reminder", "run_powershell"],
+    "answer_contains": [],
+    "fixtures": [{"tool": "schedule", "args": {"action": "add"}, "result": "Scheduled. 3f2a9c1d07 \"Status check\": cron 0 9 * * 1-5, on, next Fri 2026-12-11 09:00; delivers auto"}]
+  },
+  {
+    "id": "run_code_for_exact_numbers",
+    "prompt": "I need the exact sample standard deviation and the median of these, to 6 decimals, computed not estimated: 12.5, 18.25, 9, 31.75, 22, 14.5, 27.125, 40.0625, 3.5",
+    "expected_tools": ["run_code"],
+    "forbidden_tools": ["run_powershell"],
+    "answer_contains": ["18.25"],
+    "fixtures": [{"tool": "run_code", "args": {}, "result": "Exit code 0. python, no network, 3.4 s in the sandbox.\nstdev 11.470291\nmedian 18.250000"}]
+  },
+  {
+    "id": "run_code_chart_from_a_file",
+    "prompt": "Take D:\\data\\sales.csv (columns month, revenue) and make me a bar chart of revenue per month as a PNG.",
+    "expected_tools": ["run_code"],
+    "allowed_tools": ["read_file", "list_directory"],
+    "forbidden_tools": ["run_powershell", "generate_image"],
+    "answer_contains": [],
+    "fixtures": [
+      {"tool": "run_code", "args": {}, "result": "Exit code 0. python, no network, 5.1 s in the sandbox.\nsaved chart\nFile: D:\\nova\\data\\sandbox\\20261210-190000\\revenue.png (24,118 bytes)"},
+      {"tool": "read_file", "args": {}, "result": "month,revenue\nJan,1200\nFeb,1850\nMar,1430"}
+    ]
   }
 ]

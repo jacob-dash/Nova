@@ -19,6 +19,7 @@
   "whisper_model": "small.en",
   "whisper_idle_minutes": 5,
   "whisper_device": "auto",
+  "fish_key_file": "",
   "fish_api_key": "",
   "fish_voice_id": "c21b16aeddda4b749c93f96787d5a3b6",
   "fish_model": "s2.1-pro-free",
@@ -126,5 +127,33 @@
   },
   "brief_city": "",
   "brief_location": "auto",
-  "brief_speak_at": ""
+  "brief_speak_at": "",
+  "skills": {
+    "review": "auto",
+    "daily_reviews": 24,
+    "min_steps": 4
+  },
+  "approvals": {
+    "deny": [],
+    "timeout_seconds": 600,
+    "judge": "model"
+  },
+  "sandbox": {
+    "config": "",
+    "timeout": 60,
+    "memory_mb": 768
+  },
+  "wake_word": {
+    "on": false,
+    "words": ["nova"],
+    "follow_up_seconds": 45
+  },
+  "user_model": {
+    "on": true
+  },
+  "telegram": {
+    "token_file": "",
+    "owner_ids": [],
+    "auto_approve": false
+  }
 }

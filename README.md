@@ -13,7 +13,7 @@ work out what you mean, picks the right tool, and either does it or delegates
 it to Claude Code agents that write and test software for you. Then she tells
 you how it went.
 
-![Nova waving](web/model/nova-fox/wave-preview.gif)
+![Nova waving](web/model/nova-fox/wave-preview.webp)
 
 ## Why Nova
 
@@ -32,6 +32,11 @@ you how it went.
   risky (deleting, buying, sending, system settings) always asks first.
 - **Remembers.** Durable facts about you, searchable conversation history, and
   automatic summaries, all stored locally.
+- **Teaches herself.** After a job that took several steps, a failure or a
+  correction, she writes down how it is done as a skill, reads it the next time,
+  and fixes it when it lets her down. You can read, edit, lock or delete every one.
+- **Works on a schedule.** "Every weekday at 9, check the status page and tell me
+  what needs me." She runs the job by herself and reports aloud or to your phone.
 - **Reaches you anywhere.** A Discord bridge lets you DM her or call her by
   voice from your phone, with the same tools and the same approval rules.
 - **Researches.** Web reading, sourced research workspaces, page watches,
@@ -122,6 +127,9 @@ Optional extras:
 | [How she picks tools](docs/tools.md) | Offered and on-demand tools, families, usage stats, evaluations |
 | [Bot teams](docs/bot-teams.md) | Parallel Claude Code agent teams in T3 Code |
 | [Companion workspace](docs/companion.md) | Notebook, task shelf, routines, quiet mode |
+| [Skills, schedules and approvals](docs/skills.md) | The skills she writes and improves, scheduled jobs, deny and always-allow rules, undo for file writes |
+| [Telegram](docs/telegram.md) | Talk to her from a private chat with your own bot; approvals as buttons |
+| [The sandbox and run_code](docs/sandbox.md) | Programs she writes run in gVisor pods on a Kubernetes cluster, never on the PC: the layers, the limits, what asks first |
 | [Hearing](docs/hearing.md) | Voice enrollment and speaker filtering in calls |
 | [Capability tools](docs/capability-tools.md) | Browser, accessibility, local search, MCP |
 | [Research](docs/research.md) | Research workspace, watches and sourced evidence |

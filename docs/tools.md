@@ -64,6 +64,7 @@ A family is one tool with an `action` (or `game` and `action`) in place of sever
 | `research_jobs` | `start_research`, `research_job` (list, show, cancel, resume), `osint_status` |
 | `briefing` | `daily_briefing`, `briefing_schedule` |
 | `game_bot` (`game`, `action`) | the Minecraft and Hytale module tools, `minecraft_zenith` and the stash |
+| `skills` | `skill` (view, list, search) and `skill_write` (save, delete, approve, restore, history): see [skills.md](skills.md) |
 
 With two selectors the description lists each action as `game=minecraft
 action=stash`. A call that puts both words in one field (`action: "minecraft
@@ -89,6 +90,8 @@ lists a project's threads when given one.
   same-named ones added up.
 - `tail_log`: the end of a log by path or app name, keys masked, with an optional
   filter on the lines' text. It never opens key files.
+- `run_code` (`plugins/sandbox.py`): a Python or bash program she writes, run in the
+  cluster's sandbox and never on the PC. See [sandbox.md](sandbox.md).
 - `find_files`: by part of a name or a pattern. It uses Everything's `es.exe` when
   `"everything_es"` points at it. Otherwise it walks your folders breadth first for
   up to 12 seconds, skipping AppData, `node_modules`, `.git` and the like.

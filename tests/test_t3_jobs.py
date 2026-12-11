@@ -8,7 +8,7 @@ from unittest.mock import AsyncMock, patch
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
-from app import t3, t3_jobs, toolkit
+from app import t3, t3_jobs, t3_live, toolkit
 
 NOW = 1_800_000_000.0
 
@@ -139,6 +139,49 @@ class RouteTests(unittest.TestCase):
             self.assertEqual(shown.await_count, 1)
         with patch.object(t3, "thread_detail", AsyncMock(side_effect=RuntimeError("no such thread"))):
             self.assertEqual(self.client.get("/api/t3/jobs/gone").status_code, 502)
+
+    def test_a_waiting_thread_carries_what_it_asks(self):
+        detail = {"thread": {"threadId": "a", "title": "t", "status": "running", "pendingRequestCount": 1}, "messages": []}
+        asks = {"thread": "a", "ref": "abc123", "kind": "approval", "request_kind": "command", "prompt": "npm test",
+                "reason": "", "options": [], "questions": [], "user_only": False, "request_id": "secret-internal-id"}
+        with patch.object(t3, "thread_detail", AsyncMock(return_value=detail)), \
+                patch.object(t3_live, "waiting_for", AsyncMock(return_value=asks)):
+            body = self.client.get("/api/t3/jobs/a").json()
+        self.assertEqual((body["request"]["ref"], body["request"]["prompt"]), ("abc123", "npm test"))
+        self.assertNotIn("request_id", body["request"])
+        with patch.object(t3, "thread_detail", AsyncMock(return_value=detail)), \
+                patch.object(t3_live, "waiting_for", AsyncMock(side_effect=OSError("socket closed"))):
+            body = self.client.get("/api/t3/jobs/a").json()
+        self.assertNotIn("request", body)
+        self.assertIn("socket closed", body["request_error"])
+
+    def test_actions(self):
+        with patch.object(t3_live, "respond", AsyncMock(return_value="Approved.")) as respond:
+            answer = self.client.post("/api/t3/jobs/a/respond", json={"decision": "approve", "ref": "abc123"})
+            self.assertEqual(answer.json(), {"ok": True, "message": "Approved."})
+            respond.assert_awaited_once_with("a", decision="approve", answer=None, ref="abc123", feedback="")
+        with patch.object(t3_live, "respond", AsyncMock(side_effect=t3_live.Refused("moved on"))):
+            answer = self.client.post("/api/t3/jobs/a/respond", json={"decision": "approve"})
+            self.assertEqual((answer.status_code, answer.json()["error"]), (409, "moved on"))
+        with patch.object(t3, "send_to_thread", AsyncMock(return_value="Sent.")) as send:
+            self.assertEqual(self.client.post("/api/t3/jobs/a/send", json={"message": " "}).status_code, 400)
+            self.assertTrue(self.client.post("/api/t3/jobs/a/send", json={"message": "add tests"}).json()["ok"])
+            send.assert_awaited_once_with("a", "add tests")
+        with patch.object(t3_live, "stop", AsyncMock(return_value="Stopped.")):
+            self.assertEqual(self.client.post("/api/t3/jobs/a/stop").json()["message"], "Stopped.")
+        with patch.object(t3, "send_to_thread", AsyncMock(side_effect=ValueError("'--x' is not a T3 Code thread id."))):
+            self.assertEqual(self.client.post("/api/t3/jobs/--x/send", json={"message": "hi"}).status_code, 409)
+
+    def test_new_job(self):
+        ctx = SimpleNamespace(cfg={"t3_provider": "claude"}, data_dir=None)
+        with patch.object(toolkit, "ctx", ctx, create=True), \
+                patch.object(t3, "start_thread", AsyncMock(return_value="Started a thread.")) as start:
+            self.assertEqual(self.client.post("/api/t3/jobs/new", json={"project": "Flights"}).status_code, 400)
+            body = self.client.post("/api/t3/jobs/new", json={"project": "Flights", "message": "fix the stays tab"}).json()
+        self.assertEqual(body["message"], "Started a thread.")
+        start.assert_awaited_once_with("Flights", "fix the stays tab", ctx.cfg, "")
+        with patch.object(t3, "projects", return_value=[{"title": "Flights", "path": "x"}, {"title": "", "path": "y"}]):
+            self.assertEqual(self.client.get("/api/t3/projects").json(), {"projects": ["Flights"]})
 
 
 if __name__ == "__main__":

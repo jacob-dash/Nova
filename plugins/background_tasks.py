@@ -123,7 +123,7 @@ async def task_worker(ctx):
     seen, owed, looked = None, True, 0.0
     try:
         while True:
-            stamp = _stamp(db.path)
+            stamp = db.stamp()
             if not owed and stamp == seen and time.monotonic() - looked < FULL_LOOK_SECONDS:
                 await asyncio.sleep(2)
                 continue

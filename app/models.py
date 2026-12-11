@@ -22,6 +22,8 @@ import os
 from pathlib import Path
 from urllib.parse import urlsplit
 
+from .sphere_kit import write_json
+
 ROOT = Path(__file__).resolve().parent.parent
 FILE = ROOT / "data" / "models.json"
 KEY_DIR = Path(os.environ.get("LOCALAPPDATA", Path.home())) / "waifu"
@@ -268,7 +270,7 @@ def save(cfg, body):
         if role in keys:
             _write_key(Path(chosen[role].get("key_file") or KEY_DIR / f"{role}-model.key"), keys[role])
     FILE.parent.mkdir(exist_ok=True)
-    FILE.write_text(json.dumps(chosen, indent=2), encoding="utf-8")
+    write_json(FILE, chosen, pretty=True)
     _apply(cfg, chosen)
 
 

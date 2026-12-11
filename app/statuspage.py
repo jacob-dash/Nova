@@ -18,20 +18,25 @@ Wall, the watchlist, news categories). A field added to the snapshot later is
 private until it is named here. Free text from the apps themselves (a degraded
 NewsMap's problems) is replaced by a fixed phrase, since it may quote paths.
 
-Only public services are listed: the ones a visitor can reach (PUBLIC below),
-shown under the name and icon of their own site and gathered into GROUPS, so one
+Only public services are listed: the ones a visitor can reach ("public" in the
+service registry, see layout), shown under the name and icon of their own site and
+gathered into groups, so one
 row says "Media: Manga down" instead of four rows of near-identical lines.
 Local-only apps (the walls, the game link, the thread tracker) and private
 plumbing (VPN, vault) are left out, together with their health history. A
 service in config.json's "services" can be added or removed with "public":
 true / false; one in no group gets a row of its own. Nova's token and call
 counts and everything about automatic repair stay off this page; the signed-in
-dashboards (her own ports) still show all of it.
+dashboards (her own ports) still show all of it. A visitor who is not signed in
+at the gateway sees fewer still: only the sites anyone can open (mode "public" or
+"sso"); the owner, signed in (the gateway's v2 assertion on the status host), and
+her own ports on this PC see every public service.
 
 The Resources panel (CPU and memory per group over 24 h) comes from the sphere-metrics
 sampler on this PC (Infrastructure/sphere-metrics, metrics_url): its 5-minute rows are
-summed per group here, so only group totals and the whole PC's CPU and memory go out.
-No process names, ids or private services (vpn, vault, tunnel, bridge, ...).
+summed per group here, so only group totals go out, and to the owner the whole PC's CPU
+and memory. No process names, ids or private services (vpn, vault, tunnel, bridge, ...).
+A site's icon (/status/icons/<id>) is likewise sent only to someone shown that site.
 
 config.json: status_hostname (blank: all of this is off), status_port (8779),
 metrics_url (http://127.0.0.1:8890).
@@ -45,10 +50,11 @@ import re
 import socket
 import time
 import urllib.request
+from typing import NamedTuple
 
 from starlette.responses import FileResponse, Response
 
-from . import dashboard
+from . import dashboard, registry
 
 # The public page is its own (web/status/); Nova's signed-in dashboard keeps dashboard.*.
 PAGE = "status/index.html"
@@ -75,6 +81,9 @@ for _icon in sorted((dashboard.ROOT / "web" / "status" / "icons").glob("*")):
     if _icon.suffix in ICON_TYPES and re.fullmatch(r"[a-z][a-z0-9_-]*", _icon.stem):
         PAGES[f"/status/icons/{_icon.name}"] = (f"status/icons/{_icon.name}", ICON_TYPES[_icon.suffix])
 ICONS = {path.rsplit("/", 1)[1].rsplit(".", 1)[0]: path.lstrip("/") for path in PAGES if path.startswith("/status/icons/")}
+# An icon's file name is its service id, so it is sent only to someone who is shown that service
+# (see answer): /status/icons/<id>.svg must not say which private sites exist.
+ICON_IDS = {"/" + path: ident for ident, path in ICONS.items()}
 API = "/api/dashboard"
 LOCAL_API = "/status/api"   # what the page asks for; API stays for pages loaded before it
 RESOURCES = "/status/api/resources"
@@ -83,24 +92,69 @@ RESOURCES_TTL = 60          # the sampler writes a 1-minute row; asking more oft
 TOP_KEYS = ("time", "interval", "bucket_seconds", "window_seconds")
 APP_KEYS = ("id", "status", "latency_ms")
 METRIC_KEYS = ("events", "events_24h", "queued", "http")
-# Services a visitor reaches: the sites with a public https address of their own, plus
-# what they stand on (the sign-in gateway in front of all of them, the party chat relay
-# the game clients use). Anything else is private unless config.json marks it "public": true.
-PUBLIC = frozenset({"newsmap", "nova", "flights", "anime", "zenith", "music", "manga", "west", "homepage",
-                    "auth", "orbi", "partychat"})
-# What the page calls them: the site's own name, not the registry's.
-NAMES = {"homepage": "Homepage", "auth": "Sign-in", "newsmap": "NewsMap", "nova": "Nova", "flights": "Flights",
-         "west": "West", "anime": "Anime", "manga": "Manga", "music": "Music", "zenith": "Noosphere",
-         "orbi": "Orbi", "partychat": "Party chat"}
-# One row each; a group is as well as its worst member. (id, name, members in order)
-GROUPS = (
-    ("home", "spherein.space", ("homepage", "auth")),
-    ("newsmap", "NewsMap", ("newsmap",)),
-    ("nova", "Nova", ("nova",)),
-    ("flights", "Flights", ("flights",)),
-    ("media", "Media", ("west", "anime", "manga", "music")),
-    ("games", "Games", ("zenith", "orbi", "partychat")),
-)
+# Which services are shown, under what name and in which row, comes from the service registry
+# (app/registry.py): the gateway's sphere.config.json for the sites ("public": true, "statusGroup",
+# "statusOrder", "statusName"; the site's "mode" says who can open it), config.json's "services" for
+# the rest (the sign-in gateway itself: public, status_group, status_order, status_name, mode) and to
+# override a site. Public: the sites with a public https address of their own, plus what they stand
+# on (the sign-in gateway in front of all of them, the party chat relay the game clients use).
+# What a signed-out visitor of status.spherein.space is shown: only the public services anyone can
+# open without signing in (mode "public" or "sso": the homepage, the sign-in portal, NewsMap, the
+# party chat relay). The rest is for the owner, signed in at the gateway (the X-Sphere-Auth assertion
+# on the status host, see owner()), and for her own ports on this PC (audit 2026-12-09, finding 24).
+OPEN_MODES = ("public", "sso")
+# The rows, in page order, and their titles. A group named by a service but not here comes after,
+# titled with its id. A group is as well as its worst member.
+GROUP_NAMES = (("home", "spherein.space"), ("newsmap", "NewsMap"), ("nova", "Nova"), ("flights", "Flights"),
+               ("media", "Media"), ("games", "Games"), ("relays", "Relays"))
+# Each row's colour in the charts. Sent with the groups a visitor is shown, not listed in status.js,
+# so the page's files name no group a signed-out visitor cannot see.
+GROUP_COLORS = {"home": "#c26b3d", "newsmap": "#3987e5", "nova": "#199e70", "flights": "#2aa7d6",
+                "media": "#d9518f", "games": "#a66bd6", "relays": "#7280e0"}
+
+
+class Layout(NamedTuple):
+    public: frozenset      # ids shown to the owner and on her own ports
+    signed_out: frozenset  # ids shown to everyone
+    names: dict            # id -> what the page calls it (the site's own name, not the registry's)
+    groups: tuple          # ((id, name, (members in order)), ...)
+
+
+def layout(cfg):
+    """The page's services, names and rows, from the registry (sphere.config.json + config.json's services)."""
+    entries = [e for e in registry.merged(cfg if isinstance(cfg, dict) else {}) if isinstance(e.get("id"), str)]
+    public = frozenset(e["id"] for e in entries if e.get("public") is True)
+    signed_out = frozenset(e["id"] for e in entries if e["id"] in public and e.get("mode") in OPEN_MODES)
+    names = {e["id"]: str(e["status_name"])[:40] for e in entries if e.get("status_name")}
+    titles, members = dict(GROUP_NAMES), {}
+    for n, e in enumerate(entries):
+        group = e.get("status_group")
+        if isinstance(group, str) and group:
+            rank = e.get("status_order")
+            rank = rank if isinstance(rank, (int, float)) and not isinstance(rank, bool) else math.inf
+            members.setdefault(group, []).append((rank, n, e["id"]))
+    known = [g for g, _ in GROUP_NAMES]
+    order = sorted(members, key=lambda g: known.index(g) if g in known else len(known))
+    return Layout(public, signed_out, names,
+                  tuple((g, titles.get(g, g), tuple(m[2] for m in sorted(members[g]))) for g in order))
+
+
+_live = [None, None]   # [what it was made from, Layout]
+
+
+def live_layout():
+    """layout() of Nova's own config.json, made again when it or sphere.config.json changes."""
+    path = dashboard.ROOT / "config.json"
+    stamp = (dashboard._mtime(path), registry.mtime())
+    if _live[0] != stamp or _live[1] is None:
+        try:
+            cfg = json.loads(path.read_text(encoding="utf-8-sig"))
+        except (OSError, ValueError):
+            cfg = {}
+        _live[:] = [stamp, layout(cfg)]
+    return _live[1]
+
+
 STATUSES = ("up", "degraded", "down", "unknown")
 # The checks' own wording (app/dashboard.py); anything else becomes PROBLEM.
 DETAILS = ("Healthy", "Responding", "No response", "Port open", "Reports it is not ok", "Connected",
@@ -162,7 +216,7 @@ def _detail(text):
     return text if text in DETAILS or re.fullmatch(r"HTTP \d{3}|Reconnecting \(\d{1,3} min\)", text) else PROBLEM if text else None
 
 
-def _series(series, public=PUBLIC):
+def _series(series, public):
     """Each public service's 5-minute buckets: rows of numbers, nothing else."""
     out = {}
     for ident, rows in (series.items() if isinstance(series, dict) else ()):
@@ -172,10 +226,10 @@ def _series(series, public=PUBLIC):
     return out
 
 
-def groups(ids):
-    """GROUPS cut down to the services listed, then one group per service in none: [{id, name, members}]."""
+def groups(ids, lay=None):
+    """The layout's groups cut down to the services listed, then one group per service in none: [{id, name, members}]."""
     out, placed = [], set()
-    for ident, name, members in GROUPS:
+    for ident, name, members in (lay or live_layout()).groups:
         here = [m for m in members if m in ids]
         placed.update(here)
         if here:
@@ -184,8 +238,11 @@ def groups(ids):
     return out
 
 
-def clean(snapshot, public=PUBLIC):
-    """What the public page draws, rebuilt from an allowlist; the original is left alone."""
+def clean(snapshot, public=None, lay=None):
+    """What the public page draws, rebuilt from an allowlist; the original is left alone.
+    public: the ids to show (default: every public one of the layout)."""
+    lay = lay or live_layout()
+    public = lay.public if public is None else public
     out = _pick(snapshot, TOP_KEYS)
     apps = []
     for app in snapshot.get("apps") or []:
@@ -195,7 +252,7 @@ def clean(snapshot, public=PUBLIC):
         if ident not in public:
             continue
         row = _pick(app, APP_KEYS)
-        row["name"] = NAMES.get(ident) or _value(str(app.get("name") or ident))
+        row["name"] = lay.names.get(ident) or _value(str(app.get("name") or ident))
         if ident in ICONS:
             row["icon"] = ICONS[ident]
         if row.get("status") not in STATUSES:
@@ -204,8 +261,9 @@ def clean(snapshot, public=PUBLIC):
         row["metrics"] = _pick(app.get("metrics"), METRIC_KEYS)
         apps.append(row)
     out["apps"] = apps
-    out["groups"] = [dict(g, name=g["name"] or next(a["name"] for a in apps if a["id"] == g["id"]))
-                     for g in groups([a["id"] for a in apps])]
+    out["groups"] = [dict(g, name=g["name"] or next(a["name"] for a in apps if a["id"] == g["id"]),
+                          **({"color": GROUP_COLORS[g["id"]]} if g["id"] in GROUP_COLORS else {}))
+                     for g in groups([a["id"] for a in apps], lay)]
     out["series"] = _series(snapshot.get("series"), public)
     return out
 
@@ -215,36 +273,51 @@ def _numbers(row, n):
         isinstance(x, (int, float)) and not isinstance(x, bool) and math.isfinite(x) for x in row[:n])
 
 
-def clean_resources(data, public=PUBLIC):
+# A service served from k3s has no Windows process any more: the sampler records it as
+# "k8s:sphere/<pod base name>" (a StatefulSet's pods as "<name>-0", "<name>-1", ...). Pod names that
+# are not the service id; every other service's pods carry its id.
+POD_NAMES = {"auth": "gateway"}
+
+
+def _member_rows(series, ident):
+    """All rows of one service: its Windows process tree plus its pods in the cluster."""
+    pod = re.compile(r"k8s:sphere/" + re.escape(POD_NAMES.get(ident, ident)) + r"(-\d+)?")
+    keys = [ident] + sorted(k for k in series if isinstance(k, str) and pod.fullmatch(k))
+    return [row for k in keys for row in (series.get(k) or []) if isinstance(series.get(k), list)]
+
+
+def clean_resources(data, public=None, lay=None, full=True):
     """The sampler's /api/history cut down to what the Resources panel draws: per public group,
-    [time, CPU % of the PC, private MB] summed over its members; the whole PC as [time, CPU %, used MB]."""
+    [time, CPU % of the PC, private MB] summed over its members; the whole PC as [time, CPU %, used MB].
+    full: the owner's view. Only that one carries the whole PC ("pc"): how busy this PC is and how
+    much memory it has is not for a signed-out visitor."""
+    lay = lay or live_layout()
+    public = lay.public if public is None else public
     data = data if isinstance(data, dict) else {}
     series = data.get("series") if isinstance(data.get("series"), dict) else {}
     out = []
-    for g in groups(sorted(i for i in public if i in series)):
+    for g in groups(sorted(i for i in public if _member_rows(series, i)), lay):
         bins = {}
         for member in g["members"]:
-            for row in series.get(member) or []:
+            for row in _member_rows(series, member):
                 if _numbers(row, 4):
                     b = bins.setdefault(int(row[0]), [0.0, 0.0])
                     b[0] += row[1]
                     b[1] += row[3]
-        out.append({"id": g["id"], "name": g["name"] or NAMES.get(g["id"], g["id"]),
+        out.append({"id": g["id"], "name": g["name"] or lay.names.get(g["id"], g["id"]),
                     "rows": [[t, round(c, 3), round(m, 1)] for t, (c, m) in sorted(bins.items())]})
-    pc = [row for row in series.get("_pc") or [] if _numbers(row, 5)]
-    return {"time": _value(data.get("time")), "step": _value(data.get("step")), "window_seconds": 86400,
-            "groups": out, "pc": {"rows": [[int(r[0]), round(r[1], 2), round(r[3])] for r in pc],
-                                  "total_mb": round(pc[-1][4]) if pc else None}}
+    answer = {"time": _value(data.get("time")), "step": _value(data.get("step")), "window_seconds": 86400,
+              "groups": out}
+    if full:
+        pc = [row for row in series.get("_pc") or [] if _numbers(row, 5)]
+        answer["pc"] = {"rows": [[int(r[0]), round(r[1], 2), round(r[3])] for r in pc],
+                        "total_mb": round(pc[-1][4]) if pc else None}
+    return answer
 
 
 def public_ids(cfg):
-    """PUBLIC, adjusted by "public": true / false on entries of config.json's services."""
-    ids = set(PUBLIC)
-    services = cfg.get("services")
-    for entry in services if isinstance(services, list) else []:
-        if isinstance(entry, dict) and isinstance(entry.get("public"), bool):
-            (ids.add if entry["public"] else ids.discard)(str(entry.get("id") or ""))
-    return frozenset(ids)
+    """The public services of the registry made from this config (see layout)."""
+    return layout(cfg).public
 
 
 class StatusPort:
@@ -255,12 +328,17 @@ class StatusPort:
         except (TypeError, ValueError):
             self.port = 8779
         self.snapshot = snapshot or dashboard.snapshot
-        self.public = public_ids(cfg)
+        self.layout = layout(cfg)
+        self.public = self.layout.public
+        self.signed_out = self.layout.signed_out
+        ids = cfg.get("github_user_ids") or []
+        self.owners = {int(i) for i in (ids if isinstance(ids, list) else [ids]) if str(i).strip().isdigit()}
         self.listening = False   # set once the port is really open (see server.main)
-        self._body = None        # [sample time, JSON text, its gzip or None], see answer()
+        self._body = {}          # per view ("full", "open"): [sample time, JSON text, its gzip or None]
         self.metrics_url = str(cfg.get("metrics_url") or "http://127.0.0.1:8890").rstrip("/")
-        self._resources = None   # [monotonic time, JSON bytes or None, gzip or None]
+        self._resources = {}     # per view: [monotonic time, JSON bytes or None, gzip or None]
         self._resources_lock = asyncio.Lock()
+        self._history = None     # [monotonic time, the sampler's answer or None], shared by both views
 
     @property
     def enabled(self):
@@ -291,15 +369,34 @@ class StatusPort:
         print(f"App Monitor on the internet: {self.origin} (port {self.port}, read-only, public)")
         return door
 
-    def wrap(self, app):
-        """The app as served: requests on the status port never reach it."""
+    def wrap(self, app, local_ok=None):
+        """The app as served: requests on the status port never reach it. local_ok(scope) says
+        whether a /status request on her other ports passes their Host check (server._status_host_ok);
+        one that does not is left to the app, which refuses it as it refuses any foreign Host."""
         async def asgi(scope, receive, send):
             if scope["type"] in ("http", "websocket") and self.remote(scope):
                 return await self.answer(scope, receive, send)
-            if scope["type"] == "http" and self.local(scope.get("path") or ""):
+            if (scope["type"] == "http" and self.local(scope.get("path") or "")
+                    and (local_ok is None or local_ok(scope))):
                 return await self.answer(scope, receive, send, local=True)
             return await app(scope, receive, send)
         return asgi
+
+    def owner(self, scope):
+        """Whether the gateway vouches for the owner on the status host: a v2 assertion naming
+        status_hostname (not the Host header), no guest, sub in github_user_ids. Visitors cannot
+        send one of their own: the gateway strips it. While the gateway serves this host in
+        "public" mode it adds none, and everyone gets the signed-out list."""
+        token = dict(scope.get("headers") or []).get(b"x-sphere-auth", b"").decode("latin-1")
+        if not token.startswith("v2.") or not self.hostname or not self.owners:
+            return False
+        try:
+            from . import sphere_auth
+            who = sphere_auth.identity(token, None, guests=False, expect_host=self.hostname)
+        except Exception:
+            return False
+        sub = str(who.get("sub") or "") if who else ""
+        return sub.isdigit() and int(sub) in self.owners
 
     @staticmethod
     def local(path):
@@ -311,19 +408,30 @@ class StatusPort:
         with urllib.request.urlopen(f"{self.metrics_url}/api/history?since=24h&step=5m", timeout=4) as r:
             return json.loads(r.read())
 
-    async def resources(self):
+    async def resources(self, full=True):
         """(JSON bytes, gzip bytes or None), or (None, None) when the sampler cannot be reached.
-        One fetch per RESOURCES_TTL however many pages are open; a failure is also kept for that long."""
+        One fetch per RESOURCES_TTL however many pages are open; a failure is also kept for that long.
+        full: every public group (the owner, her own ports); else the signed-out groups only."""
+        view, ids = ("full", self.public) if full else ("open", self.signed_out)
         async with self._resources_lock:
-            kept = self._resources
+            kept = self._resources.get(view)
             if kept is None or time.monotonic() - kept[0] >= RESOURCES_TTL:
+                history = self._history
+                if history is None or time.monotonic() - history[0] >= RESOURCES_TTL:
+                    try:
+                        data = await asyncio.to_thread(self._fetch_resources)
+                    except Exception:
+                        data = None
+                    history = self._history = [time.monotonic(), data]
                 try:
-                    data = await asyncio.to_thread(self._fetch_resources)
-                    raw = json.dumps(clean_resources(data, self.public), separators=(",", ":")).encode("utf-8")
-                    kept = [time.monotonic(), raw, gzip.compress(raw, 5) if len(raw) > 1024 else None]
+                    if history[1] is None:
+                        raise ValueError("no history")
+                    raw = json.dumps(clean_resources(history[1], ids, self.layout, full=full),
+                                     separators=(",", ":")).encode("utf-8")
+                    kept = [history[0], raw, gzip.compress(raw, 5) if len(raw) > 1024 else None]
                 except Exception:
-                    kept = [time.monotonic(), None, None]
-                self._resources = kept
+                    kept = [history[0], None, None]
+                self._resources[view] = kept
             return kept[1], kept[2]
 
     async def answer(self, scope, receive, send, local=False):
@@ -341,6 +449,10 @@ class StatusPort:
             response = Response("Read-only", status_code=405, headers={**headers, "Allow": "GET, HEAD"})
         elif path in PAGES and PAGES[path][0] == PAGE:
             response = Response(page(), media_type=PAGES[path][1], headers=headers)
+        elif path in ICON_IDS and ICON_IDS[path] not in (
+                self.public if local or self.owner(scope) else self.signed_out):
+            # The icon of a service this visitor is not shown: as if there were no such file.
+            response = Response("Not found", status_code=404, headers=headers)
         elif path in PAGES:
             name, kind = PAGES[path]
             response = FileResponse(dashboard.ROOT / "web" / name, media_type=kind, headers=headers)
@@ -356,7 +468,7 @@ class StatusPort:
                 if tag in [part.strip().removeprefix("W/") for part in asked.split(",")]:
                     response = Response(status_code=304, headers={**headers, "ETag": tag})
         elif path == RESOURCES:
-            body, packed = await self.resources()
+            body, packed = await self.resources(full=local or self.owner(scope))
             if body is None:
                 response = Response('{"error":"unavailable"}', status_code=503, media_type="application/json", headers=headers)
             else:
@@ -367,6 +479,9 @@ class StatusPort:
                     extra["Content-Encoding"] = "gzip"
                 response = Response(body, media_type="application/json", headers={**headers, **extra})
         elif path in (API, LOCAL_API):
+            # Signed out on status.spherein.space: the open sites only (layout.signed_out). The owner signed
+            # in there, and her own ports on this PC, get every public service.
+            view, ids = ("full", self.public) if local or self.owner(scope) else ("open", self.signed_out)
             try:
                 snap = await self.snapshot()
                 extra = {"Cache-Control": "no-store", "Vary": "Accept-Encoding"}
@@ -375,10 +490,11 @@ class StatusPort:
                 # monitor takes a new sample only every 15 s, so the text (and its packed form) is
                 # kept per sample and reused by every ask until the next one.
                 stamp = snap.get("time")
-                kept = self._body if stamp is not None and self._body and self._body[0] == stamp else None
+                kept = self._body.get(view)
+                kept = kept if stamp is not None and kept and kept[0] == stamp else None
                 if kept is None:
-                    raw = json.dumps(clean(snap, self.public), separators=(",", ":")).encode("utf-8")
-                    kept = self._body = [snap.get("time"), raw, None]
+                    raw = json.dumps(clean(snap, ids, self.layout), separators=(",", ":")).encode("utf-8")
+                    kept = self._body[view] = [snap.get("time"), raw, None]
                 body = kept[1]
                 accepts = dict(scope.get("headers") or []).get(b"accept-encoding", b"").decode("latin-1").lower()
                 if "gzip" in [part.split(";")[0].strip() for part in accepts.split(",")] and len(body) > 1024:

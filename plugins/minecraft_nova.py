@@ -352,9 +352,12 @@ async def _build(kit, name):
         stdin=asyncio.subprocess.DEVNULL)
     try:
         out, _ = await asyncio.wait_for(proc.communicate(), BUILD_SECONDS)
-    except asyncio.TimeoutError:
-        with suppress(ProcessLookupError):
-            proc.kill()
+    except (asyncio.TimeoutError, asyncio.CancelledError) as stopped:
+        # cmd.exe alone would leave gradle and its java running.
+        from app.proc import kill_tree
+        await asyncio.shield(asyncio.to_thread(kill_tree, proc))
+        if isinstance(stopped, asyncio.CancelledError):
+            raise
         return False, f"The build took longer than {BUILD_SECONDS} seconds and was stopped."
     return proc.returncode == 0, out.decode("utf-8", "replace")
 

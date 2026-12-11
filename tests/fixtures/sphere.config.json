@@ -1,0 +1,33 @@
+{
+  "domain": "example.com",
+  "authHost": "auth.example.com",
+  "sites": [
+    {"host": "example.com", "name": "Home", "upstream": "http://127.0.0.1:8710", "mode": "public",
+      "id": "homepage", "health": "/", "task": "SphereinSite", "statusGroup": "home", "statusOrder": 1, "statusName": "Homepage", "public": true},
+    {"host": "www.example.com", "name": "Home (www)", "upstream": "http://127.0.0.1:8710", "mode": "public", "hidden": true},
+    {"host": "nova.example.com", "name": "Nova", "upstream": "http://127.0.0.1:8778", "mode": "enforce",
+      "statusGroup": "nova", "statusName": "Nova", "public": true},
+    {"host": "news.example.com", "name": "News", "upstream": "http://localhost:3000", "mode": "sso",
+      "id": "newsmap", "statusGroup": "newsmap", "statusName": "NewsMap", "public": true},
+    {"host": "vault.example.com", "name": "Vault", "upstream": "http://localhost:3000", "mode": "enforce"},
+    {"host": "anime.example.com", "name": "Anime", "upstream": "http://localhost:8796", "mode": "enforce",
+      "health": "/healthz", "statusGroup": "media", "statusOrder": 2, "statusName": "Anime", "public": true},
+    {"host": "flights.example.com", "name": "Flights", "upstream": "http://127.0.0.1:8840", "mode": "enforce",
+      "health": "/api/health", "task": "Flights", "statusGroup": "flights", "statusName": "Flights", "public": true},
+    {"host": "noo.example.com", "name": "Noosphere", "upstream": "http://localhost:8080", "mode": "enforce",
+      "id": "zenith", "health": "/login", "task": "SphereNoo", "statusGroup": "games", "statusOrder": 1, "statusName": "Noosphere", "public": true},
+    {"host": "orbi.example.com", "name": "Orbi", "upstream": "http://127.0.0.1:8881", "mode": "enforce",
+      "health": "/healthz", "task": "Orbi", "statusGroup": "games", "statusOrder": 2, "statusName": "Orbi", "public": true},
+    {"host": "vpn.example.com", "name": "VPN", "upstream": "http://127.0.0.1:8850", "mode": "enforce",
+      "health": "/healthz", "task": "SphereVPN"},
+    {"host": "music.example.com", "name": "Music", "upstream": "http://127.0.0.1:8860", "mode": "enforce",
+      "health": "/healthz", "task": "SphereMusic", "statusGroup": "media", "statusOrder": 4, "statusName": "Music", "public": true},
+    {"host": "manga.example.com", "name": "Manga", "upstream": "http://127.0.0.1:8799", "mode": "enforce",
+      "health": "/healthz", "task": "SphereManga", "statusGroup": "media", "statusOrder": 3, "statusName": "Manga", "public": true},
+    {"host": "west.example.com", "name": "West", "upstream": "http://127.0.0.1:8870", "mode": "enforce",
+      "health": "/healthz", "task": "SphereWest", "statusGroup": "media", "statusOrder": 1, "statusName": "West", "public": true},
+    {"host": "status.example.com", "name": "Status", "upstream": "http://127.0.0.1:8779", "mode": "sso"},
+    {"host": "chat.example.com", "name": "Party chat", "upstream": "http://localhost:8090", "mode": "public", "hidden": true,
+      "id": "partychat", "health": "/healthz", "task": "SphereChat", "statusGroup": "games", "statusOrder": 3, "statusName": "Party chat", "public": true}
+  ]
+}

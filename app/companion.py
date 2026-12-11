@@ -1,66 +1,56 @@
 """Persistent companion workspace. No model calls or actions happen on reads."""
 import ctypes
-import json
-import sqlite3
 import time
 import uuid
-from contextlib import contextmanager
 from pathlib import Path
+from .db import DocStore, database
 
 
 class Companion:
-    def __init__(self, data_dir):
-        self.path = Path(data_dir) / 'companion.db'
-        self.path.parent.mkdir(parents=True, exist_ok=True)
-        with self.connect() as db:
-            db.executescript('''
-                CREATE TABLE IF NOT EXISTS items(kind TEXT, id TEXT, updated REAL, body TEXT,
-                                                 PRIMARY KEY(kind,id));
-                CREATE TABLE IF NOT EXISTS settings(key TEXT PRIMARY KEY, value TEXT);
-            ''')
+    """Kept in PostgreSQL (docs table: store "companion.<kind>", settings in "companion.settings"),
+    read from RAM (app/db.py)."""
 
-    @contextmanager
-    def connect(self):
-        db = sqlite3.connect(self.path, timeout=30)
-        try:
-            with db:
-                yield db
-        finally:
-            db.close()
+    def __init__(self, data_dir):
+        self.data_dir = Path(data_dir)
+        self.db = database(self.data_dir)
+
+    def _kind(self, kind):
+        return DocStore(self.data_dir, f'companion.{kind}')
+
+    def stamp(self):
+        """Changes whenever an item or setting changes (what the worker polls)."""
+        with self.db.lock:
+            return (self.db.ready, sum(v for k, v in self.db.versions.items() if k.startswith('companion.')))
 
     def put(self, kind, item):
         item = dict(item, id=item.get('id') or uuid.uuid4().hex, updated=time.time())
-        with self.connect() as db:
-            db.execute('INSERT OR REPLACE INTO items VALUES(?,?,?,?)',
-                       (kind, item['id'], item['updated'], json.dumps(item)))
+        self._kind(kind).put(item['id'], item, item['updated'])
         return item
 
     def get(self, kind, key):
-        with self.connect() as db:
-            row = db.execute('SELECT body FROM items WHERE kind=? AND id=?', (kind, key)).fetchone()
-        if row is None:
+        item = self._kind(kind).get(key)
+        if item is None:
             raise ValueError('Item not found')
-        return json.loads(row[0])
+        return item
 
     def list(self, kind, limit=100):
-        with self.connect() as db:
-            return [json.loads(r[0]) for r in db.execute(
-                'SELECT body FROM items WHERE kind=? ORDER BY updated DESC LIMIT ?', (kind, limit))]
+        return [body for _, body in self._kind(kind).all(limit)]
 
     def delete(self, kind, key):
-        with self.connect() as db:
-            return db.execute('DELETE FROM items WHERE kind=? AND id=?', (kind, key)).rowcount > 0
+        return self._kind(kind).delete(key)
 
     def setting(self, key, default=None):
-        with self.connect() as db:
-            row = db.execute('SELECT value FROM settings WHERE key=?', (key,)).fetchone()
-        return json.loads(row[0]) if row else default
+        value = DocStore(self.data_dir, 'companion.settings').get(key)
+        return default if value is None else value
 
     def set_setting(self, key, value):
-        with self.connect() as db:
-            db.execute('INSERT OR REPLACE INTO settings VALUES(?,?)', (key, json.dumps(value)))
+        DocStore(self.data_dir, 'companion.settings').put(key, value)
 
     def recover(self):
+        """Activities left running by the last Nova: once her records are loaded."""
+        self.db.when_ready(self._recover)
+
+    def _recover(self):
         for item in self.list('activity', 500):
             if item['state'] in {'running', 'waiting'}:
                 self.put('activity', dict(item, state='interrupted', result='Nova restarted before this finished.'))

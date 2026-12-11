@@ -12,7 +12,9 @@ confirmed: the destination, the landing day and the day of the flight home.
 
 The page with both searches is the Stays tab of the Flights site ("flights_page"
 in config.json, plus #stays). "flights_url" is shared with plugins/flights.py."""
+import os
 from datetime import date, datetime
+from pathlib import Path
 from urllib.parse import urlsplit
 
 import httpx
@@ -67,11 +69,24 @@ def _hour(value, name):
     return hour
 
 
+def _headers(ctx) -> dict:
+    """Flights' admin token (flights_key_file, shared with plugins/flights.py): since Flights moved into the k3s
+    cluster (2026-12-09) a loopback request is no longer "this PC" there. Sent only to the loopback address (_base)."""
+    key_file = str((ctx.cfg or {}).get("flights_key_file") or "").strip()
+    if not key_file:
+        return {}
+    try:
+        token = Path(os.path.expandvars(os.path.expanduser(key_file))).read_text(encoding="utf-8-sig").strip()
+    except OSError:
+        return {}
+    return {"x-admin-token": token} if token else {}
+
+
 async def _trip(ctx):
     """The cheapest confirmed round trip from Flights: (destination code, landing, flight home), or None."""
     try:
         async with httpx.AsyncClient(timeout=15) as client:
-            reply = await client.get(_base(ctx) + "/api/summary")
+            reply = await client.get(_base(ctx) + "/api/summary", headers=_headers(ctx))
             reply.raise_for_status()
             summary = reply.json()
     except (httpx.HTTPError, ValueError, SetupError):
@@ -89,7 +104,8 @@ async def _trip(ctx):
 async def _ask(ctx, path, params):
     """(status, body) from Flights. Car searches start a browser, so the wait is long."""
     async with httpx.AsyncClient(timeout=110) as client:
-        reply = await client.get(_base(ctx) + path, params={k: v for k, v in params.items() if v not in (None, "")})
+        reply = await client.get(_base(ctx) + path, params={k: v for k, v in params.items() if v not in (None, "")},
+                                 headers=_headers(ctx))
     try:
         body = reply.json()
     except ValueError:

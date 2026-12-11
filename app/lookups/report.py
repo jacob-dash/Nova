@@ -140,8 +140,13 @@ async def make_pdf(page, pdf):
             stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.DEVNULL)
         try:
             await asyncio.wait_for(process.wait(), PDF_SECONDS)
-        except TimeoutError:
-            process.kill()
+        except (TimeoutError, asyncio.CancelledError) as stopped:
+            # The whole browser, not only the process started here: Edge outlives it otherwise,
+            # and the profile folder is about to be deleted under it.
+            from ..proc import kill_by_command_line, kill_tree
+            await asyncio.shield(asyncio.to_thread(lambda: (kill_tree(process), kill_by_command_line("msedge.exe", profile))))
+            if isinstance(stopped, asyncio.CancelledError):
+                raise
             return False
     return pdf.is_file() and pdf.stat().st_size > 0
 

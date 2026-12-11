@@ -1,11 +1,15 @@
 'use strict';
 const $ = (id) => document.getElementById(id);
+const Poll = typeof NovaPoll === 'undefined' ? null : NovaPoll;   // poll.js, loaded before this file
 let selected = '', nextOffset = 0, loading = false;
 function node(tag, text, cls) { const n = document.createElement(tag); if (text != null) n.textContent = String(text); if (cls) n.className = cls; return n; }
 function message(text, error = false) { $('message').textContent = text; $('message').classList.toggle('error', error); }
 async function api(path = '', body) {
   const r = await fetch('/api/research' + path, body ? { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) } : {});
-  const data = await r.json(); if (!r.ok) throw new Error(typeof data.detail === 'string' ? data.detail : 'Request failed'); return data;
+  // A sign-in page or a proxy's error page is no answer of hers (poll.js; a page without it reads the JSON itself).
+  const data = await (Poll ? Poll.json(r) : r.json().catch(() => undefined));
+  if (data === undefined) throw new Error('Nova did not answer. Try again in a moment.');
+  if (!r.ok) throw new Error(typeof data?.detail === 'string' ? data.detail : 'Request failed'); return data;
 }
 async function action(tool, args) { return api('/action', {tool, args, user_action: true}); }
 function values(form) { const v = Object.fromEntries(new FormData(form)); for (const input of form.querySelectorAll('[type=checkbox]')) v[input.name] = input.checked; return v; }
@@ -32,8 +36,9 @@ async function showCase(append = false) {
   if (!data.items.length && !append) $('items').append(node('p', 'No findings saved yet. Start research or add a note.', 'muted'));
   nextOffset = data.next_offset; $('more').hidden = data.items.length < 30;
 }
+// Answers true when the server was read and false when it could not be, for the poll's backoff.
 async function refresh() {
-  if (loading) return; loading = true;
+  if (loading) return undefined; loading = true;
   try {
     const d = await api(); $('cases').replaceChildren();
     for (const c of d.investigations) { const b = button(c.title + (c.status === 'archived' ? ' · archived' : ''), async () => { selected = c.id; await showCase(); }); b.className = 'case' + (selected === c.id ? ' selected' : ''); $('cases').append(b); }
@@ -47,7 +52,8 @@ async function refresh() {
     const schedule = d.schedules.find(s => s.id === 'daily_briefing_schedule');
     if (schedule && !$('schedule').contains(document.activeElement)) { $('schedule').elements.enabled.checked = schedule.enabled; $('schedule').elements.at.value = schedule.at; $('schedule').elements.include_calendar.checked = schedule.include_calendar; }
     if (selected) await showCase();
-  } catch (e) { message(e.message, true); } finally { loading = false; }
+    return true;
+  } catch (e) { message(e.message, true); return false; } finally { loading = false; }
 }
 function form(id, tool, transform = (x) => x) { $(id).onsubmit = async (e) => { e.preventDefault(); const b = e.submitter; if (b) b.disabled = true; try { const args = transform(values(e.target)); const result = await action(tool, args); if (tool === 'investigation' && args.action === 'create') selected = result.id; message('Saved.'); await refresh(); } catch (err) { message(err.message, true); } finally { if (b) b.disabled = false; } }; }
 function inCase(v) { if (!selected) throw new Error('Choose an investigation first.'); return {...v, investigation: selected}; }
@@ -70,4 +76,6 @@ $('archive').onclick = async () => { try { await action('investigation', {action
 $('export').onclick = async () => { try { const data = await api('/export/' + encodeURIComponent(selected)); const url = URL.createObjectURL(new Blob([JSON.stringify(data, null, 2)], {type: 'application/json'})); const a = document.createElement('a'); a.href = url; a.download = 'nova-investigation-' + selected + '.json'; a.click(); setTimeout(() => URL.revokeObjectURL(url), 1000); } catch (e) { message(e.message, true); } };
 refresh();
 // Refresh only while visible; explicit searches stay visible until the user changes them.
-setInterval(() => { if (!document.hidden && !$('message').textContent.startsWith('Search results') && !document.querySelector('form:focus-within')) refresh(); }, 10000);
+// A server that does not answer is asked less and less often (poll.js).
+const tick = () => { if (!document.hidden && !$('message').textContent.startsWith('Search results') && !document.querySelector('form:focus-within')) return refresh(); };
+if (Poll) Poll.every(tick, 10000); else setInterval(tick, 10000);

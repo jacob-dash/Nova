@@ -42,6 +42,13 @@ METHODS = {
 }
 
 
+def _agent_risk(args, ctx):
+    """Every call starts a coding agent with full access to this PC, so it is
+    always checked with the owner, whatever auto-approve says."""
+    where = " ".join(str(args.get("project") or "").split())[:80]
+    return f"start a coding agent with full access to this PC{' in ' + where if where else ''}"
+
+
 def _text(args, key, limit=2000) -> str:
     return " ".join(str(args.get(key) or "").split())[:limit]
 
@@ -145,7 +152,7 @@ async def _start(project: str, message: str, title: str, model: str, cfg: dict) 
                            "for the shared bug-hunts project"),
      "model": ("string", "Optional. Only when the user names a model for the agent, as they said it")},
     required=["target", "authorization"],
-    approval="ask",
+    approval="ask", risk=_agent_risk,
     keywords=["bug hunt", "bug hunting", "bughunt", "hunt bugs", "pentest", "pen test", "security test",
               "red team", "bug bounty", "find vulnerabilities"],
     guide="When the user asks to bug hunt, pentest or security test something, use bug_hunt. It needs "
@@ -184,7 +191,7 @@ async def bug_hunt(args, ctx):
                            "Leave out for the shared icm-workspaces project"),
      "model": ("string", "Optional. Only when the user names a model for the agent, as they said it")},
     required=["subject"],
-    approval="ask",
+    approval="ask", risk=_agent_risk,
     keywords=["icm", "icm this", "icm architecture", "icm workspace", "structure this for agents",
               "context map", "second brain", "build me a workspace"],
     guide="When the user asks to 'ICM' something, design an ICM architecture or workspace, structure a "
@@ -223,7 +230,7 @@ async def icm_design(args, ctx):
      "notes": ("string", "Optional. Anything else they gave: how to test it, what must not change"),
      "model": ("string", "Optional. Only when the user names a model for the agent, as they said it")},
     required=["task", "project"],
-    approval="ask",
+    approval="ask", risk=_agent_risk,
     keywords=["superpowers", "test first", "test-first", "tdd", "plan it first", "do it properly",
               "do it carefully", "root cause", "debug systematically"],
     guide="When the user wants a coding job done carefully or 'properly', planned before it is built, done "

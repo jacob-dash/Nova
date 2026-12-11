@@ -804,6 +804,9 @@ def builtin_risk(name: str, args) -> str | None:
     call must wait for the user's OK, or None."""
     if not isinstance(args, dict):
         return None
+    if name == "run_powershell":   # a destructive command waits for the user even with auto-approve on
+        from . import approvals
+        return approvals.powershell_risk(args.get("command"))
     if name == "open":
         target = str(args.get("target") or "").strip().strip('"')
         scheme = _SCHEME.match(target)
@@ -839,7 +842,9 @@ async def _powershell(command: str, timeout: float) -> str:
     try:
         out, _ = await asyncio.wait_for(proc.communicate(), timeout)
     except (TimeoutError, asyncio.CancelledError):
-        proc.kill()
+        # What the command started goes with it: PowerShell alone would leave it running.
+        from .proc import kill_tree
+        await asyncio.shield(asyncio.to_thread(kill_tree, proc))
         raise
     text = out.decode("utf-8", errors="replace")
     return _clip(text) or f"(no output, exit code {proc.returncode})"
@@ -883,9 +888,12 @@ def _read_file(path: Path) -> str:
 
 
 def _write_file(path: Path, content: str) -> str:
+    from . import checkpoints
+    # The file as it was, for undo_file. Only inside a running Nova, which has a data folder.
+    kept = checkpoints.save(path, toolkit.ctx.data_dir) if toolkit.ctx.data_dir else None
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(content, encoding="utf-8")
-    return f"Wrote {len(content)} characters to {path}"
+    return f"Wrote {len(content)} characters to {path}" + (f" (undo_file can put back what was there: {kept})" if kept else "")
 
 
 def _list_directory(path: Path) -> str:

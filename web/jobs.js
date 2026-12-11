@@ -16,10 +16,12 @@
   const kept = (key, fallback) => { try { return localStorage.getItem(key) ?? fallback; } catch { return fallback; } };
   const keep = (key, value) => { try { localStorage.setItem(key, value); } catch { /* private mode */ } };
   let data = null, drawn = '', loading = false, ticks = 0;
+  let missed = false;          // the last read failed
   let project = kept('jobs-project', '');
   let hours = RANGES.some(([h]) => h === Number(kept('jobs-hours', 24))) ? Number(kept('jobs-hours', 24)) : 24;
   const open = new Set(), unfolded = new Set(), asking = new Set();
   const details = new Map();   // thread id -> {stamp, value}: what was read, and for which state of the thread
+  const drafts = new Map();    // thread id -> a reply being written, kept across redraws
 
   function el(tag, text, className) {
     const node = document.createElement(tag);
@@ -39,6 +41,7 @@
   }
   async function read(path) {
     const response = await fetch('/api/t3/jobs' + path, { headers: { Accept: 'application/json' } });
+    window.NovaPoll?.seen(response);   // signed out over the internet: to the sign-in page (poll.js)
     let body = null;
     try { body = await response.json(); } catch { /* a sign-in page, or nothing */ }
     if (!response.ok || !body) throw new Error((body && body.error) || 'Could not reach Nova for the job list.');
@@ -71,13 +74,114 @@
     set();
     body.append(toggle);
   }
+  // ---- acting on a job: the owner's own clicks (app/t3_jobs.py's POST routes) ----
+  async function act(path, payload) {
+    const response = await fetch('/api/t3/jobs' + path, {
+      method: 'POST', headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
+      body: JSON.stringify(payload || {}),
+    });
+    let body = null;
+    try { body = await response.json(); } catch { /* nothing */ }
+    if (!response.ok || !body) throw new Error((body && body.error) || 'Nova could not do that.');
+    return body.message || 'Done.';
+  }
+  function btn(label, className, onClick) {
+    const node = el('button', label, className);
+    node.type = 'button';
+    node.addEventListener('click', onClick);
+    return node;
+  }
+  // Runs one action from inside a card: buttons off while it runs, then the answer in place and a fresh look.
+  async function run(box, work) {
+    const buttons = box.querySelectorAll('button, textarea, input');
+    buttons.forEach((b) => { b.disabled = true; });
+    box.querySelector('.job-said')?.remove();
+    try {
+      const said = await work();
+      box.append(el('p', said, 'job-said'));
+      return true;
+    } catch (e) {
+      box.append(el('p', e.message, 'job-said bad'));
+      return false;
+    } finally {
+      buttons.forEach((b) => { b.disabled = false; });
+    }
+  }
+  function settle(jobId) {
+    details.delete(jobId);
+    setTimeout(() => load(true), 1200);   // T3 Code takes a moment to move the thread on
+  }
+  const CHOICE = { accept: 'Approve', acceptForSession: 'Approve for session', acceptAlways: 'Approve always', decline: 'Decline', cancel: 'Cancel' };
+  const KIND = { command: 'run a command', 'file-read': 'read a file', 'file-change': 'change files', permission: 'get a permission', 'mcp-elicitation': 'get an answer for a tool' };
+  function requestBox(job, request) {
+    const box = el('div', undefined, 'job-ask');
+    if (request.kind === 'question') {
+      box.append(el('p', 'It asks', 'job-label'));
+      for (const q of request.questions) {
+        box.append(el('p', q.question, 'job-message'));
+        if (q.options.length) {
+          const row = el('div', undefined, 'job-actions');
+          for (const label of q.options) row.append(btn(label, '', () => answer(label)));
+          box.append(row);
+        }
+      }
+      if (request.user_only) { box.append(el('p', 'Only you can answer this one, in T3 Code itself.', 'job-note')); return box; }
+      const input = el('textarea');
+      input.rows = 2; input.placeholder = request.questions.length > 1 ? 'Answers as JSON keyed by question id' : 'Your answer';
+      const row = el('div', undefined, 'job-actions');
+      row.append(btn('Answer', 'primary', () => answer(input.value)), btn('Dismiss', '', () =>
+        run(box, () => act(`/${encodeURIComponent(job.id)}/respond`, { decision: 'decline', ref: request.ref })).then((ok) => ok && settle(job.id))));
+      box.append(input, row);
+      function answer(text) {
+        if (!String(text).trim()) return;
+        run(box, () => act(`/${encodeURIComponent(job.id)}/respond`, { answer: text, ref: request.ref })).then((ok) => ok && settle(job.id));
+      }
+      return box;
+    }
+    box.append(el('p', 'It wants to ' + (KIND[request.request_kind] || 'do something'), 'job-label'));
+    if (request.prompt) box.append(el('p', request.prompt, 'job-message job-code'));
+    if (request.reason) box.append(el('p', request.reason, 'job-note'));
+    if (request.user_only) { box.append(el('p', 'Only you can answer this one, in T3 Code itself.', 'job-note')); return box; }
+    const choices = request.options.length ? request.options.map((o) => o.decision) : ['accept', 'acceptForSession', 'decline'];
+    const row = el('div', undefined, 'job-actions');
+    for (const decision of choices) {
+      const label = (request.options.find((o) => o.decision === decision) || {}).label || CHOICE[decision] || decision;
+      row.append(btn(label, decision.startsWith('accept') ? 'primary' : '', () =>
+        run(box, () => act(`/${encodeURIComponent(job.id)}/respond`, { decision, ref: request.ref })).then((ok) => ok && settle(job.id))));
+    }
+    box.append(row);
+    return box;
+  }
+  function replyBox(job) {
+    const box = el('div', undefined, 'job-reply');
+    const input = el('textarea');
+    input.rows = 1; input.placeholder = 'Message the agent';
+    input.value = drafts.get(job.id) || '';
+    input.addEventListener('input', () => { drafts.set(job.id, input.value); });
+    const row = el('div', undefined, 'job-actions');
+    row.append(btn('Send', 'primary', () => {
+      const text = input.value.trim();
+      if (!text) { input.focus(); return; }
+      run(box, () => act(`/${encodeURIComponent(job.id)}/send`, { message: text })).then((ok) => {
+        if (ok) { drafts.delete(job.id); input.value = ''; settle(job.id); }
+      });
+    }));
+    if (job.state === 'working' || job.state === 'needs') {
+      row.append(btn('Stop', 'danger', () => run(box, () => act(`/${encodeURIComponent(job.id)}/stop`)).then((ok) => ok && settle(job.id))));
+    }
+    box.append(input, row);
+    return box;
+  }
+
   function fillDetail(body, job, value) {
     body.replaceChildren();
-    if (value.pending) body.append(el('p', value.pending === 1 ? 'It is waiting for you to answer or approve something in T3 Code.' : `It is waiting on ${value.pending} answers or approvals from you in T3 Code.`, 'job-alert'));
+    if (value.request) body.append(requestBox(job, value.request));
+    else if (value.pending) body.append(el('p', value.pending === 1 ? 'It is waiting for you to answer or approve something in T3 Code.' : `It is waiting on ${value.pending} answers or approvals from you in T3 Code.`, 'job-alert'));
     if (value.error) body.append(el('p', value.error, 'job-alert bad'));
     if (value.asked) message(body, job, 'Asked', value.asked, 'asked');
     if (value.said) message(body, job, 'Agent', value.said, 'said');
     else body.append(el('p', job.state === 'working' ? 'The agent has not reported anything yet.' : 'The agent left no message.', 'job-note'));
+    body.append(replyBox(job));
     const foot = el('div', undefined, 'job-foot');
     for (const part of [value.branch && 'Branch ' + value.branch, value.runs > 1 && value.runs + ' turns', 'Started ' + ago(job.created)]) {
       if (part) foot.append(el('span', part));
@@ -185,16 +289,21 @@
     }
     problem(data.problems.length ? 'Some projects could not be read: ' + data.problems.join('; ') : '');
   }
+  // Answers true when the list was read and false when it could not be, for the poll's backoff.
   async function load(fresh = false) {
-    if (loading) return;
+    if (loading) return undefined;
     loading = true;
     byId('jobs-refresh').classList.add('busy');
     try {
       data = await read(`?hours=${hours}${fresh ? '&refresh=1' : ''}`);
       badge();
       if (!panel.hidden) render();
+      missed = false;
+      return true;
     } catch (e) {
       if (!panel.hidden) problem(e.message);
+      missed = true;
+      return false;
     } finally {
       loading = false;
       byId('jobs-refresh').classList.remove('busy');
@@ -207,6 +316,59 @@
     if (value) { problem(''); render(); load(); }
   }
 
+  // ---- a new job ----
+  const form = byId('jobs-new'), toggle = byId('jobs-new-toggle');
+  let projectsRead = false;
+  async function fillProjects() {
+    if (projectsRead) return;
+    const select = byId('jobs-new-project');
+    try {
+      const response = await fetch('/api/t3/projects', { headers: { Accept: 'application/json' } });
+      const body = await response.json();
+      if (!response.ok) throw new Error(body.error || 'Could not read the projects.');
+      const last = kept('jobs-new-project', '');
+      select.replaceChildren(...body.projects.map((name) => { const o = el('option', name); o.value = name; return o; }));
+      if (body.projects.includes(last)) select.value = last;
+      projectsRead = true;
+    } catch (e) {
+      byId('jobs-new-said').textContent = e.message;
+    }
+  }
+  function showForm(value) {
+    form.hidden = !value;
+    toggle.setAttribute('aria-expanded', String(value));
+    toggle.classList.toggle('on', value);
+    if (value) { fillProjects(); byId('jobs-new-message').focus(); }
+  }
+  if (form && toggle) {
+    byId('jobs-new-message').value = kept('jobs-new-draft', '');
+    byId('jobs-new-message').addEventListener('input', (e) => keep('jobs-new-draft', e.target.value));
+    toggle.addEventListener('click', () => showForm(form.hidden));
+    form.addEventListener('submit', async (event) => {
+      event.preventDefault();
+      const said = byId('jobs-new-said'), go = form.querySelector('button[type=submit]');
+      const project = byId('jobs-new-project').value, message = byId('jobs-new-message').value.trim();
+      if (!project || !message) { said.textContent = 'Pick a project and say what the job is.'; return; }
+      go.disabled = true; said.textContent = 'Starting...';
+      try {
+        const response = await fetch('/api/t3/jobs/new', {
+          method: 'POST', headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
+          body: JSON.stringify({ project, message, model: byId('jobs-new-model').value.trim() }),
+        });
+        const body = await response.json().catch(() => ({}));
+        if (!response.ok) throw new Error(body.error || 'Nova could not start it.');
+        said.textContent = body.message;
+        keep('jobs-new-project', project); keep('jobs-new-draft', '');
+        byId('jobs-new-message').value = '';
+        setTimeout(() => load(true), 1500);
+      } catch (e) {
+        said.textContent = e.message;
+      } finally {
+        go.disabled = false;
+      }
+    });
+  }
+
   const range = byId('jobs-hours');
   for (const [value, label] of RANGES) { const option = el('option', label); option.value = value; range.append(option); }
   range.value = hours;
@@ -217,11 +379,15 @@
   byId('btn-settings')?.addEventListener('click', () => show(false));   // the two share a corner
   panel.addEventListener('keydown', (event) => { if (event.key === 'Escape') { event.stopPropagation(); show(false); button.focus(); } });
   document.addEventListener('visibilitychange', () => { if (!document.hidden) load(); });
-  setInterval(() => {
-    if (document.hidden) return;
+  // A server that does not answer is asked less and less often (poll.js), and then at every tick, sheet
+  // open or not, so the wait between tries is the backoff's and no longer.
+  const tick = () => {
+    if (document.hidden) return undefined;
     ticks++;
-    if (!panel.hidden) { stamp(); load(); } else if (ticks % CLOSED_EVERY === 0) load();
-  }, OPEN_POLL);
+    if (!panel.hidden) stamp();
+    return !panel.hidden || missed || ticks % CLOSED_EVERY === 0 ? load() : undefined;
+  };
+  if (window.NovaPoll) NovaPoll.every(tick, OPEN_POLL); else setInterval(tick, OPEN_POLL);
   window.NovaJobs = { load, show };
   load();
 })();

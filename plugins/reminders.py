@@ -13,6 +13,7 @@ import time
 from datetime import datetime, timedelta
 
 from app import presence, toolkit
+from app.sphere_kit import write_json
 
 CHECK_SECONDS = 5
 LATE_SECONDS = 120          # past this she mentions that the reminder is late
@@ -34,9 +35,7 @@ def _load(ctx) -> list:
 
 def _save(ctx, items):
     ctx.data_dir.mkdir(exist_ok=True)
-    scratch = ctx.data_dir / "reminders.json.tmp"
-    scratch.write_text(json.dumps(items, indent=2), encoding="utf-8")
-    scratch.replace(ctx.data_dir / "reminders.json")  # never a half-written list
+    write_json(ctx.data_dir / "reminders.json", items, pretty=True)  # never a half-written list
 
 
 def _when(stamp: float) -> str:

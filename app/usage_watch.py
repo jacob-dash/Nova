@@ -28,6 +28,7 @@ import time
 from datetime import datetime
 
 from . import plan_usage, t3
+from .sphere_kit import write_json
 
 POLL_SECONDS = 300        # the usage endpoint answers 429 when asked every few seconds
 MODEL = "opus 5.5"
@@ -55,9 +56,7 @@ def load(path) -> dict:
 
 def save(path, state) -> None:
     path.parent.mkdir(exist_ok=True)
-    scratch = path.with_suffix(".tmp")
-    scratch.write_text(json.dumps(state, indent=1), encoding="utf-8")
-    scratch.replace(path)
+    write_json(path, state)
 
 
 def _news(state, text, now) -> None:
