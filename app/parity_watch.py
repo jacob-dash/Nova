@@ -38,6 +38,8 @@ import re
 import time
 from pathlib import Path
 
+from .sphere_kit import write_json
+
 NO_WINDOW = 0x08000000
 HOME = Path.home()
 DEFAULT_SIDES = {
@@ -129,9 +131,7 @@ def load(path: Path) -> dict:
 
 def save(path: Path, state: dict) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    scratch = path.with_suffix(".tmp")
-    scratch.write_text(json.dumps(state, indent=1), encoding="utf-8")
-    scratch.replace(path)
+    write_json(path, state)
 
 
 # -------------------------------------------------------------------- git ----

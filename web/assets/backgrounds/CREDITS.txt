@@ -1,8 +1,8 @@
-gamer-room.jpg     "一人部屋３（夜・照明ON）"   https://min-chi.material.jp/fm/bg_c/single_room3/
-lived-in-room.jpg  "散らかった部屋" (no. 3)      https://min-chi.material.jp/fm/bg_c/cluttered_room/
+gamer-room.webp    "一人部屋３（夜・照明ON）"   https://min-chi.material.jp/fm/bg_c/single_room3/
+lived-in-room.webp "散らかった部屋" (no. 3)      https://min-chi.material.jp/fm/bg_c/cluttered_room/
 
 Both are hand-painted backgrounds by みんちり (Minchiri), from the free
-material site みんちりえ ( https://min-chi.material.jp/ ), 1920x1080, unmodified.
+material site みんちりえ ( https://min-chi.material.jp/ ), 1920x1080, unmodified apart from re-encoding the JPEGs as WebP (q85, 2026-12-09).
 
 Terms on each page: free for individuals and companies, commercial use OK,
 editing OK, no usage report needed, credit optional (appreciated).

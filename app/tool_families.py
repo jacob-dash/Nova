@@ -28,11 +28,14 @@ CORE = [
     "run_powershell", "open", "read_file", "write_file", "list_directory", "find_files",
     "look_at_screen", "look_at_window", "window_control", "volume_control", "media_control",
     "computer_click", "computer_type", "computer_key", "send_screenshots", "browser_control",
-    "system_status", "sphere_app", "tail_log",
+    "system_status", "sphere_app", "tail_log", "run_code",
     # memory
     "remember", "forget", "search_memory", "reminders",
+    # what she taught herself, and what she does by herself on a schedule
+    "skills",
     # coding agents, and how much of the Claude plan is left for them
     "t3_projects", "t3_create_project", "t3_start", "t3_send", "t3_show", "t3_archive", "coding_agents",
+    "t3_answer", "t3_stop",
     "plan_usage", "usage_report",
     # web and news
     "web_search", "read_web_page", "newsmap_news", "newsmap_notes", "get_weather",
@@ -47,10 +50,11 @@ CORE = [
 # Where an on-demand tool is listed when she asks find_tools what there is.
 GROUPS = {
     "PC, desktop and companion": ["accessibility", "clipboard", "companion", "computer", "file_metadata",
-                       "network_info", "screenshots", "windows", "system_tools"],
+                       "network_info", "screenshots", "windows", "system_tools", "skills", "schedules",
+                       "safeguards", "sandbox", "user_model"],
     "Apps on this PC": ["anime_site", "image_gen", "market_wall", "media", "messenger_dock", "parity_watch",
-                        "stream_wall", "thread_tracker", "usage_watch"],
-    "Coding agents and T3": ["agent_skills", "agent_watch", "background_tasks", "bot_teams", "clipy"],
+                        "stream_wall", "thread_tracker", "usage_watch", "discord_relays"],
+    "Coding agents and T3": ["agent_skills", "agent_watch", "background_tasks", "bot_teams", "clipy", "t3_actions"],
     "Sphere sites and Cloudflare": ["cloudflare_sites", "service_repair"],
     "Web reading, research and knowledge": ["knowledge", "mcp_client", "research", "research_safety",
                                             "site_reader", "source_research"],
@@ -89,6 +93,9 @@ FAMILIES = [
         description="Set, list or cancel reminders.",
         members={"set": "set_reminder", "list": "list_reminders", "cancel": "cancel_reminder"},
         keywords=("remind me", "reminder", "reminders"),
+        guide="A reminder is a sentence you say when it comes due. When the user wants you to do a job by "
+              "yourself at a time or regularly (check something, look something up, report), that is the "
+              "schedule tool instead: get its arguments with find_tools and run it with use_tool.",
     ),
     dict(
         name="cloudflare",
@@ -101,9 +108,28 @@ FAMILIES = [
         keywords=("cloudflare", "subdomain", "subdomains", "dns record", "dns records"),
     ),
     dict(
+        name="skills",
+        description="Your own skills: procedures you wrote for kinds of jobs. Read one before doing that "
+                    "kind of job; write or fix one when you learn how something is done.",
+        members={
+            **{a: {"tool": "skill", "args": {"action": a}} for a in ("view", "list", "search")},
+            **{a: {"tool": "skill_write", "args": {"action": a}} for a in ("save", "delete", "approve", "restore", "history")},
+        },
+        keywords=("skill", "skills", "remember how", "learn how"),
+        guide='You keep skills: short procedures you wrote for kinds of jobs. Before a job that one of the skills listed in your context covers, read it with skills (action view) and follow it. When you work out how to do something that took several steps, a dead end or a correction from the user, or the user says to remember how to do something, save it with skills (action save): a short plain name, one sentence on when it applies, and a body with Steps, Pitfalls and Check in under 3,000 characters, naming your tools exactly. When a skill turns out wrong or incomplete, save the corrected whole under the same name instead of making a second one. Describe the kind of job, not one instance. Facts about the user go in remember, never in a skill, and no skill holds a key or password. Approve a waiting skill only when the user tells you to.',
+    ),
+    dict(
         name="thread_watch",
-        description="The 4chan thread tracker on this PC: see what it tracks, track a board or thread, or stop.",
-        members={"list": "thread_tracker", "track": "thread_track", "untrack": "thread_untrack"},
+        description="Relays into Discord: the 4chan thread tracker on this PC (list, track, untrack) and the "
+                    "Discord channel relays at relays.spherein.space (relays_*: status, add an account by its "
+                    "token, scan a server for channels worth relaying, apply the picks as rules).",
+        members={"list": "thread_tracker", "track": "thread_track", "untrack": "thread_untrack",
+                 **{f"relays_{a}": {"tool": "discord_relays", "args": {"action": a}}
+                    for a in ("status", "add_account", "scan", "apply")}},
+        keywords=("relays", "relay channel", "discord token", "auto-configure"),
+        guide="When the user hands over a Discord token for relays, or asks to relay a server's channels, use "
+              "thread_watch: relays_add_account, then relays_scan on the server, show the picks, then "
+              "relays_apply what they agree to (new_channels for a channel per pick). Never repeat the token.",
     ),
     dict(
         name="lookup",

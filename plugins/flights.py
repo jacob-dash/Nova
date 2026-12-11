@@ -56,9 +56,18 @@ def _base(ctx) -> str:
     return raw
 
 
+def _read_headers(ctx) -> dict:
+    """The admin token on reads too, when flights_key_file is set: since Flights moved into the k3s cluster
+    (2026-12-09) a loopback request is no longer "this PC" there, so reads need it as well. Loopback only (_base)."""
+    try:
+        return {"x-admin-token": _token(ctx)}
+    except SetupError:
+        return {}
+
+
 async def _get(ctx, path):
     async with httpx.AsyncClient(timeout=15) as client:
-        reply = await client.get(_base(ctx) + path)
+        reply = await client.get(_base(ctx) + path, headers=_read_headers(ctx))
         reply.raise_for_status()
         return reply.json()
 

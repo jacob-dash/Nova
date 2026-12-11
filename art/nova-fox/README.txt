@@ -39,7 +39,8 @@ from ../../web/model/nova-fox into export/, then run:
   python render_qa.py --wave-preview
 
 Copy only texture_00.png, texture_01.png, texture_02.png and NovaFox.moc3 from
-export/ to ../../web/model/nova-fox. portrait.png and wave-preview.gif are
+export/ to ../../web/model/nova-fox. portrait.png and wave-preview.gif (shipped
+as wave-preview.webp, animated WebP q85) are
 previews; they are not animation inputs.
 
 Validation: Cubism native consistency passed; all 31 controls responded at

@@ -150,7 +150,8 @@ def _gather(cfg, search, days):
         "search": ("string", "Words that pick which mail is read: names, companies, addresses or topics, any of which may match (put a phrase in double quotes). Searched across all mail. Leave out to read the newest mail in the inbox"),
         "days": ("integer", "Optional. How far back to read. 3 by default without search words (30 at most), a year by default with them"),
     },
-    approval="ask",
+    # Whole messages (sign-in codes and reset links among them): asked for every time, as check_email is.
+    approval="always",
     keywords=["email", "emails", "e-mail", "mail", "inbox", "unread"],
     guide="For anything about what the user's mail says, or a summary of it, "
     "use ask_email: give it the question in full and, when the question is "

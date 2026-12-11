@@ -246,6 +246,63 @@ class FollowUpTests(unittest.IsolatedAsyncioTestCase):
         state = json.loads((Path(self.tmp.name) / "agent_watch.json").read_text(encoding="utf-8"))
         self.assertEqual(state["events"][-1]["kind"], "finished")
 
+    def request(self, **more):
+        return {"thread": "thr_1", "title": "Fix the login page", "project": "auth", "ref": "a1b2c3", "kind": "approval",
+                "request_kind": "command", "prompt": "npm test", "reason": "", "user_only": False, "questions": [],
+                "options": [{"decision": "accept", "label": "Yes"}, {"decision": "decline", "label": "No"}], **more}
+
+    def test_needs_you_text_says_what_and_how_to_answer(self):
+        text = self.watch.followup_text("waiting", self.thread(status="running"), {"request": "fix login"}, {},
+                                        request=self.request())
+        self.assertTrue(text.startswith("**Needs you:** Fix the login page"))
+        self.assertIn("> \"Fix the login page\" in auth wants to run a command: npm test", text)
+        self.assertIn("Reply **approve**, **decline**", text)
+        self.assertIn("ref `a1b2c3`", text)
+        self.assertIn("thread `thr_1`", text)
+        question = self.watch.followup_text("waiting", self.thread(status="running"), {}, {}, request=self.request(
+            kind="question", request_kind="user_input", options=[],
+            questions=[{"id": "q1", "header": "DB", "question": "Which database?", "options": ["SQLite"], "multi": False}]))
+        self.assertIn("Which database? (choices: SQLite)", question)
+        self.assertIn("Reply to this message with your answer", question)
+
+    async def test_needs_you_for_any_thread_when_away(self):
+        from app import presence
+        with mock.patch.object(t3, "thread_detail", mock.AsyncMock(return_value=self.detail(status="running"))):
+            with mock.patch.object(presence, "away", return_value=False):
+                self.assertFalse(await self.watch.follow_up(self.ctx, "waiting", self.thread(), self.request()))
+            with mock.patch.object(presence, "away", return_value=True):
+                self.assertFalse(await self.watch.follow_up(self.ctx, "finished", self.thread()))   # only "Needs you"
+                self.assertTrue(await self.watch.follow_up(self.ctx, "waiting", self.thread(), self.request()))
+                self.ctx.cfg["discord_needs_you"] = False
+                self.assertFalse(await self.watch.follow_up(self.ctx, "waiting", self.thread(), self.request()))
+            self.ctx.cfg["discord_needs_you"] = "always"
+            self.ctx.cfg["discord_followups"] = False
+            with mock.patch.object(presence, "away", return_value=False):
+                self.assertTrue(await self.watch.follow_up(self.ctx, "waiting", self.thread(), self.request()))
+        posted = discord_outbox.waiting(self.tmp.name)
+        self.assertEqual([p["kind"] for p in posted], ["agent-waiting", "agent-waiting"])
+
+    async def test_sweep_reads_what_a_waiting_thread_wants(self):
+        from app import t3_live
+        listing = [self.thread(status="running", latestRunId="r1", pendingRequestCount=0)]
+
+        async def all_threads():
+            return [dict(t) for t in listing], []
+        t3.remember("thr_1", project="auth", request="fix login")
+        with mock.patch.object(t3, "all_threads", all_threads), \
+                mock.patch.object(t3, "thread_detail", mock.AsyncMock(return_value=self.detail(status="running"))), \
+                mock.patch.object(t3_live, "waiting_for", mock.AsyncMock(return_value=self.request())):
+            await self.watch.sweep(self.ctx)
+            listing[0]["pendingRequestCount"] = 1
+            await self.watch.sweep(self.ctx)
+        state = json.loads((Path(self.tmp.name) / "agent_watch.json").read_text(encoding="utf-8"))
+        event = state["events"][-1]
+        self.assertEqual((event["kind"], event["request"]["ref"]), ("waiting", "a1b2c3"))
+        spoken = self.watch._describe(event)
+        self.assertIn("npm test", spoken)
+        self.assertIn("ref a1b2c3", spoken)
+        self.assertIn("ref `a1b2c3`", discord_outbox.waiting(self.tmp.name)[-1]["text"])
+
 
 if __name__ == "__main__":
     asyncio.run(unittest.main())

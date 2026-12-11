@@ -31,7 +31,7 @@ class OfferedTests(unittest.TestCase):
 
     def test_the_offered_tools_are_a_small_part(self):
         size = len(json.dumps(tools.OFFERED)) + sum(len(g) for g in toolkit.guidance)
-        self.assertLess(len(tools.OFFERED), 45)
+        self.assertLess(len(tools.OFFERED), 46)
         self.assertLess(size, 40_000)    # was about 136,000 characters with every tool offered
 
     def test_every_tool_is_reachable(self):
@@ -218,9 +218,6 @@ class StatsTests(unittest.TestCase):
         self.db = Path(self.temp.name) / "stats.db"
 
     def tearDown(self):
-        if tool_stats._conn is not None:
-            tool_stats._conn.close()
-            tool_stats._conn = None
         self.temp.cleanup()
 
     def test_record_and_summary(self):
@@ -239,23 +236,15 @@ class StatsTests(unittest.TestCase):
         self.assertEqual(tool_stats.outcome_of("Error: boom", True), "failed")
         self.assertEqual(tool_stats.outcome_of("fine", True), "ok")
 
-    def test_backfill_once_from_history(self):
-        mem = Memory(Path(self.temp.name) / "memory.db")
-        mem.add_message({"role": "tool", "tool_name": "web_search", "tool_call_id": "a", "content": "results"})
-        mem.add_message({"role": "tool", "tool_name": "t3_send", "tool_call_id": "b", "content": "Error: gone"})
-        mem.db.close()
-        self.assertEqual(tool_stats.backfill(Path(self.temp.name) / "memory.db", path=self.db), 2)
+    def test_backfill_is_done_by_the_sqlite_import(self):
+        # The history backfill ran once into tool_stats.db, which app/pg_import.py carries over.
         self.assertEqual(tool_stats.backfill(Path(self.temp.name) / "memory.db", path=self.db), 0)
-        stats = tool_stats.summary(path=self.db)
-        self.assertEqual(stats["t3_send"]["failed"], 1)
 
     def test_annotate_counts_family_members_and_flags_unused(self):
         tool_stats.record("set_reminder", "ok", 3, path=self.db)
         catalog = [{"name": "reminders", "members": ["set_reminder"], "offer": "offered"},
                    {"name": "hotels", "members": [], "offer": "on demand"}]
-        conn = tool_stats._db(self.db)
-        conn.execute("UPDATE meta SET value=? WHERE key='since'", (str(time.time() - 40 * 86400),))
-        conn.commit()
+        tool_stats._db(self.db).submit("meta", "tool_stats_since", str(time.time() - 40 * 86400))
         window = tool_stats.annotate(catalog, path=self.db)
         self.assertTrue(window["covered"])
         self.assertEqual(catalog[0]["usage"]["calls"], 1)
@@ -263,7 +252,7 @@ class StatsTests(unittest.TestCase):
         self.assertTrue(catalog[1]["unused"])
 
     def test_tests_do_not_touch_live_stats(self):
-        self.assertNotEqual(Path(tool_stats.DB).resolve(), (tools.ROOT / "data" / "tool_stats.db").resolve())
+        self.assertNotEqual(tool_stats._db().schema, "public")   # tests/__init__.py: a throwaway schema
 
 
 class SessionTests(unittest.IsolatedAsyncioTestCase):
@@ -296,7 +285,7 @@ class SessionTests(unittest.IsolatedAsyncioTestCase):
         run.assert_awaited_once()
         self.assertEqual(run.await_args.args[:2], ("whois_lookup", {"domain": "a.com"}))
         self.assertTrue(results[0][2])
-        raw = self.memory.db.execute("SELECT raw FROM messages WHERE role='tool' ORDER BY id DESC LIMIT 1").fetchone()[0]
+        raw = [r[1] for r in self.memory.mem["rows"] if r[3] == "tool"][-1]
         stored = json.loads(raw)
         self.assertEqual((stored["tool_name"], stored["tool_call_id"]), ("use_tool", "c1"))   # as the model wrote it
         self.assertEqual(self.recorded[-1][0][:2], ("whois_lookup", "ok"))

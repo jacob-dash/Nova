@@ -12,6 +12,7 @@ import time
 from datetime import datetime
 
 from app import brief, presence, toolkit
+from app.sphere_kit import write_json
 
 
 @toolkit.tool(
@@ -73,7 +74,7 @@ async def speak_brief(ctx):
             "the brief page. Do not mention this note.)"
         )
         if await ctx.say(note, notice="Morning brief ready: http://127.0.0.1:8777/brief"):
-            _marker(ctx).write_text(json.dumps({"day": now.date().isoformat()}), encoding="utf-8")
+            write_json(_marker(ctx), {"day": now.date().isoformat()})
 
 
 def _recent_input(seconds: float = 300) -> bool:

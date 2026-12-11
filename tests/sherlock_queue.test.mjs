@@ -109,7 +109,9 @@ test('messages Nova left for the DM (phone alerts, agent follow-ups) post in num
     setInterval() {}, ownerChannel: async () => channel,
     post: async (where, text) => { await where.send(text); },
   });
-  vm.runInContext(between('  // ---- Messages Nova left for the owner', '  // Pictures the owner shared that outlived') +
+  // The list of files already posted is defined with the Sherlock outbox, above the part run here.
+  vm.runInContext(between('  const sentFiles = new Set();', '  let handing = false;') +
+    between('  // ---- Messages Nova left for the owner', '  // Pictures the owner shared that outlived') +
     '\nglobalThis.handOver = handOverMessages;', runtime);
   try {
     await runtime.handOver();                   // not signed in: nothing lost

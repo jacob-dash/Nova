@@ -174,6 +174,7 @@ const Avatar = (() => {
   let foxRig = false;
   let pixi = null, drawing = true;   // drawing: false while she is out of sight (see setVisible)
   let fitter = null, healing = null; // what watches the stage's size; the timer of a rebuild that is due
+  let hiddenAt = 0;                  // when she last went out of sight (see setVisible)
 
   function playMotion(name) {
     const clips = model?.internalModel.motionManager.definitions;
@@ -435,6 +436,13 @@ const Avatar = (() => {
     for (const ticker of [pixi.ticker, PIXI.Ticker.shared]) { if (drawing) ticker.start(); else ticker.stop(); }
   }
 
+  // Draw her once as soon as she is built, even out of sight. The first frame is the one that sends
+  // her textures to the graphics card and builds the shaders; left for the moment she is shown (the
+  // Market Wall loads her page behind the charts, and again every few hours), it held her back then.
+  function warm() {
+    try { pixi.renderer.render(pixi.stage); } catch { /* the next frame does it instead */ }
+  }
+
   // Clear away what is left of her before building her again. The canvas is replaced:
   // one whose context was lost or given up cannot be drawn on again.
   function discard() {
@@ -473,8 +481,14 @@ const Avatar = (() => {
     setVisible(shown) {
       if (shown === drawing) return;
       drawing = shown;
-      if (pixi) run();
+      if (!shown) { hiddenAt = performance.now(); return pixi && run(); }
+      if (!pixi) return;
+      run();
+      // How long until she is really on screen: the second frame starts once the first has been shown.
+      const asked = performance.now(), away = asked - hiddenAt;
+      pixi.ticker.addOnce(() => requestAnimationFrame(() => api.onShown(performance.now() - asked, away)));
     },
+    onShown: () => {},              // replaced by app.js; called with (ms to appear, ms she was hidden)
 
     // Keeps her on stage. One file that did not arrive (the server restarting, say) or a graphics
     // context the browser took away used to leave the room empty until the page was reloaded by
@@ -538,8 +552,9 @@ const Avatar = (() => {
       fit();
       fitter = new ResizeObserver(fit);
       fitter.observe(stage);
-      run();                                // she may have gone out of sight while she loaded
       model.internalModel.on('beforeModelUpdate', update);
+      warm();
+      run();                                // she may have gone out of sight while she loaded
       canvas.addEventListener('pointermove', onPointerMove);
       canvas.addEventListener('pointerdown', onPointerDown);
       canvas.addEventListener('pointerup', onPointerUp);

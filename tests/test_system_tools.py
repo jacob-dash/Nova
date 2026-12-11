@@ -12,8 +12,9 @@ g = toolkit.registry["sphere_app"].handler.__globals__
 
 SERVICES = [
     {"id": "newsmap", "name": "NewsMap", "kind": "newsmap", "logs": []},
-    {"id": "vpn", "name": "VPN", "kind": "http", "logs": []},
-    {"id": "zenith", "name": "Zenith panel", "kind": "http", "logs": []},
+    # task and url come from the site's entry in sphere.config.json (app/registry.py)
+    {"id": "vpn", "name": "VPN", "kind": "http", "logs": [], "url": "http://127.0.0.1:8850", "task": "SphereVPN"},
+    {"id": "zenith", "name": "Zenith panel", "kind": "http", "logs": [], "url": "http://127.0.0.1:8080", "task": "SphereNoo"},
     {"id": "marketwall", "name": "MarketWall", "kind": "marketwall"},
     {"id": "nova", "name": "Nova", "kind": "nova"},
 ]
@@ -135,6 +136,33 @@ class TailLogTests(unittest.TestCase):
             code = Path(folder) / "x.py"
             code.write_text("print(1)", encoding="utf-8")
             self.assertIn("does not look like a log", run("tail_log", {"path": str(code)}))
+
+    def test_network_paths_and_other_variables_are_not_touched(self):
+        import os
+        ctx = SimpleNamespace(cfg={})
+        for path in ("\\\\evil.test\\share\\a.log", "//evil.test/share/a.log", "\\\\?\\UNC\\evil.test\\s\\a.log"):
+            with patch.object(g["Path"], "exists", side_effect=AssertionError("looked at the network path")):
+                self.assertIn("Network paths", run("tail_log", {"path": path}))
+                self.assertIn("Network paths", run("find_files", {"name": "x", "folder": path}))
+                self.assertIsNone(g["_tail_risk"]({"path": path}, ctx))
+        with patch.dict(os.environ, {"NOVA_TEST_SECRET": "hunter2hunter2"}):
+            out = run("tail_log", {"path": "C:\\nowhere\\%NOVA_TEST_SECRET%.log"})
+        self.assertNotIn("hunter2", out)
+        self.assertIn("%LOCALAPPDATA%".strip("%").lower(), [v.lower() for v in g["PATH_VARIABLES"]])
+        self.assertIn("cannot start with", run("find_files", {"name": "-export-txt C:\\x.txt"}))
+
+    def test_only_logs_are_read_unasked(self):
+        with tempfile.TemporaryDirectory() as folder:
+            ctx = SimpleNamespace(cfg={})
+            notes, log, state = Path(folder) / "notes.txt", Path(folder) / "app.log", Path(folder) / "state.json"
+            for file in (notes, log, state):
+                file.write_text("x", encoding="utf-8")
+            services = [{"id": "west", "name": "West", "kind": "http", "logs": [str(Path(folder) / "state.json")]}]
+            with patch.object(g["dashboard"], "monitor", FakeMonitor(services)):
+                self.assertIn("notes.txt", g["_tail_risk"]({"path": str(notes)}, ctx))
+                self.assertIsNone(g["_tail_risk"]({"path": str(log)}, ctx))
+                self.assertIsNone(g["_tail_risk"]({"path": str(state)}, ctx))   # listed as that app's log
+                self.assertIsNone(g["_tail_risk"]({"path": "west"}, ctx))
 
     def test_app_name_reads_its_newest_log(self):
         with tempfile.TemporaryDirectory() as folder:

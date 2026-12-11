@@ -292,9 +292,11 @@ function timeout(ms) {
 async function refresh() {
   try {
     const response = await fetch('/api/dashboard', {cache: 'no-store', signal: timeout(8000)});
+    if (typeof NovaPoll !== 'undefined') NovaPoll.seen(response);   // signed out over the internet: to the sign-in page (poll.js)
     if (!response.ok) throw Error('HTTP ' + response.status);
-    state.data = await response.json();
+    state.data = await response.json();   // a sign-in page instead of JSON throws, and counts as a failed check
     state.failed = false;
+    misses = 0;
     const listed = (state.data.apps || []).filter(a => a && /^[a-z][a-z0-9_-]*$/.test(a.id));
     if (listed.length) {
       APPS = listed.map(a => a.id);
@@ -302,18 +304,20 @@ async function refresh() {
     }
   } catch {
     state.failed = true;
+    misses++;
   }
   render();
 }
 
-// A hidden tab asks nothing; it catches up the moment it is shown.
-let timer;
+// A hidden tab asks nothing; it catches up the moment it is shown. A server that does not answer is
+// asked less and less often: every failure in a row doubles the wait, up to a minute.
+let timer, misses = 0;
 async function loop() {
   clearTimeout(timer);
   if (document.hidden) return;
   await refresh();
   clearTimeout(timer);
-  if (!document.hidden) timer = setTimeout(loop, 5000);
+  if (!document.hidden) timer = setTimeout(loop, Math.min(60000, 5000 * 2 ** misses));
 }
 document.addEventListener('visibilitychange', () => { if (!document.hidden) loop(); else clearTimeout(timer); });
 let resizing;

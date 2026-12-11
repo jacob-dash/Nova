@@ -53,7 +53,8 @@ class DashboardTests(unittest.IsolatedAsyncioTestCase):
             if ":8791" in url: raise httpx.ConnectError("offline")
             return httpx.Response(200,json=payloads[httpx.URL(url).path],request=httpx.Request("GET",url))
         async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app),base_url="http://test") as client:
-            with patch.object(httpx.AsyncClient,"get",get),patch('app.newsmap._env',return_value={"PORT":"3000","PUBLIC_URL":"https://news.example.com"}):
+            quiet = lambda ident: AsyncMock(return_value=dict(id=ident, name=ident, status="up", latency_ms=None, metrics={}, detail="", data={}))
+            with patch.object(httpx.AsyncClient,"get",get),patch('app.newsmap._env',return_value={"PORT":"3000","PUBLIC_URL":"https://news.example.com"}),                     patch('app.cluster.cluster_check', quiet("cluster")), patch('app.cluster.hostlink_check', quiet("hostlink")):
                 first=await client.request("GET","/api/dashboard?url=http://untrusted.test")
                 second=await client.request("GET","/api/dashboard")
             page=await client.get("/dashboard")
@@ -61,15 +62,15 @@ class DashboardTests(unittest.IsolatedAsyncioTestCase):
         data=first.json()
         self.assertEqual(len(calls),7)
         self.assertTrue(all(url.startswith("http://127.0.0.1:") for url,_ in calls))
-        self.assertEqual([a["id"] for a in data["apps"]],["newsmap","marketwall","nova","streamwall","hytale"])
-        self.assertEqual([a["status"] for a in data["apps"]],["up","up","up","down","down"])
+        self.assertEqual([a["id"] for a in data["apps"]],["newsmap","marketwall","nova","streamwall","hytale","cluster","hostlink"])
+        self.assertEqual([a["status"] for a in data["apps"]],["up","up","up","down","down","up","up"])
         self.assertEqual(data["apps"][4]["detail"],"Not set up (game_link)")
         self.assertEqual(data["apps"][0]["data"]["categories"][0],{"label":"world","value":2})
         self.assertEqual(data["apps"][2]["metrics"]["tokens_today"],1100)
         self.assertEqual(data["apps"][3]["metrics"],{})
         self.assertEqual(calls[0][1]["headers"]["Host"],"news.example.com")
         series=second.json()["series"]
-        self.assertEqual(set(series),{"newsmap","marketwall","nova","streamwall","hytale"})
+        self.assertEqual(set(series),{"newsmap","marketwall","nova","streamwall","hytale","cluster","hostlink"})
         self.assertEqual(len(series["nova"]),1)
         self.assertEqual(series["nova"][0][1:4],[1,0,0])
         self.assertEqual(series["streamwall"][0][1:4],[0,0,1])

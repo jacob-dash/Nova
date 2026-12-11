@@ -34,6 +34,7 @@ import uuid
 from pathlib import Path
 
 from app import toolkit
+from app.sphere_kit import write_json
 
 PYTHON = Path(os.environ.get("LOCALAPPDATA", Path.home() / "AppData/Local")) / "waifu/sherlock-venv/Scripts/python.exe"
 MAIGRET = Path(os.environ.get("LOCALAPPDATA", Path.home() / "AppData/Local")) / "waifu/maigret-venv/Scripts/python.exe"
@@ -215,9 +216,7 @@ def _save(ctx):
     try:
         folder = _folder(ctx)
         folder.mkdir(parents=True, exist_ok=True)
-        scratch = folder / "queue.json.tmp"
-        scratch.write_text(json.dumps({"next": _next_id, "jobs": _jobs}, indent=2), encoding="utf-8")
-        scratch.replace(folder / "queue.json")  # never a half-written queue
+        write_json(folder / "queue.json", {"next": _next_id, "jobs": _jobs})  # never a half-written queue
     except OSError:
         pass  # the queue in memory still runs; it just would not survive a restart
 

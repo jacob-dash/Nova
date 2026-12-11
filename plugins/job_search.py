@@ -27,6 +27,7 @@ from datetime import datetime
 
 from app import toolkit
 from plugins import _mail
+from app.sphere_kit import write_json
 
 STAGES = ("applied", "incomplete", "assessment", "interview", "offer", "rejected", "recruiter", "other")
 URGENT = ("interview", "assessment", "offer")   # read whole, and worth speaking up about
@@ -71,9 +72,7 @@ def _save(ctx, state):
     cutoff = time.time() - KEEP_DAYS * 86400
     state["threads"] = {k: v for k, v in state["threads"].items() if v.get("stamp", 0) >= cutoff}
     ctx.data_dir.mkdir(exist_ok=True)
-    scratch = _path(ctx).with_suffix(".tmp")
-    scratch.write_text(json.dumps(state, indent=1), encoding="utf-8")
-    scratch.replace(_path(ctx))
+    write_json(_path(ctx), state)
 
 
 # ------------------------------------------------------------------- mail ----

@@ -4,9 +4,20 @@ stopped or failed and what finished lately, and for one thread what was asked
 and what the agent said last.
 
     GET /api/t3/jobs?hours=24&refresh=0    the sorted list
-    GET /api/t3/jobs/{thread id}           one thread: request, last answer, questions waiting
+    GET /api/t3/jobs/{thread id}           one thread: request, last answer, and when it waits
+                                           on the user, what it asks (app/t3_live.py)
+    GET /api/t3/projects                   project names, for the new-job form
 
-Read-only: nothing here starts, messages or archives a thread. The list comes
+And the sheet's buttons, each the owner's own click (the routes sit behind her
+local key on 8777 and the gateway's security-key sign-in on 8778):
+
+    POST /api/t3/jobs/new                  {project, message, model?}: start a thread
+    POST /api/t3/jobs/{id}/respond         {decision | answer, ref, feedback?}: approve,
+                                           decline or answer what it waits on
+    POST /api/t3/jobs/{id}/send            {message}: a follow-up message
+    POST /api/t3/jobs/{id}/stop            interrupt its running turn
+
+Nothing here archives a thread. The list comes
 from the agent watcher's last sweep (plugins/agent_watch.py looks every 30
 seconds anyway), so an open page costs no extra `t3` calls; only when that is
 stale, or the page asks for a fresh look, are the projects listed again. Which
@@ -16,10 +27,10 @@ import asyncio
 import json
 import time
 
-from fastapi import APIRouter
+from fastapi import APIRouter, Request
 from fastapi.responses import JSONResponse
 
-from . import t3, toolkit
+from . import t3, t3_live, toolkit
 from .brief import BAD, QUIET, _title, _when
 
 FRESH_SECONDS = 45        # a list this young is served as it is
@@ -144,6 +155,22 @@ def make_router() -> APIRouter:
         names = await asyncio.to_thread(_model_names)
         return {**sort_jobs(threads, _asked(), names, hours), "at": at, "problems": [str(p)[:200] for p in problems[:5]]}
 
+    @router.get("/api/t3/projects")
+    async def project_list():
+        try:
+            names = [p["title"] for p in await asyncio.to_thread(t3.projects) if p.get("title")]
+            return {"projects": list(dict.fromkeys(names))}   # two "No project" folders show as one
+        except Exception as e:
+            return JSONResponse({"error": f"T3 Code's projects could not be read: {str(e)[:200]}"}, status_code=502)
+
+    @router.post("/api/t3/jobs/new")
+    async def new_job(request: Request):
+        body = await _body(request)
+        project, message = str(body.get("project") or "").strip(), str(body.get("message") or "").strip()
+        if not project or not message:
+            return JSONResponse({"error": "Pick a project and say what the job is."}, status_code=400)
+        return await _act(t3.start_thread(project, message[:MAX_MESSAGE], toolkit.ctx.cfg, str(body.get("model") or "")))
+
     @router.get("/api/t3/jobs/{thread_id}")
     async def job(thread_id: str):
         try:
@@ -151,8 +178,59 @@ def make_router() -> APIRouter:
         except ValueError:
             return JSONResponse({"error": "That is not a T3 Code thread id."}, status_code=404)
         try:
-            return one_job(await t3.thread_detail(thread_id, messages=MESSAGES))
+            out = one_job(await t3.thread_detail(thread_id, messages=MESSAGES))
         except Exception as e:
             return JSONResponse({"error": f"T3 Code could not show that thread: {str(e)[:200] or type(e).__name__}"}, status_code=502)
+        if out["pending"]:
+            try:
+                out["request"] = page_request(await t3_live.waiting_for(thread_id))
+            except Exception as e:   # the socket is extra: the page still shows the thread
+                out["request_error"] = f"{type(e).__name__}: {str(e)[:160]}"
+        return out
+
+    @router.post("/api/t3/jobs/{thread_id}/respond")
+    async def respond(thread_id: str, request: Request):
+        body = await _body(request)
+        return await _act(t3_live.respond(thread_id, decision=str(body.get("decision") or ""), answer=body.get("answer"),
+                                          ref=str(body.get("ref") or ""), feedback=str(body.get("feedback") or "")))
+
+    @router.post("/api/t3/jobs/{thread_id}/send")
+    async def send(thread_id: str, request: Request):
+        message = str((await _body(request)).get("message") or "").strip()
+        if not message:
+            return JSONResponse({"error": "Write the message first."}, status_code=400)
+        return await _act(t3.send_to_thread(thread_id, message[:MAX_MESSAGE]))
+
+    @router.post("/api/t3/jobs/{thread_id}/stop")
+    async def stop(thread_id: str):
+        return await _act(t3_live.stop(thread_id, "Stopped from Nova's page"))
 
     return router
+
+
+MAX_MESSAGE = 20000
+
+
+def page_request(w: dict | None) -> dict | None:
+    """What the page needs from a waiting request (app/t3_live.describe_request)."""
+    if not w:
+        return None
+    return {key: w[key] for key in ("ref", "kind", "request_kind", "prompt", "reason", "options", "questions", "user_only")}
+
+
+async def _body(request: Request) -> dict:
+    try:
+        body = await request.json()
+    except ValueError:
+        return {}
+    return body if isinstance(body, dict) else {}
+
+
+async def _act(work) -> JSONResponse | dict:
+    """Run one action from the page: {"ok": true, "message"} or {"error"} with a status."""
+    try:
+        return {"ok": True, "message": await work}
+    except (t3_live.Refused, ValueError) as e:
+        return JSONResponse({"error": str(e)[:600]}, status_code=409)
+    except Exception as e:   # T3 Code closed, its CLI missing
+        return JSONResponse({"error": f"T3 Code: {str(e)[:300] or type(e).__name__}"}, status_code=502)

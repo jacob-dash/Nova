@@ -145,6 +145,17 @@ const NOVA_CONFIG = (() => {
   try { return JSON.parse(fs.readFileSync(path.join(ROOT, 'config.json'), 'utf8')); } catch { return {}; }
 })();
 const NOVA = (SET.NOVA_URL || `http://127.0.0.1:${NOVA_CONFIG.port || 8777}`).replace(/\/$/, '');
+/** Whether an address is a plain web address on this PC itself. */
+function onThisPc(address) {
+  try {
+    const url = new URL(address);
+    return ['127.0.0.1', 'localhost', '[::1]'].includes(url.hostname) && /^https?:$/.test(url.protocol) && !url.username && !url.password;
+  } catch { return false; }
+}
+// Her local key for /ws and /api (app/local_token.py), written anew at each of her starts: read every time.
+const novaKey = () => {
+  try { const t = fs.readFileSync(path.join(process.env.LOCALAPPDATA || '', 'waifu', 'nova-local.token'), 'utf8').trim(); return t ? { 'X-Nova-Token': t } : {}; } catch { return {}; }
+};
 
 // -------------------------------------------------------------------- Nova ----
 // What the web page does, minus the page: send what was said, collect her
@@ -158,7 +169,9 @@ class Nova {
   onStop = () => {};    // called when the owner presses the stop key on the PC
 
   async hello() {
-    const reply = await fetch(`${NOVA}/api/status`).catch(() => null);
+    // What the owner says and writes, and her local key with it, goes to this address.
+    if (!onThisPc(NOVA)) throw new Error('NOVA_URL must point at Nova on this PC: http://127.0.0.1:<port>, http://localhost:<port> or http://[::1]:<port>');
+    const reply = await fetch(`${NOVA}/api/status`, { signal: AbortSignal.timeout(15e3) }).catch(() => null);
     if (!reply?.ok) throw new Error(`Nova is not answering at ${NOVA} (start her first)`);
     this.status = await reply.json();
     const tags = [...this.status.emotions, ...(this.status.gestures || [])].join('|');
@@ -170,7 +183,7 @@ class Nova {
     if (this.ws?.readyState === 1) return Promise.resolve();
     const WebSocket = need('ws');
     return new Promise((resolve, reject) => {
-      const ws = new WebSocket(`${NOVA.replace(/^http/, 'ws')}/ws`, { headers: { Origin: NOVA } });
+      const ws = new WebSocket(`${NOVA.replace(/^http/, 'ws')}/ws`, { headers: { Origin: NOVA, ...novaKey() } });
       ws.on('open', () => {
         // Not the page on the PC: Nova shows that page what her tools are
         // doing for us, and keeps sending it what is meant for the page.
@@ -186,7 +199,9 @@ class Nova {
         this.ws = null; this.calls.clear(); this.busy?.finish(); this.onTool(null);
       });
       ws.on('message', (data) => {
-        const msg = JSON.parse(data);
+        let msg = null;
+        try { msg = JSON.parse(data); } catch {}
+        if (!msg || typeof msg !== 'object') return;     // not one of her messages: left alone
         if (msg.type === 'tool_start') this.calls.set(msg.id, msg);
         if (msg.type === 'tool_result') this.calls.delete(msg.id);
         // Tool activity is passed on whichever reply it belongs to: a reply
@@ -209,8 +224,11 @@ class Nova {
    *  call, reason) is asked when a tool needs the owner's OK and resolves to
    *  true or false (without it the answer is no); autoApprove false makes
    *  every tool that is not marked safe ask, as the page's switch does.
-   *  images: pictures that come with the message, each as base64. */
-  async ask(text, onSpeech = () => {}, { onText, onApproval, autoApprove = true, images = null, delivery = null, tools = true } = {}) {
+   *  images: pictures that come with the message, each as base64.
+   *  quoted: the post of hers the message replies to. It travels in its own
+   *  field, apart from the owner's words: such a post can hold anyone's text
+   *  (a lookup result, an alert), and must not pass for something they wrote. */
+  async ask(text, onSpeech = () => {}, { onText, onApproval, autoApprove = true, images = null, delivery = null, tools = true, quoted = '' } = {}) {
     await this.connect();
     // A reply still under way is cut off by the new message. Nova then sends a
     // 'done' for the old one: everything up to and including it is not ours.
@@ -277,13 +295,14 @@ class Nova {
       this.ws.send(JSON.stringify({ type: 'settings', auto_approve: autoApprove }));
       // Pictures go the way the page sends them: base64 in the same message.
       // Nova checks and shrinks them and shows them to her (app/vision.py).
-      this.ws.send(JSON.stringify({ type: 'user', text, delivery, ...(tools ? {} : { tools: false }), ...(images?.length ? { images: images.map((data) => ({ data })) } : {}) }));
+      const replied = [...String(quoted || '').trim()].slice(0, 1500).join('');
+      this.ws.send(JSON.stringify({ type: 'user', text, delivery, ...(tools ? {} : { tools: false }), ...(images?.length ? { images: images.map((data) => ({ data })) } : {}), ...(replied ? { quoted: replied } : {}) }));
     });
   }
 
   /** What was said in a WAV clip, by her own (CPU) speech recognition. */
   async hear(wav) {
-    const reply = await fetch(`${NOVA}/api/stt`, { method: 'POST', headers: { 'Content-Type': 'audio/wav' }, body: wav });
+    const reply = await fetch(`${NOVA}/api/stt`, { method: 'POST', headers: { 'Content-Type': 'audio/wav', ...novaKey() }, body: wav });
     const body = await reply.json().catch(() => ({}));
     if (!reply.ok) throw new Error(`hearing: ${body.error || reply.status}`);
     return String(body.text || '').trim();
@@ -294,7 +313,7 @@ class Nova {
    *  are still playing; aborting the signal drops it. */
   voice(text, emotion, signal) {
     const pending = fetch(`${NOVA}/api/tts`, {
-      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      method: 'POST', headers: { 'Content-Type': 'application/json', ...novaKey() },
       body: JSON.stringify({ text, emotion }), signal,
     });
     pending.catch(() => {});
@@ -579,7 +598,7 @@ const HELP_GROUPS = [
     ['wakeup', '`!wakeup [weekdays] TIME [WHAT]` - a daily wake-up call: I ring you until you answer, then give you the morning brief. A daily reminder that says wake or get up is one too'],
   ]],
   ['My page in a browser (DM only)', [
-    ['weblogin', '`!weblogin` - the link to sign in to my page in a browser with GitHub, from anywhere; `!weblogin off` signs every browser out'],
+    ['weblogin', '`!weblogin` - the link to my page in a browser, from anywhere (sign in at spherein.space); `!weblogin off` closes every open page'],
   ]],
 ];
 const HELP_CALLS = ['Calls (in my call account\'s DM)', [
@@ -1295,15 +1314,74 @@ class OwnerVoice {
 // One hidden browser films her; one ffmpeg turns those pictures plus her
 // voice into the H.264 + Opus stream the call wants. Both are fed from the
 // same clock here, so her lips stay with her words.
+
+/**
+ * Start the hidden browser and attach puppeteer to it.
+ *
+ * puppeteer.launch can't drive Edge here: Edge's first process starts a new
+ * copy of itself and exits with code 0, so the launch fails, and the copy it
+ * left behind kept running. Starting the browser here and attaching through
+ * the DevTools port it writes into its own profile works whichever process
+ * ends up holding it. On stop, the browser is told to close, anything still
+ * running with that profile is killed, and the profile is deleted.
+ */
+async function startBrowser(puppeteer, exe, viewport, stops, extra = []) {
+  const profile = fs.mkdtempSync(path.join(os.tmpdir(), 'nova-call-browser-'));
+  const child = spawn(exe, [
+    '--headless=new', '--remote-debugging-port=0', '--remote-debugging-address=127.0.0.1',
+    `--user-data-dir=${profile}`, '--no-first-run', '--no-default-browser-check',
+    '--disable-extensions', '--disable-sync', '--disable-background-networking',
+    '--disable-component-update', '--disable-default-apps', '--mute-audio',
+    `--window-size=${viewport.width},${viewport.height}`, ...extra, 'about:blank',
+  ], { stdio: 'ignore', windowsHide: true });
+  child.on('error', () => {});
+  let browser = null;
+  const sweep = () => new Promise((done) => {
+    // Every process of this browser has the profile folder in its command line.
+    const needle = path.basename(profile).replace(/'/g, "''");
+    execFile('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command',
+      `Get-CimInstance Win32_Process | Where-Object { $_.CommandLine -like '*${needle}*' -and $_.ProcessId -ne $PID } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }`],
+      { windowsHide: true, timeout: 20000 }, () => done());
+  });
+  const cleanup = async () => {
+    if (browser) await Promise.race([browser.close().catch(() => {}), new Promise((ok) => setTimeout(ok, 5000))]);
+    try { child.kill(); } catch {}
+    await sweep();
+    await new Promise((ok) => setTimeout(ok, 500));
+    try { fs.rmSync(profile, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 }); } catch {}
+  };
+  stops.push(cleanup);
+  const portFile = path.join(profile, 'DevToolsActivePort');
+  const until = Date.now() + 20000;
+  let endpoint = null;
+  while (!endpoint) {
+    try {
+      const [port, wsPath] = fs.readFileSync(portFile, 'utf8').split(/\r?\n/);
+      if (/^\d+$/.test(port) && wsPath) endpoint = `ws://127.0.0.1:${port}${wsPath}`;
+    } catch {}
+    if (endpoint) break;
+    if (Date.now() > until) throw new Error('the browser did not open its DevTools port within 20 s');
+    await new Promise((ok) => setTimeout(ok, 100));
+  }
+  browser = await puppeteer.connect({ browserWSEndpoint: endpoint, defaultViewport: viewport });
+  return browser;
+}
+
 async function startMedia(status) {
   const stops = [];
-  const stop = () => Promise.all(stops.splice(0).reverse().map(async (f) => { try { await f(); } catch {} }));
+  // Asked twice (the call ending while she was still getting ready), it is the same stopping both times.
+  let stopping = null;
+  const stop = () => (stopping ||= Promise.all(stops.splice(0).reverse().map(async (f) => { try { await f(); } catch {} })));
   try {
     // 1. Her page, served on loopback: view.html from here, the rest from ../web.
     const web = path.join(ROOT, 'web');
     const types = { '.html': 'text/html', '.js': 'text/javascript', '.json': 'application/json', '.png': 'image/png', '.jpg': 'image/jpeg', '.svg': 'image/svg+xml' };
     const pages = http.createServer((req, res) => {
-      const name = decodeURIComponent(new URL(req.url, 'http://x').pathname);
+      // Only her own hidden browser asks, by this address: a page on some
+      // other site that points a name at 127.0.0.1 gets nothing.
+      if (!/^(127\.0\.0\.1|localhost)(:\d+)?$/i.test(req.headers.host || '')) return res.writeHead(403).end();
+      let name;
+      try { name = decodeURIComponent(new URL(req.url, 'http://x').pathname); } catch { return res.writeHead(400).end(); }
       const file = name === '/' ? path.join(HERE, 'view.html') : path.join(web, name);
       if (name !== '/' && !file.startsWith(web + path.sep)) return res.writeHead(403).end();
       fs.readFile(file, (err, body) => {
@@ -1321,12 +1399,8 @@ async function startMedia(status) {
       'C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe',
     ].find((p) => fs.existsSync(p));
     if (!exe) throw new Error('no Chrome or Edge found (set DISCORD_BROWSER)');
-    const browser = await puppeteer.launch({
-      executablePath: exe, headless: true,
-      defaultViewport: { width: WIDTH, height: HEIGHT },
-      args: ['--ignore-gpu-blocklist', '--enable-gpu', '--disable-background-timer-throttling', '--disable-renderer-backgrounding'],
-    });
-    stops.push(() => browser.close());
+    const browser = await startBrowser(puppeteer, exe, { width: WIDTH, height: HEIGHT }, stops,
+      ['--ignore-gpu-blocklist', '--enable-gpu', '--disable-background-timer-throttling', '--disable-renderer-backgrounding']);
     const page = (await browser.pages())[0] || await browser.newPage();
     const scene = SET.DISCORD_SCENE ?? 'assets/backgrounds/lived-in-room.jpg';
     const query = new URLSearchParams({ model: status.avatar_model || '', scene });
@@ -1764,8 +1838,9 @@ function onlyOne() {
 /** test, for --selftest-text: { text, answer }, one written message and the
  *  answer to give when she asks for an OK. Nothing signs in to Discord then.
  *  helper, for --helper: what nova-bridge started this copy to do, { action:
- *  'answer' | 'ring', channelId } or { action: 'announce', items }. */
-async function main(test = null, helper = null) {
+ *  'answer' | 'ring', channelId } or { action: 'announce', items }; lines is
+ *  then its stdin (see stdinLines), on which nova-bridge sends the rest. */
+async function main(test = null, helper = null, lines = null) {
   if (!test) {
     if (!on('DISCORD_ENABLED', false)) fail(`The Discord bridge is switched off. Set DISCORD_ENABLED=1 in ${ENV_FILE} to use it.`);
     if (!TOKEN && !BOT_TOKEN) fail(`No DISCORD_BOT_TOKEN (to write to her) or DISCORD_TOKEN (to call her) in ${ENV_FILE}.`);
@@ -1793,6 +1868,11 @@ async function main(test = null, helper = null) {
   let turn = null;      // aborts her current reply when the owner says something new
   let asking = null;    // her request for an OK, waiting in the DM for the owner's yes or no
   let quitting = null;  // the call helper's timer to exit, once its call is over
+  // Settles when the last call's hidden browser and ffmpeg are closed. Nothing
+  // ends this program before that (or five seconds of waiting for it): ended
+  // sooner, the browser is left running with nobody to close it.
+  let tidied = Promise.resolve();
+  const tidy = () => Promise.race([tidied, new Promise((ok) => setTimeout(ok, 5000))]);
   // In a call, her tool cards go into the picture. The log notes when, and how
   // far what is being sent to Discord runs behind what was filmed.
   // A picture she makes with her generate_image tool is posted where she was
@@ -1866,6 +1946,23 @@ async function main(test = null, helper = null) {
       signal.addEventListener('abort', () => settle(false), { once: true });
       say(okQuestion(tool, reason));
     });
+  }
+
+  /** A turn written in a server channel or group chat: its question names the
+   *  tool and what it would do, which is nobody else's business, so it is put
+   *  in the owner's DM and answered there; the channel is only told where to
+   *  look. A DM turn asks where it was written, as before. */
+  const inOwnerDm = (channel) => channel === testChannel || (!channel?.guild && !channel?.guildId
+    && (channel?.type === 'DM' || channel?.type === 1 || channel?.recipientId === OWNER || channel?.recipient?.id === OWNER));
+  async function askOwnerPrivately(tool, reason, say, signal, where) {
+    if (!where || inOwnerDm(where)) return askOwner(tool, reason, say, signal, where);
+    const dm = await ownerChannel(where.client && where.client === bot ? 'bot' : 'user');
+    if (!dm || signal.aborted) {
+      say('That needs your OK, and I could not reach your DM to ask, so I left it alone.');
+      return false;
+    }
+    say('That needs your OK: I asked you in the DM.');
+    return askOwner(tool, reason, (words) => { post(dm, words).catch((e) => log('could not post in the DM:', e.message)); }, signal, dm);
   }
 
   // ---- reminders (see parseReminder). The list lives beside the log; every
@@ -2052,7 +2149,7 @@ async function main(test = null, helper = null) {
    *  cannot gather it. */
   async function briefForSpeech() {
     try {
-      const reply = await fetch(`${NOVA}/api/brief/text?refresh=0&view=0&markdown=0`, { signal: AbortSignal.timeout(90e3) });
+      const reply = await fetch(`${NOVA}/api/brief/text?refresh=0&view=0&markdown=0`, { signal: AbortSignal.timeout(90e3), headers: novaKey() });
       if (!reply.ok) throw new Error(`Nova answered ${reply.status}`);
       return String((await reply.json()).text || '').slice(0, 8000);
     } catch (e) {
@@ -2290,8 +2387,9 @@ async function main(test = null, helper = null) {
 
   /** The owner wrote in a DM, to either account (via says which: 'bot' or
    *  'user'). A ! command is answered here. A yes or no answers the question
-   *  she is waiting on; everything else is something said to her. */
-  function wrote(channel, text, via = 'user', shared = []) {
+   *  she is waiting on; everything else is something said to her. quoted is
+   *  the post of hers the message replies to, when nova-bridge passed one on. */
+  function wrote(channel, text, via = 'user', shared = [], quoted = '') {
     awakeAt = Date.now();     // a wake-up call that is still ringing can stop
     const asked = commandIn(text);
     if (asked) return command(asked, channel, via, false, shared);     // leaves a question she is waiting on open
@@ -2300,15 +2398,15 @@ async function main(test = null, helper = null) {
       asking.settle(answer === true);
       if (answer !== null) return null;
     }
-    if (shared.length) return showed(channel, text, shared);
+    if (shared.length) return showed(channel, text, shared, quoted);
     log(`wrote: ${text.length > 300 ? `${text.slice(0, 300)}…` : text}`);
-    return said(text, { written: channel });
+    return said(text, { written: channel, quoted });
   }
 
   /** The owner sent pictures in the DM (shared, from sharedIn), with or without
    *  words. She is shown them with the words; with none, Nova puts in the
    *  page's own "Look at this." and keeps its [user shared an image] note. */
-  async function showed(channel, text, shared) {
+  async function showed(channel, text, shared, quoted = '') {
     const typed = showTyping(channel);
     let files = [], problems = [];
     try {
@@ -2324,8 +2422,8 @@ async function main(test = null, helper = null) {
         await post(channel, note).catch((e) => log('could not post in the DM:', e.message));
       }
       const images = files.map((file) => fs.readFileSync(file).toString('base64'));
-      if (images.length) await said(text, { written: channel, images });
-      else if (text) await said(`${text}\n[user attached an image that could not be shown to you]`, { written: channel });
+      if (images.length) await said(text, { written: channel, images, quoted });
+      else if (text) await said(`${text}\n[user attached an image that could not be shown to you]`, { written: channel, quoted });
     } finally {
       for (const file of files) try { fs.unlinkSync(file); } catch {}
     }
@@ -2335,7 +2433,7 @@ async function main(test = null, helper = null) {
    *  written is the DM message's channel; stopped is when the owner stopped
    *  talking, for the log's timing of a spoken turn; images are the pictures
    *  that came with a written message, as base64. */
-  async function said(text, { written = null, stopped = 0, images = null, delivery = null, tools = true } = {}) {
+  async function said(text, { written = null, stopped = 0, images = null, delivery = null, tools = true, quoted = '' } = {}) {
     turn?.abort();
     const mine = turn = new AbortController();
     // For the log: how much of what she was saying this cut short.
@@ -2352,6 +2450,15 @@ async function main(test = null, helper = null) {
       posted = posted.then(() => mine.signal.aborted || post(written, words)).catch((e) => log('could not post in the DM:', e.message));
     };
     const typed = written && showTyping(written, () => !!asking);
+    // A spoken turn follows the same rule as a written one, and its questions
+    // go to the DM of the call, where the owner answers yes or no in writing.
+    // And when nothing has checked whose voice it was (the voice check is
+    // switched off, or there is no voiceprint and none is required), anyone
+    // in earshot of the phone can speak a turn: then every tool that is not
+    // marked safe asks, whatever DISCORD_APPROVE_ALL and DISCORD_ASK_FIRST say.
+    const unchecked = !written && (!on('DISCORD_VOICE_CHECK', true) || (!voice.enrolled && !on('DISCORD_REQUIRE_VOICEPRINT', true)));
+    const callDm = call?.channel || null;
+    const sayInCallDm = (words) => { post(callDm, words).catch((e) => log('could not post in the DM:', e.message)); };
     try {
       // The log notes how long she took to start answering a spoken turn.
       const onSound = () => {
@@ -2366,17 +2473,18 @@ async function main(test = null, helper = null) {
         // DISCORD_APPROVE_ALL=1 does away with the question altogether.
         autoApprove: APPROVE_ALL || !on('DISCORD_ASK_FIRST', true),
         images,
+        quoted,
         onText: say,
         onApproval: (tool, reason) => (APPROVE_ALL && !ALWAYS_ASKS.has(tool?.name)
-          ? approveUnasked(tool, reason) : askOwner(tool, reason, say, mine.signal, written)),
-      } : !tools ? { delivery, tools } : APPROVE_ALL ? {
-        // Spoken, in a call. A tool in ALWAYS_ASKS still waits for a written
-        // yes or no, asked for in the DM of the call.
-        onApproval: (tool, reason) => (ALWAYS_ASKS.has(tool?.name) && call?.channel
-          ? askOwner(tool, reason, (words) => post(call.channel, words).catch((e) => log('could not post in the DM:', e.message)), mine.signal, call.channel)
-          : approveUnasked(tool, reason)),
+          ? approveUnasked(tool, reason) : askOwnerPrivately(tool, reason, say, mine.signal, written)),
+      } : !tools ? { delivery, tools } : {
+        // Spoken, in a call. What needs a yes or no waits for a written one,
+        // asked for in the DM of the call; with no DM to ask in, it is a no.
+        autoApprove: !unchecked && (APPROVE_ALL || !on('DISCORD_ASK_FIRST', true)),
+        onApproval: (tool, reason) => (APPROVE_ALL && !unchecked && !ALWAYS_ASKS.has(tool?.name) ? approveUnasked(tool, reason)
+          : callDm ? askOwner(tool, reason, sayInCallDm, mine.signal, callDm) : false),
         delivery,
-      } : { delivery });
+      });
       await posted;
       typed?.();
       if (leaving) {
@@ -2501,7 +2609,9 @@ async function main(test = null, helper = null) {
       }
       await joined;
       if (ring) await channel.ring().catch((e) => log('could not ring:', e.message));
-      const media = await startMedia(status);
+      if (call !== mine) return;                  // hung up before she had begun to
+      mine.starting = startMedia(status);
+      const media = await mine.starting;
       if (call !== mine) return media.stop();     // hung up while she was getting ready
       call.media = media;
       // Not while their voice is being learned: that speech is not a turn.
@@ -2549,7 +2659,8 @@ async function main(test = null, helper = null) {
     turn?.abort();
     old.abort.abort();
     old.ears?.stop();
-    old.media?.stop();
+    // Hung up while she was still getting ready: the browser is closed as soon as it is up.
+    tidied = Promise.resolve(old.media ? old.media.stop() : old.starting?.then((media) => media.stop())).catch(() => {});
     recognizer.stop();
     voice.stop();
     try { streamer.leaveVoice(); } catch {}
@@ -2567,7 +2678,7 @@ async function main(test = null, helper = null) {
   // nova-bridge still reads everything written to her and runs the ! commands
   // itself; the rest it passes on here, one line of JSON on stdin each, so she
   // answers aloud as well as in writing:
-  //   { type: 'wrote', channelId, text, shared, elsewhere }   something said to her
+  //   { type: 'wrote', channelId, text, shared, elsewhere, quoted }   something said to her (quoted: the post of hers it replies to)
   //   { type: 'hangup', channelId }                           !hangup
   //   { type: 'voice', channelId, word, arg }                 !enroll, !forgetvoice
   //   { type: 'announce', items }                             reminders that came due
@@ -2577,7 +2688,9 @@ async function main(test = null, helper = null) {
    *  before then (the owner rings straight back) keeps it: see join(). */
   function quit(ms = 2500) {
     clearTimeout(quitting);
-    quitting = setTimeout(() => {
+    quitting = setTimeout(async () => {
+      await tidy();
+      if (call) return;     // rung again while the last call's browser was closing: it stays for this one
       try { client?.destroy(); } catch {}
       // process.exit() never returned here: after a call, Node hung in its own
       // exit (the native parts of the call libraries) and the helper stayed,
@@ -2604,7 +2717,7 @@ async function main(test = null, helper = null) {
     if (!call) quit(500);       // nothing to stay for: the call never started, or is over already
   }
   if (helper) {
-    readline.createInterface({ input: process.stdin }).on('line', async (line) => {
+    lines.each(async (line) => {
       try {
         const msg = JSON.parse(line);
         if (msg.type === 'announce') return void announce(msg.items || []).catch((e) => log('reminder call failed:', e.message));
@@ -2620,10 +2733,15 @@ async function main(test = null, helper = null) {
         if (msg.type === 'wrote') {
           const shared = Array.isArray(msg.shared) ? msg.shared : [];
           if (msg.elsewhere) wroteElsewhere(channel, String(msg.text), 'user', { me: msg.elsewhere.me, called: !!msg.elsewhere.called, shared });
-          else wrote(channel, String(msg.text), 'user', shared);
+          else wrote(channel, String(msg.text), 'user', shared, typeof msg.quoted === 'string' ? msg.quoted : '');
         }
       } catch (e) { log('call helper:', e.message); }
-    }).on('close', () => { leave(); quit(0); });      // nova-bridge is gone: so is the call
+    }, () => { leave(); quit(0); });      // stdin closed, nova-bridge is gone: so is the call
+    // Something nobody caught: the call is left and the helper ends, rather
+    // than staying half alive with the owner's messages still coming to it.
+    crashed = () => { leave(); quit(0); };
+  } else if (!test) {
+    crashed = () => { leave(); tidy().finally(() => process.exit(1)); };
   }
 
   // ---- writing: the bot account. Conversation in the owner's DM with it, and
@@ -2676,7 +2794,7 @@ async function main(test = null, helper = null) {
     }
   }
   for (const signal of ['SIGINT', 'SIGTERM', 'SIGBREAK']) {
-    process.on(signal, () => { leave(); client?.destroy(); bot?.destroy(); process.exit(0); });
+    process.on(signal, () => { leave(); tidy().finally(() => { try { client?.destroy(); bot?.destroy(); } catch {} process.exit(0); }); });
   }
   if (!client) return;
 
@@ -2732,7 +2850,45 @@ async function main(test = null, helper = null) {
   await client.login(TOKEN);
 }
 
+/** The call helper's stdin, line by line. Its first line can be what
+ *  nova-bridge started it to do, and main() only takes the rest once it has
+ *  signed in: lines that arrive before anyone takes them are held, not lost. */
+function stdinLines() {
+  const held = [];
+  let take = null, closed = false, onClose = () => {};
+  readline.createInterface({ input: process.stdin })
+    .on('line', (line) => { if (take) take(line); else held.push(line); })
+    .on('close', () => { closed = true; onClose(); });
+  return {
+    /** The next line, or null when stdin closed before one came. */
+    first: () => new Promise((resolve) => {
+      if (held.length) return resolve(held.shift());
+      if (closed) return resolve(null);
+      take = (line) => { take = null; onClose = () => {}; resolve(line); };
+      onClose = () => resolve(null);
+    }),
+    /** Every line from here on goes to fn; end is called when stdin closes. */
+    each(fn, end) {
+      take = fn;
+      for (const line of held.splice(0)) fn(line);
+      onClose = end;
+      if (closed) end();
+    },
+  };
+}
+
 process.on('unhandledRejection', (e) => log('error:', e?.stack || e));
+// An error nobody caught leaves the program in no known state. It is logged
+// (through scrub, like every line), the call is left so the hidden browser is
+// closed, and the program ends: main() sets what that takes as `crashed`.
+let crashed = null, crashing = false;
+process.on('uncaughtException', (e) => {
+  try { log('error (not caught):', e?.stack || e); } catch {}
+  if (crashing) return;
+  crashing = true;
+  setTimeout(() => process.exit(1), 10e3).unref();     // it ends, whatever happens next
+  try { if (crashed) crashed(); else process.exit(1); } catch { process.exit(1); }
+});
 const args = process.argv.slice(2);
 if (args[0] === '--selftest') {
   selftest(args[1] || path.join(os.tmpdir(), 'nova-call-test.nut'), args[2] || 'Testing, testing. Can you see me and hear me on your phone?')
@@ -2750,11 +2906,26 @@ if (args[0] === '--selftest') {
 } else if (args[0] === '--vadtest') {
   vadtest(args[1]).then(() => process.exit(0), (e) => fail(`vadtest failed: ${e.message}`));
 } else if (args[0] === '--helper') {
-  // Started by nova-bridge for one call: what to do is JSON, in base64.
-  let order = null;
-  try { order = JSON.parse(Buffer.from(args[1] || '', 'base64').toString('utf8')); } catch {}
-  if (!order?.action) fail('--helper is for nova-bridge to use.');
-  main(null, order).catch((e) => fail(`the call helper could not start: ${e.message}`));
+  // Started by nova-bridge for one call. What to do is JSON: with --stdin the
+  // first line on stdin (a reminder's text is then not in the command line,
+  // where every program on the PC can read it), else base64 as the next
+  // argument, which is how a nova-bridge built before 2026-12-10 says it.
+  process.stdout.on('error', () => {});     // nova-bridge gone: stdin closing says so, and ends this
+  // nova-bridge ends a helper that has printed nothing for 45 seconds (one
+  // that stands still would swallow the owner's messages), so a line goes out
+  // every ten, whatever else is going on.
+  const alive = () => { try { process.stdout.write('{"type":"alive"}\n'); } catch {} };
+  alive();
+  setInterval(alive, 10e3);
+  const lines = stdinLines();
+  (async () => {
+    let order = null;
+    try {
+      order = JSON.parse(args[1] === '--stdin' ? await lines.first() : Buffer.from(args[1] || '', 'base64').toString('utf8'));
+    } catch {}
+    if (!order?.action) fail('--helper is for nova-bridge to use.');
+    await main(null, order, lines);
+  })().catch((e) => fail(`the call helper could not start: ${e.message}`));
 } else {
   main().catch((e) => fail(`could not start: ${e.message}`));
 }

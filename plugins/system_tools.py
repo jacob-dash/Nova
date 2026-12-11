@@ -11,9 +11,9 @@ do those jobs the safe way, with short answers:
     tail_log        the end of a log file, keys masked
     find_files      files by name (Everything's es.exe when set up, else a walk)
 
-Apps come from the App Monitor's registry (app/dashboard.py: the built-ins and
-"services" in config.json). How each restarts is in RESTARTS below; a services
-entry can set its own with "restart": {"task": "Name", "port": 1234} or
+Apps come from the App Monitor's registry (app/dashboard.py: the built-ins, the
+sites in the gateway's sphere.config.json and "services" in config.json). How each
+restarts: its "task" there, else RESTARTS below; a services entry can set its own with "restart": {"task": "Name", "port": 1234} or
 {"script": "path.ps1", "args": [...]} or {"none": "why"}."""
 import asyncio
 import fnmatch
@@ -22,28 +22,26 @@ import re
 import subprocess
 import time
 from pathlib import Path
+from urllib.parse import urlsplit
 
 from app import dashboard, repair, toolkit
 
 HOME = Path.home()
 INFRA = HOME / "Desktop" / "Infrastructure"
+ROOT = Path(__file__).resolve().parent.parent
 NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 DETACHED = getattr(subprocess, "DETACHED_PROCESS", 0) | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
 RESTART_SCRIPT = HOME / ".claude" / "sphere-restart.ps1"
 
-# How each app is restarted. "task": a scheduled task, through sphere-restart.ps1,
-# which waits for the old copy to let go before starting the task (killing the
-# app and running the task at once leaves it down: IgnoreNew drops the run).
+# How each app is restarted. Most run under a scheduled task, named by "task" in the service
+# registry (the site's entry in the gateway's sphere.config.json, or the service's entry in
+# config.json); they restart through sphere-restart.ps1 with the port of their url, which waits for
+# the old copy to let go before starting the task (killing the app and running the task at once
+# leaves it down: IgnoreNew drops the run). Below: the apps restarted some other way, and what a
+# task-run app needs on top of its task.
 RESTARTS = {
-    "auth": {"task": "SphereAuth", "port": 8700},
-    "homepage": {"task": "SphereinSite", "port": 8710},
-    "manga": {"task": "SphereManga", "port": 8799, "note": "Manga can take about 2 minutes to listen again."},
-    "flights": {"task": "Flights", "port": 8840},
-    "vpn": {"task": "SphereVPN", "port": 8850, "note": "Every VPN restart drops connected devices for a few seconds."},
-    "music": {"task": "SphereMusic", "port": 8860},
-    "west": {"task": "SphereWest", "port": 8870},
-    "thread-tracker": {"task": "ThreadTracker", "port": 8875},
-    "orbi": {"task": "Orbi", "port": 8881},
+    "manga": {"note": "Manga can take about 2 minutes to listen again."},
+    "vpn": {"note": "Every VPN restart drops connected devices for a few seconds."},
     "newsmap": {"npm": "restart", "cwd": str(INFRA / "NewsMap"), "note": "Also restarts the vault engine and the Discord bridge; Nova stays up."},
     "nova": {"self": True},
     "streamwall": {"pepsi": "stream wall"},
@@ -51,14 +49,20 @@ RESTARTS = {
                                                      "the user said not to restart it without asking while that is up"},
     "doujinvault": {"none": "NewsMap restarts the vault engine by itself about 15 s after it stops, and it is "
                             "usually locked; leave it to the user"},
-    # Since 2026-12-08 both run under scheduled tasks (Zenith\run-hidden.vbs). The panel is stopped on its own,
+    # Since 2026-12-08 the panel runs under a scheduled task (Zenith\run-hidden.vbs) and is stopped on its own,
     # without its children, so the zenith.exe game instances keep running and re-attach.
-    "zenith": {"task": "SphereNoo", "port": 8080, "keep_children": True,
-               "note": "Game instances keep running and re-attach to the new panel."},
-    "partychat": {"task": "SphereChat", "port": 8090},
+    "zenith": {"keep_children": True, "note": "Game instances keep running and re-attach to the new panel."},
     "anime": {"none": "NewsMap starts Anime again by itself within seconds (server/animesite.js); if it is stuck, a coding agent should look"},
     "hytale": {"none": "the Hytale proxies are Orbi's instances now: restart orbi instead"},
+    # Since 2026-12-09 the gateway runs in k3s (task SphereAuth is disabled and must never be started:
+    # it would replace the signing key every site trusts). A restart rolls its pods one at a time.
+    "auth": {"script": str(ROOT / "scripts" / "k3s-restart.ps1"), "args": ["-Namespace", "sphere", "-Kind",
+             "statefulset", "-Name", "gateway"], "note": "Its two pods restart one at a time; sign-ins keep working."},
+    "cluster": {"none": "the cluster is k3s in WSL: a coding agent should look (sphere-server\k8s README); never "
+                        "wsl --shutdown, and the task SphereCluster must stay running"},
+    "hostlink": {"none": "restart it with Stop-ScheduledTask SphereHostlink, then Start-ScheduledTask SphereHostlink"},
 }
+OTHER_WAYS = ("npm", "self", "pepsi", "none", "script")
 
 ACTIONS = ("status", "logs", "restart")
 
@@ -93,7 +97,12 @@ def _recipe(ctx, service):
     for entry in _settings(ctx).get("services") or []:
         if isinstance(entry, dict) and entry.get("id") == service["id"] and isinstance(entry.get("restart"), dict):
             return entry["restart"]
-    return RESTARTS.get(service["id"])
+    known = RESTARTS.get(service["id"])
+    task = service.get("task")
+    if task and not any(k in (known or {}) for k in OTHER_WAYS):
+        port = service.get("port") or urlsplit(str(service.get("url") or "")).port
+        return {"task": str(task), "port": port, **(known or {})}
+    return known
 
 
 def _restart_risk(args, ctx):
@@ -341,6 +350,68 @@ def _tail(path, lines, contains):
     return head + ":\n" + ("\n".join(rows) or "(none)")
 
 
+# The only variables expanded in a path she gives. Any other %NAME% stays as written: expanding it
+# would put that variable's value (a key, for some) into the answer "There is no file at ...".
+PATH_VARIABLES = ("LOCALAPPDATA", "APPDATA", "USERPROFILE", "TEMP", "TMP", "PROGRAMDATA")
+
+
+def _user_path(text) -> str:
+    """A path as the model wrote it: ~ and the folder variables above expanded, and a network
+    path refused before anything looks at it (even asking whether \\\\server\\share exists looks
+    the server up and signs in to it with this PC's Windows account)."""
+    raw = os.path.expanduser(str(text or "").strip().strip('"'))
+    raw = re.sub(r"%([A-Za-z_][A-Za-z0-9_]*)%",
+                 lambda m: os.environ.get(m[1], m[0]) if m[1].upper() in PATH_VARIABLES else m[0], raw)
+    if raw.replace("/", "\\").startswith("\\\\"):
+        raise ValueError("Network paths (\\\\server\\share) are not opened.")
+    return raw
+
+
+def _service_logs(service):
+    import glob
+    return [f for pattern in service.get("logs") or [] for f in glob.glob(os.path.expandvars(pattern))
+            if os.path.isfile(f)]
+
+
+def _log_target(ctx, text):
+    """(file, app) for what tail_log was given: a path, or an app's name (its newest log).
+    file is None when the app lists no log. Raises ValueError for a network path."""
+    raw = _user_path(text)
+    path = Path(raw)
+    if not path.is_absolute() or not path.exists():
+        service, _ = _pick(ctx, raw)
+        if service:
+            files = _service_logs(service)
+            return (Path(max(files, key=os.path.getmtime)) if files else None), service
+        if not path.is_absolute():
+            path = HOME / path
+    return path, None
+
+
+def _is_app_log(ctx, path) -> bool:
+    """One of the files the monitored apps list as their logs."""
+    real = os.path.normcase(os.path.realpath(path))
+    for service in _services(ctx):
+        for pattern in service.get("logs") or []:
+            if fnmatch.fnmatch(real, os.path.normcase(os.path.realpath(os.path.expandvars(pattern)))):
+                return True
+    return False
+
+
+def _tail_risk(args, ctx):
+    """An app's log, or any .log file, is read unasked. Anything else that merely has a text
+    suffix (notes, exports, an app's state file) is only read with the user's OK."""
+    try:
+        path, service = _log_target(ctx, args.get("path"))
+    except ValueError:
+        return None   # refused when it runs
+    if service or path is None:
+        return None
+    if path.suffix.lower() == ".log" or _is_app_log(ctx, path):
+        return None
+    return f"read {path.name}, which is not one of the apps' log files"
+
+
 @toolkit.tool(
     "tail_log",
     "Read the end of a log file: its newest lines, with keys and tokens masked. Give a path, or an app "
@@ -350,24 +421,17 @@ def _tail(path, lines, contains):
         "lines": ("integer", "Optional. How many lines, 5 to 200 (default 40)"),
         "contains": ("string", "Optional. Only lines containing this text, such as error"),
     },
-    required=["path"], approval="safe", keywords=("log", "logs", "tail"),
+    required=["path"], approval="safe", risk=_tail_risk, keywords=("log", "logs", "tail"),
 )
 async def tail_log(args, ctx):
     lines = max(5, min(200, int(args.get("lines") or 40)))
     contains = str(args.get("contains") or "").strip()
-    raw = os.path.expandvars(os.path.expanduser(str(args["path"]).strip().strip('"')))
-    path = Path(raw)
-    if not path.is_absolute() or not path.exists():
-        service, _ = _pick(ctx, raw)
-        if service:
-            import glob
-            files = [f for pattern in service.get("logs") or [] for f in glob.glob(os.path.expandvars(pattern))
-                     if os.path.isfile(f)]
-            if not files:
-                return f"No log file is listed for {service['name']}."
-            path = Path(max(files, key=os.path.getmtime))
-        elif not path.is_absolute():
-            path = HOME / path
+    try:
+        path, service = _log_target(ctx, args["path"])
+    except ValueError as e:
+        return f"Not read: {e}"
+    if path is None:
+        return f"No log file is listed for {service['name']}."
     return await asyncio.to_thread(_tail, path, lines, contains)
 
 
@@ -445,9 +509,15 @@ async def find_files(args, ctx):
     limit = max(1, min(100, int(args.get("limit") or 30)))
     kind = str(args.get("kind") or "any").lower()
     kind = kind if kind in ("file", "folder") else "any"
+    if pattern[0] in "-/":
+        # Everything's es.exe would read it as one of its options (-export-txt writes a file).
+        return "Give part of a file name; a name cannot start with - or /."
     folder = str(args.get("folder") or "").strip()
     if folder:
-        roots, skip = [Path(os.path.expandvars(os.path.expanduser(folder)))], ()
+        try:
+            roots, skip = [Path(_user_path(folder))], ()
+        except ValueError as e:
+            return f"Not searched: {e}"
     else:   # the user's own folders first; AppData only when named
         roots = [d for d in (HOME / "Desktop", HOME / "Documents", HOME / "Downloads", HOME / "Pictures",
                              HOME / "Videos", HOME / "Music") if d.is_dir()] + [HOME]

@@ -2,12 +2,15 @@
 import asyncio
 import io
 import os
+import time
 from pathlib import Path
 from urllib.parse import urlsplit
 
-from app import toolkit, web
+from app import public_proxy, toolkit, web
 
 _driver = _context = None
+_verdicts = {}          # host -> (monotonic time, public?): the route check's memory (see _public_only)
+VERDICT_SECONDS = 30
 _pages = {}
 _lock = asyncio.Lock()
 
@@ -28,8 +31,10 @@ async def context(ctx):
         _driver = await async_playwright().start()
         profile = Path(os.environ.get("LOCALAPPDATA", Path.home() / ".local/share")) / "waifu/browser-profile"
         try:
+            # Every request leaves through the public-only proxy, which resolves and checks each
+            # host itself (app/public_proxy.py), so a page cannot reach this PC or the network.
             _context = await _driver.chromium.launch_persistent_context(
-                str(profile), headless=False, accept_downloads=False,
+                str(profile), headless=False, accept_downloads=False, **await public_proxy.launch_options(),
             )
             _context.set_default_timeout(10000)
             await _context.route("**/*", _public_only)
@@ -42,12 +47,25 @@ async def context(ctx):
 
 async def _public_only(route):
     """Pages in this browser are read back to her, so no page (and no redirect)
-    may take a tab to this PC or the local network: her own server, routers."""
+    may take a tab to this PC or the local network: her own server, routers.
+    Every request is checked, not only navigations: a page's own fetch, script or
+    frame too. The verdict per host is kept a short while to spare a lookup per
+    request; the proxy the browser goes through checks each connection again at
+    the moment it dials, so a name that changes its answer gains nothing."""
     request = route.request
-    if request.is_navigation_request() and request.url.startswith(("http:", "https:")):
-        try:
-            await web._check_public(request.url)
-        except web.WebError:
+    if request.url.startswith(("http:", "https:")):
+        host = (urlsplit(request.url).hostname or "").lower()
+        kept = _verdicts.get(host)
+        if kept is None or time.monotonic() - kept[0] > VERDICT_SECONDS:
+            try:
+                await web._check_public(request.url)
+                kept = (time.monotonic(), True)
+            except web.WebError:
+                kept = (time.monotonic(), False)
+            if len(_verdicts) > 2000:
+                _verdicts.clear()
+            _verdicts[host] = kept
+        if not kept[1]:
             await route.abort("blockedbyclient")
             return
     await route.continue_()

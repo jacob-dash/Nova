@@ -165,6 +165,22 @@ pub fn ok_question(call: Option<&Value>, reason: Option<&str>, minutes: u64) -> 
     lines.join("\n")
 }
 
+/// The same question where other people can read it (a server channel, a
+/// group chat): the tool's name only. What it would do (a command, a file's
+/// content) goes to the owner's DM with the full question.
+pub fn ok_notice(call: Option<&Value>, minutes: u64) -> String {
+    let name: String = call
+        .and_then(|c| c.get("name"))
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-')
+        .take(64)
+        .collect();
+    let name = if name.is_empty() { "a tool".to_string() } else { format!("`{name}`") };
+    format!("**I need your OK first** to use {name}. The details are in our DM. Reply **yes** or **no**, here or there. No answer in {minutes} minutes counts as no.")
+}
+
 // ---------------------------------------------------------------- commands ----
 // Messages that start with ! and one of these words are answered here and
 // never reach Nova. Anything else, an unknown !word included, is conversation.

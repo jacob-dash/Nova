@@ -288,7 +288,8 @@ class RegistryTests(unittest.IsolatedAsyncioTestCase):
             {"id": "streamwall", "project": "Pepsi", "logs": ["C:\\x\\stream-wall.log"]},
             {"id": "Bad Id", "url": "http://127.0.0.1:1"}, "junk"]})
         services = {s["id"]: s for s in monitor.services()}
-        self.assertEqual(list(services), ["newsmap", "marketwall", "nova", "streamwall", "hytale", "bluedial", "relay"])
+        self.assertEqual(list(services), ["newsmap", "marketwall", "nova", "streamwall", "hytale", "cluster", "hostlink",
+                                          "bluedial", "relay"])
         self.assertEqual((services["streamwall"]["project"], services["streamwall"]["kind"]), ("Pepsi", "streamwall"))
         self.assertEqual((services["bluedial"]["kind"], services["bluedial"]["process"], services["relay"]["kind"]), ("http", ["bluedial.exe"], "tcp"))
         answers = {"/health": httpx.Response(200, json={"ok": True})}

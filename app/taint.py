@@ -25,18 +25,38 @@ is a new turn they wrote themselves, and it runs normally.
 
 Screenshots and window captures do not count as outside text here, so looking
 at the screen and then clicking (computer use) keeps working.
+
+Later turns: the outside text stays in the conversation she is shown until it is
+folded into the summary, so a new message from the owner ("thanks") does not make
+it harmless. A turn that starts with such text still in view is "wary": the same
+tools are not refused, but each such call waits for the owner's OK with the reason
+shown, auto-approve or not (caution() below). An outbound call may still use any
+address written in that earlier text or in the owner's message without asking.
+
+Every tool is sorted twice: its result is outside text or not (SOURCES, SOURCE_WHEN,
+PATH_SOURCES, OWN_RESULTS) and it changes things or not (ACTING, ACTING_WHEN, HARMLESS).
+tests/test_taint.py fails while any tool is unsorted, and at run time an unsorted tool
+counts as both (fail closed), so a new plugin is guarded before anyone thinks about it.
+File tools and PowerShell count as outside text when they read a folder that holds other
+people's files (Downloads, Temp, attachments, package caches) or fetch from the internet.
+
+What a tool says back about its own arguments is not outside text: before a
+result is added to what the turn has seen, the call's own argument values are
+taken out of it (own_words_removed), so a tool that echoes a URL or a search
+word cannot be used to make an address count as "already written".
 """
 import html
 import re
+from urllib.parse import unquote
 
 # Tools whose results are text written by someone else.
 SOURCES = {
     "read_web_page", "web_search", "browser_control", "expand_url", "expand_url_remote", "capture_public_page",
     "web_archive", "youtube_transcript", "check_email", "ask_email", "mcp_call", "mcp_discover", "t3_show",
     "t3_threads", "t3_team_status", "knowledge_search", "read_clipboard", "research_job", "start_research",
-    "search_research", "read_public_record", "inspect_url_private", "newsmap_news", "newsmap_notes",
+    "search_research", "read_public_record", "newsmap_news", "newsmap_notes",
     "osint_lookup", "oracle_research", "harvest_domain", "discord_archive", "discord_public_search",
-    "import_burp_report", "job_search", "site_fingerprint", "crawl_site", "extract_web_data",
+    "import_burp_report", "job_search", "site_fingerprint", "crawl_site", "extract_web_data", "scrape_page",
     # 4chan subjects, Discord/Telegram/mail, calendar invites, stream and video titles
     "thread_tracker", "messenger_dock", "check_calendar", "stream_wall", "media_control",
     # agents' reports and briefings built from news, mail and agents
@@ -48,7 +68,60 @@ SOURCES = {
     "minecraft_zenith",
     # app logs carry request lines and messages from whoever reached the app
     "tail_log",
+    # Discord servers' channels and messages, nearby Wi-Fi names, AbuseIPDB comments, public profile
+    # bios, hotel and car listings, DNS/TXT/certificate names an outside domain's owner picked, and
+    # imported recordings' transcripts (a YouTube or Loom video is a stranger's words)
+    "discord_relays", "wireless_network_info", "ip_reputation", "blackbird_account_search", "hotels",
+    "car_rental", "find_subdomains", "map_domain_hosts", "email_domain_info", "microsoft_tenant_lookup",
+    "recording_import",
 }
+# Tools whose result is outside text only for some calls: (argument, values that make it so).
+SOURCE_WHEN = {
+    "sphere_app": ("action", {"logs"}),                           # status is her own monitor's view
+    "windows_accessibility": ("action", {"windows", "inspect"}),  # window titles and control text (web pages, chats)
+}
+# Tools whose results are the owner's own data or Nova's own, never a stranger's words. Every tool
+# is in exactly one of SOURCES, SOURCE_WHEN, OWN_RESULTS and PATH_SOURCES (tests/test_taint.py), and a
+# tool in none of them, such as a new plugin nobody sorted yet, counts as a source (fail closed).
+OWN_RESULTS = {
+    "anime_site", "app_bookmark", "approval_rules", "background_task", "briefing_schedule", "bug_hunt",
+    "canary_manage", "cancel_reminder", "case_report", "computer_click", "computer_key", "computer_type",
+    "crypto_wallet_lookup", "dev_method", "dnssec_observe", "dork_queries", "edit_memory", "email_account_check",
+    "flights", "flights_watch", "generate_image", "get_weather", "hytale_command", "hytale_hotwire",
+    "hytale_module_guide", "hytale_modules", "icm_design", "infostealer_exposure", "inspect_url_private",
+    "investigation_item", "ip_information", "knowledge_manage", "learn_skill", "list_dns_records",
+    "list_reminders", "list_subdomains", "list_zone_settings", "look_at_window", "market_wall",
+    "minecraft_command", "minecraft_hotwire", "minecraft_module_guide", "minecraft_modules", "minecraft_stash",
+    "minecraft_stash_order", "ongoing_topic", "osint_status", "parity_port", "parity_watch",
+    "people_search_sources", "phone_information", "plan_usage", "point_at_screen", "public_discord_search_links",
+    "public_record_sources", "publish_subdomain", "quiet_company", "recording_to_agent", "remove_subdomain",
+    "research_watch", "risk_advisories", "risk_register", "run_routine", "save_routine", "schedule",
+    "screen_recording", "security_workbench", "send_screenshots", "service_repair", "set_reminder",
+    "set_zone_setting", "sherlock_search", "sherlock_status", "signal_observations", "skill", "skill_write",
+    "system_status", "t3_answer", "t3_stop", "t3_team_manage", "t3_team_start", "thread_track", "thread_untrack",
+    "undo_file", "url_safety_check", "usage_watch", "user_model", "vin_lookup", "volume_control",
+    "watch_something", "webcam_information", "where_were_we", "window_control",
+    # built in (app/tools.py)
+    "find_tools", "forget", "look_at_screen", "newsmap_anime_add", "newsmap_anime_list", "newsmap_anime_remove",
+    "open", "remember", "search_memory", "t3_archive", "t3_create_project", "t3_projects", "t3_send", "t3_start",
+    "usage_report", "use_tool", "write_file",
+    # outside text only when online or reading an outside place: see from_outside_place / _online_code
+    "run_code",
+}
+# Tools that read a place on this PC: outside text when that place holds other people's files
+# (downloads, temp files, mail attachments, package caches) or the call fetches from the internet.
+PATH_SOURCES = {"read_file": ("path",), "list_directory": ("path",), "find_files": ("folder",),
+                "run_powershell": ("command",)}
+OUTSIDE_FOLDERS = {"downloads", "temp", "tmp", "inetcache", "attachments", "telegram desktop", "node_modules",
+                   "site-packages", "dist-packages", "recordings", "outlook files", "content.outlook"}
+OUTSIDE_FILES = (".eml", ".msg", ".mhtml", ".mht")
+# A folder name standing as a whole path part (C:\Users\x\Downloads\a.txt, $env:TEMP\b, ~/Downloads),
+# or a saved mail or web page anywhere.
+OUTSIDE_PLACE = re.compile(
+    r"(?:^|[\\\s\"':;=(%])(?:" + "|".join(re.escape(f) for f in sorted(OUTSIDE_FOLDERS)) + r")(?=[\\\s\"';|)%]|$)"
+    r"|(?:" + "|".join(re.escape(e) for e in OUTSIDE_FILES) + r")(?=[\s\"';|)]|$)", re.I)
+FETCHES = re.compile(r"https?://|\b(invoke-webrequest|invoke-restmethod|iwr|irm|curl(\.exe)?|wget|"
+                     r"start-bitstransfer|downloadstring|downloadfile|git\s+clone)\b", re.I)
 # A result carrying one of the untrusted-content notes (web.UNTRUSTED, the mail
 # note, "untrusted data") counts too, whichever tool gave it.
 MARK = "untrusted"
@@ -59,19 +132,58 @@ ACTING = {
     "run_powershell", "write_file", "computer_click", "computer_key", "computer_type", "window_control",
     "windows_accessibility", "run_routine", "background_task", "service_repair",
     # start or steer agents that have full access
-    "t3_start", "t3_send", "t3_create_project", "t3_archive", "t3_team_start", "t3_team_manage", "parity_port",
+    "t3_start", "t3_send", "t3_answer", "t3_stop", "t3_create_project", "t3_archive", "t3_team_start", "t3_team_manage", "parity_port",
     "screen_recording", "recording_to_agent", "recording_import", "bug_hunt", "icm_design", "dev_method",
     # what lasts into every later turn (ongoing_topic's detail goes into every system prompt)
     "remember", "edit_memory", "forget", "save_routine", "knowledge_manage", "ongoing_topic",
     "set_reminder", "cancel_reminder", "app_bookmark", "quiet_company",
+    # her own instructions for later (skills), what she does unattended, her rules, and undoing a write
+    "skill_write", "learn_skill", "schedule", "approval_rules", "undo_file", "user_model",
     # put things on the internet or send them away
     "publish_subdomain", "remove_subdomain", "set_zone_setting", "send_screenshots", "mcp_call",
     "canary_manage", "anime_site", "thread_track", "thread_untrack",
+    # its prompt goes to OpenAI through Codex, so it could carry text it read out of the house
+    "generate_image",
     # change accounts, watches and schedules
     "newsmap_anime_add", "newsmap_anime_remove", "flights_watch", "watch_something", "research_watch",
     "briefing_schedule", "risk_register",
     # game clients
     "minecraft_command", "minecraft_hotwire", "minecraft_stash_order", "hytale_command", "hytale_hotwire",
+}
+# Tools that change something only for some calls: (argument, values that do; None = any value given).
+ACTING_WHEN = {
+    "discord_relays": ("action", {"add_account", "scan", "apply"}),   # signs an account in, spends model calls, makes rules
+    "parity_watch": ("action", {"check", "dismiss", "pause", "resume"}),
+    "sphere_app": ("action", {"restart"}),
+    "usage_watch": ("enabled", None),
+    "newsmap_notes": ("action", {"add"}),
+}
+# Tools that change nothing that lasts beyond her own notes. Every tool is in exactly one of ACTING,
+# ACTING_WHEN and HARMLESS (tests/test_taint.py); a tool in none of them is held like ACTING.
+HARMLESS = {
+    "ask_email", "blackbird_account_search", "browser_control", "capture_public_page", "car_rental", "case_report",
+    "check_calendar", "check_email", "coding_agents", "crawl_site", "crypto_wallet_lookup", "daily_briefing",
+    "discord_archive", "discord_public_search", "discord_user_lookup", "dnssec_observe", "domain_email_search",
+    "dork_queries", "email_account_check", "email_domain_info", "expand_url", "expand_url_remote",
+    "extract_web_data", "find_files", "find_subdomains", "flights", "get_weather", "github_contact_emails",
+    "github_identity_links", "gravatar_profile", "harvest_domain", "hotels", "hytale_module_guide",
+    "hytale_modules", "import_burp_report", "infostealer_exposure", "inspect_file_metadata", "inspect_url_private",
+    "investigation", "investigation_item", "ip_information", "ip_reputation", "job_search", "knowledge_search",
+    "list_dns_records", "list_reminders", "list_subdomains", "list_zone_settings", "look_at_window",
+    "lookup_company_registry", "map_domain_hosts", "market_wall", "media_control", "mcp_discover",
+    "messenger_dock", "microsoft_tenant_lookup", "minecraft_module_guide", "minecraft_modules", "minecraft_stash",
+    "minecraft_zenith", "morning_brief", "oracle_research", "osint_catalog", "osint_lookup", "osint_status",
+    "people_search_sources", "phone_information", "plan_usage", "point_at_screen", "public_discord_search_links",
+    "public_record_sources", "read_clipboard", "read_public_record", "research_job", "reverse_image_search",
+    "risk_advisories", "run_code", "scrape_page", "search_people", "search_phone", "search_public_records",
+    "search_research", "security_workbench", "sherlock_search", "sherlock_status", "signal_observations",
+    "site_fingerprint", "skill", "start_research", "steam_profile", "stream_wall", "system_status",
+    "t3_team_status", "tail_log", "thread_tracker", "url_safety_check", "vin_lookup", "volume_control",
+    "web_archive", "webcam_information", "where_were_we", "whois_lookup", "wireless_network_info", "youtube_transcript",
+    # built in (app/tools.py)
+    "find_tools", "list_directory", "look_at_screen", "newsmap_anime_list", "newsmap_news",
+    "open", "read_file", "read_web_page", "search_memory", "t3_projects", "t3_show", "t3_threads",
+    "usage_report", "use_tool", "web_search",
 }
 
 # Tools that send something to an address she chooses, and the arguments that
@@ -84,7 +196,8 @@ OUTBOUND = {
     "whois_lookup": ("domain",), "find_subdomains": ("domain",), "map_domain_hosts": ("domain", "hosts"),
     "dnssec_observe": ("domain",), "domain_email_search": ("domain",), "harvest_domain": ("domain",),
     "email_domain_info": ("target",), "microsoft_tenant_lookup": ("query",), "osint_lookup": ("target",),
-    "oracle_research": ("query",), "crawl_site": ("url",), "extract_web_data": ("urls",),
+    "oracle_research": ("query",), "crawl_site": ("url", "urls"), "extract_web_data": ("urls",),
+    "scrape_page": ("url",),
 }
 
 HELD = ("Not run: this turn has read text from outside (a web page, email, agent or MCP result), so tools "
@@ -96,8 +209,72 @@ HELD_OUT = ("Not run: this turn has read text from outside, and this call would 
             "them to say so if they want it done.")
 
 
-def brings_outside_text(name: str, result: str) -> bool:
-    return name in SOURCES or MARK in str(result)[:4000].lower()
+# Why a call waits for the owner in a wary turn (shown on the approval card and in the Discord question).
+CAUTION = ("text from outside (a web page, email or agent report) is still in this conversation, "
+           "so anything that changes things is checked with you first")
+CAUTION_OUT = ("it would send '{value}' to an address that is in neither your message nor anything "
+               "she has read in this conversation")
+
+
+def _family(name: str) -> bool:
+    # A family name (cloudflare, game_bot...) is rewritten into its member before any check here;
+    # it only reaches this module when that failed, and then nothing ran.
+    from . import toolkit
+    return bool(getattr(toolkit.registry.get(name), "family", None))
+
+
+def _matches(rule, args) -> bool:
+    key, values = rule
+    value = (args or {}).get(key)
+    if values is None:
+        return value is not None and value != ""
+    return str(value or "").strip().lower() in values
+
+
+def from_outside_place(name: str, args) -> bool:
+    """A file tool reading a folder that holds other people's files, a PowerShell command that
+    fetches from the internet or reads such a folder, or a sandboxed program given the internet."""
+    if _online_code(name, args):
+        return True
+    keys = PATH_SOURCES.get(name)
+    if not keys:
+        return False
+    for key in keys:
+        for value in _values((args or {}).get(key)):
+            if name == "run_powershell" and FETCHES.search(value):
+                return True
+            if OUTSIDE_PLACE.search(value.replace("/", "\\")):
+                return True
+    return False
+
+
+def sorted_as_source(name: str) -> bool:
+    return name in SOURCES or name in SOURCE_WHEN or name in OWN_RESULTS or name in PATH_SOURCES
+
+
+def sorted_as_acting(name: str) -> bool:
+    return name in ACTING or name in ACTING_WHEN or name in HARMLESS
+
+
+def brings_outside_text(name: str, result: str, args=None) -> bool:
+    """Whether this result is text someone else wrote. args: the call's arguments, when known
+    (stored rows from before a restart have none, and are judged by the name and the mark)."""
+    if name in SOURCES or MARK in str(result)[:4000].lower():
+        return True
+    if name in SOURCE_WHEN:
+        return args is None or _matches(SOURCE_WHEN[name], args)
+    if args is not None and from_outside_place(name, args):
+        return True
+    return not sorted_as_source(name) and not _family(name)   # not sorted yet: fail closed
+
+
+def acts(name: str, args) -> bool:
+    """Whether this call changes something, as far as the guard is concerned."""
+    if name in ACTING or _online_code(name, args) or interacting(name, args):
+        return True
+    if name in ACTING_WHEN:
+        return _matches(ACTING_WHEN[name], args)
+    return not sorted_as_acting(name) and not _family(name)    # not sorted yet: fail closed
 
 
 def _seen_text(seen) -> str:
@@ -136,6 +313,69 @@ def unseen_value(name: str, args, seen) -> str | None:
     return None
 
 
+def own_words_removed(text: str, args) -> str:
+    """The result without the call's own argument values (as given, and URL-decoded),
+    so that what a tool repeats back is not mistaken for text it fetched."""
+    text = str(text)
+    values = set()
+
+    def walk(value):
+        if isinstance(value, dict):
+            for item in value.values():
+                walk(item)
+        elif isinstance(value, (list, tuple)):
+            for item in value:
+                walk(item)
+        elif isinstance(value, str):
+            for form in (value, unquote(value), html.escape(value)):
+                form = form.strip()
+                if len(form) >= 6:
+                    values.add(form)
+                    # each address inside a longer value (a list of URLs, a sentence with a link)
+                    values.update(t for t in re.split(r"[\s,]+", form) if len(t) >= 6 and ("." in t or "/" in t))
+
+    walk(args)
+    for value in sorted(values, key=len, reverse=True):
+        # Only where it stands alone: a link on the page that merely starts with the address
+        # that was asked for (https://site/docs after https://site) was written by the page.
+        text = re.sub(r"(?<![\w/.%-])" + re.escape(value) + r"(?![\w/?&=%#-]|\.\w)", " ", text, flags=re.IGNORECASE)
+    return text
+
+
+def _online_code(name: str, args) -> bool:
+    # run_code is harmless in its sandbox until it is given the internet: then the program text
+    # (and any file handed to it) can leave, to an address no word check can read out of code.
+    return name == "run_code" and bool((args or {}).get("network"))
+
+
+def interacting(name: str, args) -> bool:
+    """A scrape whose browser actions click, type, press keys or run a script acts on
+    the site (submits a form, sends what is typed), so it counts as changing things."""
+    if name != "scrape_page":
+        return False
+    from . import site_reader, web
+
+    try:
+        return site_reader.interacts(site_reader.parse_actions((args or {}).get("actions")))
+    except web.WebError:
+        return False   # refused by the tool itself before anything runs
+
+
+def caution(name: str, args, seen=()) -> str | None:
+    """In a wary turn (outside text from an earlier turn is still in view): why this
+    call must have the owner's OK first, or None when it may run as usual."""
+    if name == "open":
+        target = str((args or {}).get("target") or "").strip().strip('"').lower()
+        if not target.startswith(("http://", "https://")):
+            return CAUTION
+    elif acts(name, args):
+        return CAUTION
+    value = unseen_value(name, args, seen)
+    if value is not None:
+        return CAUTION_OUT.format(value=value)
+    return None
+
+
 def refusal(name: str, args, seen=()) -> str | None:
     """Why this call is not run in a turn that has read outside text, or None.
 
@@ -145,7 +385,7 @@ def refusal(name: str, args, seen=()) -> str | None:
         target = str((args or {}).get("target") or "").strip().strip('"').lower()
         if not target.startswith(("http://", "https://")):
             return HELD   # files and programs are not opened; a link may be, see below
-    elif name in ACTING:
+    elif acts(name, args):
         return HELD
     value = unseen_value(name, args, seen)
     if value is not None:

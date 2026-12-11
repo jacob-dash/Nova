@@ -203,6 +203,30 @@ impl Cfg {
     }
 }
 
+/// Whether an address is a plain web address on this PC itself: 127.0.0.1,
+/// localhost or [::1], with no name and password in it.
+fn on_this_pc(address: &str) -> bool {
+    let Ok(url) = reqwest::Url::parse(address) else { return false };
+    // The parsed host is already in one spelling: lower case, an IPv4 address in dotted form.
+    let local = matches!(url.host_str(), Some("127.0.0.1" | "localhost" | "[::1]"));
+    local && matches!(url.scheme(), "http" | "https") && url.username().is_empty() && url.password().is_none()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::on_this_pc;
+
+    #[test]
+    fn nova_is_only_ever_reached_on_this_pc() {
+        for good in ["http://127.0.0.1:8777", "http://localhost:8777", "http://LOCALHOST:8777", "http://[::1]:8777", "http://0x7f.0.0.1:8777"] {
+            assert!(on_this_pc(good), "{good}");
+        }
+        for bad in ["", "127.0.0.1:8777", "http://192.168.1.5:8777", "http://nova.example.com", "http://127.0.0.1.example.com:8777", "http://localhost.example.com", "http://user:pw@127.0.0.1:8777", "http://127.0.0.1@example.com:8777", "ws://127.0.0.1:8777", "http://[::2]:8777"] {
+            assert!(!on_this_pc(bad), "{bad}");
+        }
+    }
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let cfg = Cfg::load();
@@ -267,8 +291,12 @@ fn main() {
         }
         other => fail(&format!("I do not know {other}. See the top of src/main.rs for what there is.")),
     };
+    // What the owner writes, and Nova's local key with it, goes to this address.
+    if !on_this_pc(&cfg.nova) {
+        fail("NOVA_URL must point at Nova on this PC: http://127.0.0.1:<port>, http://localhost:<port> or http://[::1]:<port>. Fix or remove it in discord.env.");
+    }
     let testing = test.is_some();
-    let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().expect("the runtime could not start");
+    let runtime =tokio::runtime::Builder::new_current_thread().enable_all().build().expect("the runtime could not start");
     let done = tokio::task::LocalSet::new().block_on(&runtime, bridge::run(cfg, test));
     match done {
         Ok(()) => std::process::exit(0),

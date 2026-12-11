@@ -24,6 +24,8 @@ import time
 from datetime import datetime
 from pathlib import Path
 
+from .proc import kill_tree
+
 NO_WINDOW = 0x08000000   # subprocess.CREATE_NO_WINDOW
 ROOT = Path(os.environ.get("LOCALAPPDATA", Path.home())) / "waifu" / "recordings"
 CLI_JS = Path(os.environ.get("APPDATA", Path.home())) / "npm" / "node_modules" / "@clipy" / "cli" / "dist" / "index.js"
@@ -254,7 +256,7 @@ async def _finish(take: Take, on_finish):
         try:
             out, _ = take.proc.communicate(timeout=take.max_seconds + BUILD_TIMEOUT)
         except subprocess.TimeoutExpired:
-            take.proc.kill()
+            kill_tree(take.proc)
             out, _ = take.proc.communicate()
         return out.decode("utf-8", "replace")
 
@@ -298,7 +300,7 @@ async def stop(cancel: bool = False, timeout: float = BUILD_TIMEOUT) -> Take:
     if not take.done.is_set():
         take.stopped_by = "cancel" if cancel else "user"
         if cancel:
-            take.proc.kill()
+            await asyncio.to_thread(kill_tree, take.proc)
         else:
             await asyncio.to_thread(_end_input, take)
     await asyncio.wait_for(take.done.wait(), timeout)

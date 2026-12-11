@@ -22,8 +22,10 @@
       method, headers: { 'Content-Type': 'application/json' },
       ...(body === undefined ? {} : { body: JSON.stringify(body) }),
     });
-    const value = await response.json();
-    if (!response.ok) throw new Error(typeof value.detail === 'string' ? value.detail : 'Could not save this change. Check the fields.');
+    // A sign-in page or a proxy's error page is no answer of hers (poll.js; a page without it reads the JSON itself).
+    const value = await (window.NovaPoll ? NovaPoll.json(response) : response.json().catch(() => undefined));
+    if (value === undefined) throw new Error('Nova did not answer. Try again in a moment.');
+    if (!response.ok) throw new Error(typeof value?.detail === 'string' ? value.detail : 'Could not save this change. Check the fields.');
     return value;
   }
   async function act(action) {
@@ -179,14 +181,83 @@
     });
     return form;
   }
+  function when(stamp) { return stamp ? new Date(stamp * 1000).toLocaleString() : 'never'; }
+  function skillForm(item) {
+    const form = el('form');
+    const name = field(form, 'name', 'Name', item?.id || ''); name.required = true; name.maxLength = 60; name.readOnly = !!item;
+    const use = field(form, 'when', 'When it applies (one sentence)', item?.when || ''); use.required = true; use.maxLength = 300;
+    const body = field(form, 'body', 'Steps, pitfalls and how to check', item?.body || 'Steps:\n1. \n\nPitfalls:\n- \n\nCheck:\n- ', 'textarea');
+    body.required = true; body.maxLength = 3400; body.style.minHeight = '220px';
+    submit(form, item ? 'Save changes' : 'Add skill', () => api('/skills', 'POST', { name: name.value, when: use.value, body: body.value }));
+    return form;
+  }
+  function skillCard(item) {
+    const waiting = item.state === 'proposed' || !!item.pending;
+    const node = card(item.id, item.when, item.state === 'active' ? (item.locked ? 'locked' : '') : item.state);
+    const by = { review: 'written after a job', nova: 'written by Nova', learned: 'learned from a source', owner: 'written by you' }[item.origin] || item.origin;
+    node.append(el('small', `${by} · version ${item.version} · read ${item.uses || 0} times`
+      + ((item.wins || item.misses) ? ` (${item.wins || 0} went well, ${item.misses || 0} did not)` : '') + ` · changed ${when(item.updated)}`));
+    if (item.reason) node.append(el('p', 'Why: ' + item.reason));
+    if (item.source) node.append(el('p', 'From: ' + item.source));
+    details(node, 'Read it', item.body);
+    if (item.pending) details(node, 'Proposed new text' + (item.pending.reason ? ' (' + item.pending.reason + ')' : ''), item.pending.body);
+    (item.history || []).forEach((old) => details(node, `Version ${old.version}, ${when(old.at)}`, old.body));
+    const actions = el('div', undefined, 'companion-actions'), path = '/skills/' + encodeURIComponent(item.id);
+    if (waiting) actions.append(action(item.pending ? 'Use the new text' : 'Approve', () => api(path + '/approve', 'POST')),
+                                action(item.pending ? 'Keep the old text' : 'Reject', () => api(path + '/reject', 'POST')));
+    if (item.state === 'archived') actions.append(action('Put back', () => api(path, 'PUT', { state: 'active' })));
+    if (item.state === 'active') {
+      actions.append(action('Edit', () => { dirty = true; node.replaceChildren(skillForm(item)); }, false),
+                     action(item.locked ? 'Unlock' : 'Lock', () => api(path, 'PUT', { locked: !item.locked })),
+                     action('Retire', () => api(path, 'PUT', { state: 'archived' })));
+      (item.history || []).slice(0, 1).forEach((old) => actions.append(action('Back to version ' + old.version, () => api(path + '/restore/' + old.version, 'POST'))));
+    }
+    actions.append(action('Delete', () => api(path, 'DELETE')));
+    node.append(actions);
+    return node;
+  }
+  function renderSkills() {
+    const all = data.skills || [];
+    const waiting = all.filter((i) => i.state === 'proposed' || i.pending);
+    content.append(el('p', 'Procedures Nova wrote for herself. After a job with several steps, a failure or a correction, she reviews it and writes or fixes a skill. Lock one to stop her changing it.', 'companion-empty'));
+    if (waiting.length) section('Waiting for your OK', waiting, skillCard);
+    section('In use', all.filter((i) => i.state === 'active' && !i.pending), skillCard);
+    const retired = all.filter((i) => i.state === 'archived');
+    if (retired.length) section('Retired', retired, skillCard);
+    const box = el('details'); box.append(el('summary', 'Write a skill yourself'), skillForm()); content.append(box);
+  }
+  function renderSchedule() {
+    content.append(el('p', 'Jobs Nova runs by herself. Ask her to set one up: "every weekday at 9, check the status page and tell me what needs me."', 'companion-empty'));
+    section('Scheduled jobs', (data.schedules || []).filter((i) => i.state !== 'done'), (item) => {
+      const node = card(item.title, item.prompt, item.state === 'on' ? '' : item.state);
+      node.append(el('small', `${item.when} · next ${when(item.next)} · reports: ${item.deliver}` + (item.tools.length ? ' · may use ' + item.tools.join(', ') : '')));
+      (item.history || []).forEach((run) => details(node, `${when(run.at)} · ${run.ok ? 'ok' : 'failed'} · ${run.steps} steps`, run.text));
+      const actions = el('div', undefined, 'companion-actions'), path = '/schedules/' + encodeURIComponent(item.id);
+      actions.append(action('Run now', () => api(path + '/run', 'POST')),
+                     action(item.state === 'on' ? 'Pause' : 'Resume', () => api(path, 'PUT', { state: item.state === 'on' ? 'paused' : 'on' })),
+                     action('Delete', () => api(path, 'DELETE')));
+      node.append(actions);
+      return node;
+    });
+    const rules = data.approvals || { allow: [], deny: [], config_deny: [] };
+    content.append(el('h2', 'Standing approvals'));
+    if (!rules.allow.length) content.append(el('p', 'Nothing is always allowed. "Always allow" on an approval card adds that exact action here.', 'companion-empty'));
+    rules.allow.forEach((rule) => {
+      const node = card(rule.tool, rule.args, 'always allowed');
+      node.append(action('Ask again from now on', () => api('/approvals/' + rule.index, 'DELETE')));
+      content.append(node);
+    });
+    [...rules.config_deny, ...rules.deny].forEach((rule) => content.append(card(rule, '', 'never run')));
+  }
   function render() {
     if (!data) return;
     content.replaceChildren();
     dirty = false;
-    ({ recap: renderRecap, memory: renderMemory, tasks: renderTasks, routines: renderRoutines })[tab]();
+    ({ recap: renderRecap, memory: renderMemory, tasks: renderTasks, routines: renderRoutines, skills: renderSkills, schedule: renderSchedule })[tab]();
   }
+  // Answers true when the server was read and false when it could not be, for the poll's backoff.
   async function refresh(force = false) {
-    if (loading) return;
+    if (loading) return undefined;
     loading = true;
     try {
       const next = await api();
@@ -200,7 +271,8 @@
       const different = JSON.stringify(next) !== JSON.stringify(data); data = next;
       // Never erase a draft, selected text, or an expanded result while polling.
       if (!panel.hidden && (force || (different && !dirty && !panel.contains(document.activeElement) && !content.querySelector('details[open]')))) render();
-    } catch (e) { if (!panel.hidden) error(e.message); }
+      return true;
+    } catch (e) { if (!panel.hidden) error(e.message); return false; }
     finally { loading = false; }
   }
   function open(value) {
@@ -227,5 +299,7 @@
   }
   document.addEventListener('visibilitychange', returned);
   returned();
-  setInterval(() => { if (!document.hidden) { localStorage.setItem('companion-last-here', Date.now()); refresh(); } }, 8000);
+  // Every 8 s while the tab is shown; a server that does not answer is asked less and less often (poll.js).
+  const tick = () => { if (!document.hidden) { localStorage.setItem('companion-last-here', Date.now()); return refresh(); } };
+  if (window.NovaPoll) NovaPoll.every(tick, 8000); else setInterval(tick, 8000);
 })();

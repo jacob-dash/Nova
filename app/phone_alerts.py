@@ -36,6 +36,7 @@ from pathlib import Path
 from urllib.parse import urlsplit
 
 from . import discord_outbox
+from .sphere_kit import write_json
 
 DEFAULTS = {
     "enabled": True, "after_seconds": 60, "skip": [], "critical": ["auth", "nova", "newsmap"],
@@ -130,9 +131,7 @@ class Alerter:
         try:
             self.path.parent.mkdir(parents=True, exist_ok=True)
             told = {i: t for i, t in self.track.items() if t.get("told")}
-            scratch = self.path.with_suffix(".tmp")
-            scratch.write_text(json.dumps({"told": told, "held": self.held[-50:]}, indent=1), encoding="utf-8")
-            scratch.replace(self.path)
+            write_json(self.path, {"told": told, "held": self.held[-50:]})
         except OSError:
             pass
 

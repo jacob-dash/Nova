@@ -22,6 +22,21 @@ class RoutineBody(BaseModel):
     steps: list | None = None
 
 
+class SkillBody(BaseModel):
+    name: str = Field(min_length=3, max_length=60)
+    when: str = Field(min_length=1, max_length=300)
+    body: str = Field(min_length=1, max_length=3400)
+
+
+class SkillChange(BaseModel):
+    locked: bool | None = None
+    state: str | None = None
+
+
+class ScheduleChange(BaseModel):
+    state: str
+
+
 class WatchBody(BaseModel):
     kind: str
     target: str = Field(min_length=1, max_length=2000)
@@ -31,7 +46,17 @@ class WatchBody(BaseModel):
 
 
 def make_router(memory, store, cfg, data_dir, changed):
+    from .approvals import Rules
+    from .schedules import Schedules
+    from .skills import Skills
     router = APIRouter(prefix='/api/companion')
+    skills, jobs, rules = Skills(data_dir), Schedules(data_dir), Rules(data_dir, cfg)
+
+    def tried(fn, *args, **kwargs):
+        try:
+            return fn(*args, **kwargs)
+        except ValueError as exc:
+            raise HTTPException(400, str(exc))
 
     @router.get('')
     async def state():
@@ -39,7 +64,65 @@ def make_router(memory, store, cfg, data_dir, changed):
         return dict(recap=recap(memory, store), quiet=quiet_status(store, cfg),
                     facts=memory.facts(), routines=store.list('routine'), watches=store.list('watch'),
                     activity=store.list('activity'), tasks=TaskQueue(data_dir).list(),
-                    last_steps=store.setting('last_steps', []), available_tools=sorted(TOOL_NAMES))
+                    last_steps=store.setting('last_steps', []), available_tools=sorted(TOOL_NAMES),
+                    skills=skills.all(), schedules=jobs.list(), approvals=rules.listing())
+
+    # Her skills (app/skills.py). What is saved here is the owner's own word: it needs no approval,
+    # and it may change a locked skill.
+    @router.post('/skills')
+    async def save_skill(body: SkillBody):
+        item = tried(skills.save, body.name, body.when, body.body, by='owner')
+        changed()
+        return item
+
+    @router.put('/skills/{key}')
+    async def change_skill(key: str, body: SkillChange):
+        fields = {k: v for k, v in body.model_dump().items() if v is not None}
+        item = tried(skills.set, key, **fields)
+        changed()
+        return item
+
+    @router.post('/skills/{key}/approve')
+    async def approve_skill(key: str):
+        item = tried(skills.approve, key)
+        changed()
+        return item
+
+    @router.post('/skills/{key}/reject')
+    async def reject_skill(key: str):
+        return dict(kept=tried(skills.reject, key) is not None)
+
+    @router.post('/skills/{key}/restore/{version}')
+    async def restore_skill(key: str, version: int):
+        item = tried(skills.restore, key, version)
+        changed()
+        return item
+
+    @router.delete('/skills/{key}')
+    async def delete_skill(key: str):
+        found = tried(skills.delete, key, by='owner')
+        changed()
+        return dict(deleted=found)
+
+    # Scheduled jobs (app/schedules.py) and the always-allow rules (app/approvals.py). Jobs are
+    # made in conversation, where the tools they may use get their approval card.
+    @router.put('/schedules/{key}')
+    async def change_schedule(key: str, body: ScheduleChange):
+        if body.state not in ('on', 'paused'):
+            raise HTTPException(400, 'state is on or paused')
+        return tried(jobs.set_state, key, body.state)
+
+    @router.post('/schedules/{key}/run')
+    async def run_schedule(key: str):
+        return tried(jobs.run_now, key)
+
+    @router.delete('/schedules/{key}')
+    async def delete_schedule(key: str):
+        return dict(deleted=tried(jobs.delete, key))
+
+    @router.delete('/approvals/{index}')
+    async def forget_approval(index: int):
+        return dict(removed=rules.forget(index))
 
     @router.post('/facts')
     async def add_fact(body: FactBody):

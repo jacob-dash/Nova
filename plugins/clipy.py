@@ -60,6 +60,25 @@ def _finished(cfg: dict):
     return on_finish
 
 
+def _recording_risk(args, ctx):
+    """Starting a take records the screen and (by default) the microphone, and
+    a project hands the take to a coding agent with full access: both are
+    checked with the owner whatever auto-approve says. status and cancel are not."""
+    action = str(args.get("action") or "").strip().lower()
+    project = " ".join(str(args.get("project") or "").split())[:80]
+    parts = []
+    if action == "start":
+        parts.append("record your screen" + ("" if _flag(args.get("mic"), True) is False else " and microphone"))
+    if project and action in ("start", "stop"):
+        parts.append(f"send the take to a coding agent with full access to this PC in {project}")
+    return " and ".join(parts) or None
+
+
+def _to_agent_risk(args, ctx):
+    project = " ".join(str(args.get("project") or "").split())[:80]
+    return f"start a coding agent with full access to this PC{' in ' + project if project else ''}"
+
+
 def _status() -> str:
     take = clipy.current()
     if not take:
@@ -107,7 +126,7 @@ def _report(take: clipy.Take) -> str:
                            "'fix the login bug I show'. Leave out for 'fix what I show'"),
      "model": ("string", "Optional. Only when the user names a model for the agent, as they said it")},
     required=["action"],
-    approval="ask",
+    approval="ask", risk=_recording_risk,
     keywords=["record my screen", "screen recording", "record the bug", "clipy", "show you the bug",
               "record this", "stop recording", "stop the recording"],
     guide="When the user wants to show a bug or a change on screen rather than type it ('record "
@@ -165,7 +184,7 @@ async def screen_recording(args, ctx):
      "recording": ("string", "Optional. A recording.arec path or its folder. Leave out for the latest take"),
      "model": ("string", "Optional. Only when the user names a model, as they said it")},
     required=["project"],
-    approval="ask",
+    approval="ask", risk=_to_agent_risk,
     keywords=["send the recording", "give the recording", "recording to"],
 )
 async def recording_to_agent(args, ctx):
@@ -196,8 +215,16 @@ async def recording_import(args, ctx):
     source = str(args.get("source") or "").strip().strip('"')
     if not source:
         return "Error: give a video file or a YouTube or Loom link."
-    if source.lower().startswith("http") and not any(h in source.lower() for h in LINK_HINT):
-        return "Error: only YouTube and Loom links can be imported; download other videos first."
+    if source.startswith("-"):
+        return "Error: give a video file or a YouTube or Loom link."   # the CLI would read it as an option
+    if source.lower().startswith("http"):
+        from urllib.parse import urlsplit
+        try:
+            host = (urlsplit(source).hostname or "").lower()
+        except ValueError:
+            host = ""
+        if not any(host == h or host.endswith("." + h) for h in LINK_HINT):
+            return "Error: only YouTube and Loom links can be imported; download other videos first."
     try:
         result = await clipy.import_video(ctx.cfg, source, str(args.get("title") or ""))
     except (RuntimeError, TimeoutError) as e:

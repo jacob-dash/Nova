@@ -186,8 +186,9 @@ she starts again; on the very first run she only takes note of what exists.
 Ask "what are my agents doing?" (`coding_agents`), or "stop telling me about
 agents for an hour" to mute her (the news is kept). What she saw lives in
 `data/agent_watch.json`. Settings: `"agent_watch": false` switches it off;
-`"agent_watch_seconds"` changes how often she looks (default 30). It only reads
-T3 Code through its `t3` command-line tool and never sends anything to a thread.
+`"agent_watch_seconds"` changes how often she looks (default 30). The watcher
+itself only reads T3 Code and never sends anything to a thread; answering one
+is a tool call on your word (below).
 
 **Written follow-ups on Discord.** Threads Nova started or messaged herself are
 noted in `data/nova-threads.json`. When one finishes, fails or starts waiting on
@@ -196,6 +197,28 @@ the desk. It covers what was asked, how long it took, the agent's own report
 and the link. Reply to that post and Nova sees it quoted, thread id included,
 so "tell it to also add tests" reaches the right agent. `"discord_followups"`:
 `"nova"` (default), `"all"` for every thread, or `false`.
+
+**Answering an agent without opening T3 Code.** When a thread starts waiting,
+Nova reads what it wants over T3 Code's own socket (`app/t3_live.py`): the
+command and the agent's reason for an approval, or the question and its choices.
+She says it aloud, and the "Needs you" post on Discord quotes it with a short
+request ref. Say "approve it", "approve the Flights one", "decline, use the
+fixture instead" or just the answer, or reply to the post with **approve**,
+**approve for session**, **decline** or your answer, and `t3_answer` sends it to
+that request. If the thread has moved on to a different request since, she
+refuses and tells you what it asks now. "Stop the Flights agent" interrupts a
+run (`t3_stop`). "Needs you" posts go out for *every* thread while you are away
+from the desk (jobs you started in T3 Code too): `"discord_needs_you"`: `"away"`
+(default), `"always"`, or `false` (only what `discord_followups` covers). The
+jobs sheet on her page (the terminal button beside the gear) has the same
+buttons, a reply box and Stop on every job, and a **New** form to start one.
+
+Claude agents ask for approvals only if Claude Code's own permission mode lets
+them: with `"defaultMode": "bypassPermissions"` in `~/.claude/settings.json`
+they never do, even in T3 Code's Supervised mode, so on such a PC only their
+questions and Codex's approvals reach you. Nova's T3 token (scopes
+`orchestration:read` and `orchestration:operate`, 30 days, renewed by itself) is
+in `%LOCALAPPDATA%\waifu\t3-orchestration.json`.
 
 ## Phone alerts
 
@@ -310,6 +333,10 @@ The **Companion** button opens **Where were we?**, the editable and pinnable **N
 
 Illustrations now use Claude's existing subscription and a local PNG renderer. There is no OpenAI/Codex or paid image-provider fallback.
 
+## Skills, scheduled jobs and standing approvals
+
+The same panel has a **Skills** tab (the procedures she wrote for herself: read, edit, approve, lock, retire, put back an older version) and a **Schedule** tab (jobs she runs by herself, their last results, and what you told her to always allow). After a job of several steps, a failure she got round, or a correction from you, she reviews the turn and writes or fixes a skill; one written from outside text waits there for your OK. Approval cards have an **Always allow** button, a destructive PowerShell command always asks, and an unanswered card counts as no after ten minutes. `write_file` keeps the old file, and `undo_file` puts it back. See [how each works and its settings](skills.md).
+
 ## Add-on tools (`plugins/`)
 
 **Which tools she sees:** about 40 tools go out with every message; the rest she finds
@@ -409,14 +436,17 @@ file there when she starts; nothing in `app/` changes. They come with:
 | `publish_subdomain`, `remove_subdomain`, `list_subdomains` | `cloudflare_sites.py` | Put a site running on this PC online at `name.<your domain>` through the Cloudflare Tunnel (a tunnel rule plus a proxied CNAME), take one down, or list what is published and whether the tunnel is connected. Only local or home-network addresses can be published, and only records that point at the tunnel are ever changed or removed | publishing always; removing unless auto-approve is on; listing never |
 | `list_zone_settings`, `set_zone_setting` | `cloudflare_sites.py` | "Make my domain HTTPS only." Reads or changes the Cloudflare HTTPS settings of the whole domain: `always_use_https`, `automatic_https_rewrites`, `opportunistic_encryption`, `tls_1_3`, `min_tls_version`, `ssl` and `hsts`. A change reports the value before and after. HSTS defaults to 30 days without subdomains and is never preloaded | listing never; changing unless auto-approve is on; **turning HSTS on, changing the SSL mode or weakening HTTPS always asks** |
 | `list_dns_records` | `cloudflare_sites.py` | The domain's DNS records at Cloudflare (type, name, target, proxied or not), or those of one hostname. Read-only | no |
-| `crawl_site` | `site_reader.py` | "Read the httpx docs and tell me how timeouts work." `map` lists a site's addresses (sitemap plus first-page links), `crawl` reads up to 60 pages under the folder it starts in and saves them as Markdown in `data/web_crawls` (newest 20 kept), `search` and `read` work on a saved crawl. Obeys robots.txt, a few pages at a time, 90 seconds at most. Public addresses only | unless auto-approve is on |
-| `extract_web_data` | `site_reader.py` | "Get the price and release date from these three pages." Up to five pages are fetched and the chat model fills in the values you name as JSON, with null where the page does not say. Costs one chat-model call per page (up to 24,000 characters of page each) | unless auto-approve is on |
+| `crawl_site` | `site_reader.py` | "Read the httpx docs and tell me how timeouts work." FireCrawl's map, crawl, batch scrape and search, with FireCrawl's limits. `map` lists a site's addresses (sitemap plus first-page links; 5,000 by default, up to 100,000). `crawl` reads up to 10,000 pages (or `limit`) under the folder it starts in, with `crawl_entire_domain`, `allow_subdomains`, `allow_external_links` (one hop), `include_paths`/`exclude_paths` (regular expressions, 1,000 of 2,000 characters at most), `max_discovery_depth`, `sitemap` include/skip/only, `ignore_query_parameters`, `delay` and `max_concurrency` (5 at most, FireCrawl's Hobby plan). `batch` reads a list of addresses. Crawls and batches run in the background: the call waits up to `wait` seconds (60) and then gives an id for `status` and `cancel`. Everything is saved in `data/web_crawls` and kept 24 hours after the job ends; `search`, `read` (with `format`) and `list` work on it. `web_search` searches the web (10 results, up to 100, `tbs` day/week/month/year, `scrape=true` reads the results in as a batch). Obeys robots.txt (nothing can turn that off). Public addresses only | unless auto-approve is on |
+| `scrape_page` | `site_reader.py` | "Screenshot that page", "did this page change since last week?" FireCrawl's scrape: `formats` markdown (main content only unless `only_main_content` is false), html, raw_html, links, images, screenshot (`full_page`, `quality`, `viewport`) and change_tracking (new/same/changed/removed against the last scrape of the address and `tag`, with a git-style diff; history in `data/web_snapshots`); `include_tags`/`exclude_tags` CSS selectors, `wait_for` (60 s at most), `timeout` (60 s, 1 s to 300 s), `mobile`, and `actions` run in a headless browser first: wait, click, write, press, scroll, screenshot, scrape, execute_javascript (50 at most). Every format is saved like a one-page crawl; screenshots come back as pictures | unless auto-approve is on; **actions that click, type, press keys or run a script always ask, and are held back in a turn that has read outside text** |
+| `extract_web_data` | `site_reader.py` | "Get the price and release date from these three pages." Up to five pages are fetched and the chat model fills in the values you name as JSON, with null where the page does not say. Give `schema` (a JSON Schema) instead of names for nested or typed values; the answer is checked against it and problems are listed. Costs one chat-model call per page (up to 24,000 characters of page each) | unless auto-approve is on |
 | `dev_method` | `agent_skills.py` | "Do it properly", "plan it first", "find the root cause". Starts a T3 Code agent that follows the `superpowers` skill: `build` (short plan, test-first, evidence, a review of its own diff), `plan` (design and plan, then it stops for you) or `debug` (root cause before any fix). The skill is a one-file router to the Superpowers library in `~/.claude/superpowers` (MIT; update with `git pull`), so nothing loads into other sessions | unless auto-approve is on |
 
-`read_web_page` also reads PDF and Word files on the web, renders a page in a
-short-lived headless Chromium when the plain page comes back empty (every
-request it makes is checked to be public; pictures, video and fonts are not
-fetched), and with `links: true` returns Markdown that keeps link addresses.
+`read_web_page` also reads PDF and Word files on the web (up to 10,000 pages),
+renders a page in a short-lived headless Chromium when the plain page comes back
+empty (every request it makes is checked to be public; pictures, video and fonts
+are not fetched unless a screenshot is wanted), gives up after 60 seconds
+(FireCrawl's scrape timeout), and with `links: true` returns Markdown that keeps
+link addresses.
 
 ### Flights (`flights.py`)
 
@@ -675,6 +705,9 @@ To change a level or switch tools off, add to `config.json` and restart:
 ```
 
 `disabled_tools` takes tool names (built-in ones too) or a plugin's file name.
+Deny rules, "Always allow" and the wait for an answer are under `"approvals"`: see [skills.md](skills.md#approval-rules).
+
+`"sandbox"` names the file that tells her where programs she writes are run (`run_code`): see [sandbox.md](sandbox.md). Without it she runs none.
 
 **Adding a tool.** Create `plugins/whatever.py`, restart her, and it is there:
 
@@ -921,8 +954,9 @@ sent to Fish Audio; the local voice sends nothing anywhere.
 
 **Fish Audio (main voice).** Paste an API key from
 <https://fish.audio/app/api-keys> between the quotes of `"fish_api_key"` in
-`config.json`, or set the `FISH_API_KEY` environment variable (which wins if
-both are set), then restart her. Settings in `config.json`:
+`config.json`, or better, put it in a file of its own and name that file in
+`"fish_key_file"` (it wins over the inline key), or set the `FISH_API_KEY`
+environment variable (which wins over both), then restart her. Settings in `config.json`:
 
 | Key | What it does |
 |---|---|

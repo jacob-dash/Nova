@@ -1,6 +1,6 @@
 [
-  { "id": "lived-in-room", "name": "Lived-in room", "file": "lived-in-room.jpg" },
-  { "id": "cozy-room", "name": "Gamer room", "file": "gamer-room.jpg" },
+  { "id": "lived-in-room", "name": "Lived-in room", "file": "lived-in-room.webp" },
+  { "id": "cozy-room", "name": "Gamer room", "file": "gamer-room.webp" },
   { "id": "cozy-room-drawn", "name": "Cozy room (old)", "file": "cozy-room.svg" },
   { "id": "night-sky", "name": "Night sky", "file": "night-sky.svg" }
 ]

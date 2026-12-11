@@ -204,7 +204,7 @@ async def companion_worker(ctx):
     # its stopping time), when a finished watch still has to be told, or once a minute.
     seen, due = None, 0.0
     while True:
-        stamp = _stamp(db.path)
+        stamp = db.stamp()
         if stamp != seen or time.time() >= due:
             seen = stamp   # taken before reading: a write made meanwhile is seen next round
             await check_watches(db)

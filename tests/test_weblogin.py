@@ -169,8 +169,16 @@ class GateTest(unittest.TestCase):
         self.assertEqual((r.status_code, r.headers["location"]), (303, "/"))
         with self.socket(TestClient(self.app), token=self.mint()) as ws:
             self.assertEqual(ws.receive_json(), {"hello": True})
-        for amr in (["device"], ["github"], ["enroll"]):
-            self.assertEqual(c.get("/api/status", headers={"x-sphere-auth": self.mint(amr=amr)}).status_code, 200, amr)
+        # Only a sign-in made with a security key counts (web_require_amr): a TV session, GitHub alone,
+        # an enrolment session and the gateway's API-key assertions are signed out here.
+        for amr in (["device"], ["github"], ["enroll"], ["api"]):
+            self.assertEqual(c.get("/api/status", headers={"x-sphere-auth": self.mint(amr=amr)}).status_code, 401, amr)
+        self.assertEqual(c.get("/api/status", headers={"x-sphere-auth": self.mint(amr=["github", "hwk"])}).status_code, 200)
+        self.gate.require_amr = set()
+        try:
+            self.assertEqual(c.get("/api/status", headers={"x-sphere-auth": self.mint(amr=["device"])}).status_code, 200)
+        finally:
+            self.gate.require_amr = {"hwk"}
         self.assertEqual(c.post("/mcp", headers={"x-sphere-auth": self.mint()}).status_code, 404)        # still never
         self.assertEqual(c.post("/api/weblogin", headers={"x-sphere-auth": self.mint()}).status_code, 404)
 
