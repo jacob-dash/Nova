@@ -93,7 +93,7 @@ async def _nothing_to_stop():
 
 ctx = SimpleNamespace(
     cfg={}, data_dir=None, memory=None, powershell=None, say=_nobody_listening,
-    tell_page=_no_page, stop_all=_nothing_to_stop, last_heard=0.0, origin=None, web=False,
+    tell_page=_no_page, stop_all=_nothing_to_stop, last_heard=0.0, origin=None, web=False, job=None,
 )
 
 registry = {}     # tool name -> SimpleNamespace(spec, handler, approval, source)

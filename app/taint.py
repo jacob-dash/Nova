@@ -190,7 +190,7 @@ HARMLESS = {
     "web_archive", "webcam_information", "where_were_we", "whois_lookup", "wireless_network_info", "youtube_transcript",
     # notes in Nova's own data folder, a loopback-only browser, a model's draft, reading a repo file
     "team_finish", "ui_check", "verify_ledger", "work_spec",
-    "anime_season",   # reads AniList through NewsMap; the list changes only through newsmap_anime_add
+    "anime_season",   # reads AniList; its add (picks the owner chose, his call: no OK) only puts season shows under Watching
     # built in (app/tools.py)
     "find_tools", "list_directory", "look_at_screen", "newsmap_anime_list", "newsmap_news",
     "open", "read_file", "read_web_page", "search_memory", "t3_projects", "t3_show", "t3_threads",
