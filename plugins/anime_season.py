@@ -73,12 +73,22 @@ async def season_picks(args, ctx):
 
 
 def ensure_weekly_job(data_dir, settings, known_tools=None):
-    """Make the weekly job once. Returns the job, or None when it was made before or is turned off."""
+    """Make the weekly job once. Returns the job, or None when it was made before or is turned off.
+    A job made before keeps this version's prompt (only the prompt: its time and state are the owner's)."""
     from app.schedules import Schedules
     marker = Path(data_dir) / "anime_season_job.json"
-    if settings.get("weekly") is False or marker.exists():
+    if settings.get("weekly") is False:
         return None
     jobs = Schedules(data_dir)
+    if marker.exists():
+        try:
+            made = jobs.store.get(json.loads(marker.read_text(encoding="utf-8")).get("job"))
+        except (OSError, ValueError, AttributeError):
+            made = None
+        if made and made.get("prompt") != JOB_PROMPT:
+            made["prompt"] = JOB_PROMPT
+            jobs.put(made)
+        return None
     job = next((j for j in jobs.list() if j["title"].casefold() == JOB_TITLE.casefold() and j["state"] != "done"), None)
     if job is None:
         job = jobs.add(JOB_TITLE, JOB_PROMPT, str(settings.get("weekly_when") or "0 11 * * 0"), (), "discord",

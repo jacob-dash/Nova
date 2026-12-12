@@ -181,6 +181,18 @@ class PluginTests(unittest.IsolatedAsyncioTestCase):
         with tempfile.TemporaryDirectory() as temp:
             self.assertIsNone(plugin.ensure_weekly_job(temp, {"weekly": False}))
 
+    def test_a_job_made_by_an_older_version_gets_the_current_prompt(self):
+        from app.schedules import Schedules
+        plugin = SimpleNamespace(**toolkit.registry["anime_season"].handler.__globals__)
+        with tempfile.TemporaryDirectory() as temp:
+            job = plugin.ensure_weekly_job(temp, {}, tools.TOOL_NAMES)
+            old = Schedules(temp).set_state(job["id"], "paused")
+            old["prompt"] = "Run the anime_season_picks tool."
+            Schedules(temp).put(old)
+            self.assertIsNone(plugin.ensure_weekly_job(temp, {}, tools.TOOL_NAMES))
+            now = Schedules(temp).get(job["id"])
+            self.assertEqual((now["prompt"], now["state"]), (plugin.JOB_PROMPT, "paused"))
+
     async def test_the_tool_reports_newsmap_problems_in_plain_words(self):
         async def down(*a, **k):
             raise RuntimeError("NewsMap is not running, so the anime list can't be reached right now.")
