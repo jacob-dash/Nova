@@ -374,6 +374,12 @@ class ToolTests(Base):
         self.assertEqual(t["condition"], {"symbol": "ETH-USD", "op": "above", "value": 1000.0})
         self.assertFalse(t["repeat"])
         self.assertEqual(t["action"]["deliver"], "both")
+        # And in the second live turn: source (one) and notify.
+        out = await self.call(action="add", name="live2", type="keyword", phrase="purple walrus", source="chat",
+                              once=True, notify=["discord"], colour="red")
+        t = tr.Triggers(self.root).get("live2")
+        self.assertEqual((t["sources"], t["action"]["deliver"]), (["chat"], "discord"))
+        self.assertIn("Ignored (not arguments of this tool): colour", out)
         n = PLUGIN["normalise"]({"op": "below", "direction": "above", "keyword": "x", "channels": "discord"})
         self.assertEqual((n["op"], n["phrase"], n["deliver"]), ("below", "x", "discord"))
 

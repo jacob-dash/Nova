@@ -94,6 +94,7 @@ async def deliver(ctx, fire):
 _ALIASES = {"op": ("direction", "condition", "when", "comparison"),
             "value": ("price", "threshold", "level", "percent", "amount", "target"),
             "phrase": ("keyword", "text", "words", "pattern"),
+            "sources": ("source", "watch", "where"),
             "user": ("from_user", "author", "username", "user_id"),
             "type": ("kind", "trigger_type"),
             "trigger": ("id", "trigger_id"),
@@ -114,13 +115,23 @@ def normalise(args):
         elif args.get("repeating") is not None:
             args["repeat"] = bool(args.pop("repeating"))
     if not args.get("deliver"):
-        ways = args.get("channels") or args.get("delivery") or args.get("via")
+        ways = next((args.pop(k) for k in ("channels", "notify", "delivery", "via", "deliver_to", "notify_via")
+                     if args.get(k) not in (None, "", [])), None)
         ways = ways.split(",") if isinstance(ways, str) else (ways or [])
         ways = {str(w).strip().lower() for w in ways}
         spoken = bool(ways & {"voice", "aloud", "speak", "say", "speech", "auto", "nova"})
         if "discord" in ways or "dm" in ways:
             args["deliver"] = "both" if spoken else "discord"
+    for k in ("once", "repeating", "channels", "notify", "delivery", "via", "deliver_to", "notify_via"):
+        args.pop(k, None)
     return args
+
+
+def _unknown(args):
+    """Arguments the tool does not take (after normalise): named in the answer, so she fixes the call
+    instead of trusting a default."""
+    known = set(toolkit.registry["trigger_manage"].spec["function"]["parameters"]["properties"])
+    return sorted(k for k, v in args.items() if k not in known and v not in (None, "", [], False))
 
 
 def _risk(args, ctx):
@@ -242,6 +253,10 @@ async def trigger_manage(args, ctx):
             src = [sources.SOURCES[s] for s in trigger["sources"] if s in sources.SOURCES and sources.SOURCES[s].problem]
             if src:
                 note += " Right now " + "; ".join(f"{s.label} is unavailable ({s.problem})" for s in src) + "."
+            ignored = _unknown(args)
+            if ignored:
+                note += (f" Ignored (not arguments of this tool): {', '.join(ignored)}. Check the trigger above is what "
+                         "was asked; fix it with action edit.")
             return "Trigger set. " + tr.line(trigger) + note
         if action == "list":
             items = store.list()
@@ -269,7 +284,8 @@ async def trigger_manage(args, ctx):
             fields = {k: v for k, v in args.items() if k not in ("action", "trigger")}
             trigger = await asyncio.to_thread(store.edit, trigger["id"], fields)
             sources.wake()
-            return "Changed. " + tr.line(trigger)
+            ignored = _unknown(args)
+            return "Changed. " + tr.line(trigger) + (f" Ignored (not arguments of this tool): {', '.join(ignored)}." if ignored else "")
         if action == "test":
             return await _test(ctx, store, engine, trigger)
         if action == "run_action":
