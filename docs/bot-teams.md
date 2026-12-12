@@ -179,7 +179,10 @@ you. Launches whose outcome is unknown are still never repeated.
 Ask "how much of my Claude plan is left?" (`plan_usage`), send `!claude-usage`
 (or `!limits`) in the Discord DM, or open `/api/plan-usage`. Nova reads it the way Claude Code does, with Claude Code's
 sign-in on this PC. The sign-in is never logged, shown or refreshed by Nova; if
-it has expired, open Claude Code once.
+it has expired, open Claude Code once. Anthropic's usage endpoint answers 429
+when asked often, so it is asked at most once a minute, a 429 is waited out
+(Retry-After, else 5 minutes, doubling up to an hour) and the last figures read
+(`data/plan_usage.json`, no sign-in in it) are shown with their age meanwhile.
 
 ### GitHub issues to draft pull requests (`issue_worker`)
 

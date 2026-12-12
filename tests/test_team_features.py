@@ -64,7 +64,7 @@ class StartTimeTests(Base):
         ctx = SimpleNamespace(data_dir=self.root, cfg={}, origin=None)
         text = await plugin.t3_team_start(dict(title="Later", project="repo", request="Do it overnight",
                                                plan_json=json.dumps([dict(id="one", message="Do it")]),
-                                               start_at="tonight"), ctx)
+                                               start_at="tonight", spec_json="none"), ctx)
         self.assertIn("It starts at", text)
         self.assertEqual(teams.state(self.db.list()[0]), "scheduled")
 
@@ -203,7 +203,7 @@ class CheckTests(Base):
                               1, None, review=True)
         self.assertEqual([j["id"] for j in team["jobs"]], ["one", "review-one", "notes"])   # read-only jobs get none
         team["jobs"][0].update(state="completed", thread_id="a")
-        team["jobs"][1].update(state="running", thread_id="r", review_rounds=1)
+        team["jobs"][1].update(state="running", thread_id="r", review_rounds=teams.REVIEW_ROUNDS)   # rounds used up
         team["jobs"][2]["state"] = "completed"
         self.db.put(team)
         bad = finished(text="Important: still broken\nREVIEW VERDICT: changes needed")

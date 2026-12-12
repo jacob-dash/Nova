@@ -54,7 +54,8 @@ GROUPS = {
                        "safeguards", "sandbox", "user_model"],
     "Apps on this PC": ["anime_site", "image_gen", "market_wall", "media", "messenger_dock", "parity_watch",
                         "stream_wall", "thread_tracker", "usage_watch", "discord_relays"],
-    "Coding agents and T3": ["agent_skills", "agent_watch", "background_tasks", "bot_teams", "clipy", "t3_actions"],
+    "Coding agents and T3": ["agent_skills", "agent_watch", "background_tasks", "bot_teams", "clipy", "t3_actions",
+                             "verified_work"],
     "Sphere sites and Cloudflare": ["cloudflare_sites", "service_repair"],
     "Web reading, research and knowledge": ["knowledge", "mcp_client", "research", "research_safety",
                                             "site_reader", "source_research"],
@@ -130,6 +131,19 @@ FAMILIES = [
         guide="When the user hands over a Discord token for relays, or asks to relay a server's channels, use "
               "thread_watch: relays_add_account, then relays_scan on the server, show the picks, then "
               "relays_apply what they agree to (new_channels for a channel per pick). Never repeat the token.",
+    ),
+    dict(
+        name="qa",
+        description="Work that proves itself (docs/verified-work.md): spec drafts a build spec from a request "
+                    "before agents start; ui checks a local page at 12 screen sizes; finish writes a team's report "
+                    "from its evidence folder or says what proof is missing; waive excuses one item with the "
+                    "user's reason; ledger shows a repo's verification ledger.",
+        members={"spec": "work_spec", "ui": "ui_check", "finish": "team_finish", "waive": "team_waive",
+                 "ledger": "verify_ledger"},
+        keywords=("spec", "screen sizes", "evidence", "verification ledger", "team report"),
+        guide="Before handing a coding job of more than a few lines to agents, write the spec first (qa action "
+              "spec, or write it yourself) and pass it to t3_team_start as spec_json. When a team is done, "
+              "run qa action finish before telling the user it works; if it refuses, say what is missing.",
     ),
     dict(
         name="lookup",
