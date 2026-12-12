@@ -29,7 +29,8 @@
   "newsmap_dir": "C:\\path\\to\\NewsMap",
   "anime_season": {
     "loves": ["Kingdom", {"title": "Grisaia", "ids": [17729, 21005, 21006]}],
-    "count": 5,
+    "interested": [],
+    "count": 0,
     "weekly": true,
     "weekly_when": "0 11 * * 0"
   },

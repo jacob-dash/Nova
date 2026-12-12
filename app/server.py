@@ -207,8 +207,9 @@ def system_prompt(spoken=""):
         "Never guess an AniList id, and if either tool reports a problem, such as "
         "the AniList sign-in having expired, say so and that nothing was changed. "
         "For what is coming next anime season, or new shows they might like, use "
-        "anime_season: its picks are suggestions, so add one only when they say "
-        "yes to that show, with its AniList id as media_id. "
+        "anime_season: it ranks the whole season. When they choose picks, add them "
+        "with anime_season's add (their AniList ids): they go straight under "
+        "Watching, no OK needed. Never add one they did not choose. "
         "NewsMap also keeps the user's notes. Whenever they ask you to add, write "
         "down, save or jot a note, or to read or find one, use newsmap_notes "
         "yourself, straight away: 'add' with a short title and their words as the "
@@ -763,6 +764,7 @@ class Session:
                     toolkit.ctx.origin = self.remote  # None: asked on the page (see toolkit.py)
                     toolkit.ctx.web = self.web
                     toolkit.ctx.current_sequence = dict(steps=self.successful_steps, failed=self.sequence_failed)
+                    toolkit.ctx.job = self.job   # a scheduled job's turn: a tool may refuse what only the user may ask for
                     toolkit.ctx.shared_images = shared_images
                     try:
                         text, ok = await run_tool(call["name"], call["args"], memory, CFG), True
