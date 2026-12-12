@@ -1,0 +1,43 @@
+#!/bin/sh
+# Nova's pre-push checks: a fast subset of the tests that touch no live service or data.
+# Each module runs in its own process (several import the same plugin twice when loaded together).
+# Enabled with: git config privacy-guard.localhooks .githooks (the global privacy-guard hook chains it).
+# SPHERE_CHECKS=off skips them. stdin (the refs being pushed) is not read.
+
+if [ "$SPHERE_CHECKS" = "off" ]; then
+  echo "nova pre-push: skipped (SPHERE_CHECKS=off)" >&2
+  exit 0
+fi
+
+top=$(git rev-parse --show-toplevel) || exit 1
+cd "$top" || exit 1
+
+base=${LOCALAPPDATA:-}
+if [ -z "$base" ] && [ -n "$USERPROFILE" ]; then
+  base="$USERPROFILE/AppData/Local"
+fi
+py="$base/waifu/venv/Scripts/python.exe"
+if [ ! -f "$py" ]; then
+  py="$base/waifu/venv/bin/python"
+fi
+if [ ! -f "$py" ]; then
+  echo "nova pre-push: Nova's venv python not found under LOCALAPPDATA; push refused (SPHERE_CHECKS=off to skip)" >&2
+  exit 1
+fi
+
+failed=""
+for module in tests.test_taint tests.test_tool_catalog tests.test_trend_alerts tests.test_phone_alerts; do
+  if "$py" -W ignore -m unittest "$module" >"${TMPDIR:-/tmp}/nova-pre-push.log" 2>&1; then
+    echo "nova pre-push: $module ok" >&2
+  else
+    echo "nova pre-push: $module FAILED" >&2
+    tail -n 30 "${TMPDIR:-/tmp}/nova-pre-push.log" >&2
+    failed="$failed $module"
+  fi
+done
+
+if [ -n "$failed" ]; then
+  echo "nova pre-push: push refused, failing:$failed" >&2
+  exit 1
+fi
+exit 0
