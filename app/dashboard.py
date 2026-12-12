@@ -21,6 +21,7 @@ from . import cluster, registry
 from .sphere_kit import write_json
 from .phone_alerts import Alerter
 from .repair import CHECK_SECONDS, Repairer
+from .trends import pick_health
 
 # Seconds between looks at every service. 15 since 2026-12-08 (was 5): phone alerts wait 60 s of
 # trouble anyway (now four looks), and the repairer's check counts are set for this pace (app/repair.py).
@@ -84,6 +85,20 @@ def local_base(value):
         raise ValueError("Monitoring endpoints must be local origins.")
     _ = parts.port
     return str(value).rstrip("/")
+
+
+def own_health():
+    """Nova's own "db" and "build", read in process (the same figures as her /healthz), so her
+    check needs no second request. Empty "db" when her memory store is not set up (tests)."""
+    from . import toolkit
+    from .sphere_kit import build_info
+    body = {"build": build_info(ROOT)}
+    store = getattr(toolkit.ctx, "memory", None)
+    with suppress(Exception):
+        db = store.status() if store is not None else None
+        if isinstance(db, dict):
+            body["db"] = {k: db.get(k) for k in ("state", "spooled")}
+    return body
 
 
 def game_client_running():
@@ -368,6 +383,10 @@ class Monitor:
                 with suppress(ValueError):
                     body = response.json() if len(response.content) < 200_000 else None
                     said_no = isinstance(body, dict) and body.get("ok") is False
+                    # the few figures phone alerts watch for build-ups (app/trends.py) and the build it runs
+                    result["health"] = pick_health(body)
+                    if "build" in result["health"]:
+                        result["data"]["build"] = result["health"]["build"]
                 if response.is_success and not said_no:
                     result.update(status="up", detail="Responding")
                 else:
@@ -599,6 +618,13 @@ class Monitor:
                 apps = [await self.measured(client, s) for s in services]
             finally:
                 beat.cancel()
+            for app in apps:
+                if app["id"] == "nova" and app["status"] == "up":
+                    # her own figures, read in process after the timed looks (the first read runs git)
+                    with suppress(Exception):
+                        app["health"] = pick_health(await asyncio.to_thread(own_health))
+                        if "build" in app["health"]:
+                            app["data"]["build"] = app["health"]["build"]
             now = time.time()
             self.record(now, apps)
             if self.repair.opt["enabled"]:

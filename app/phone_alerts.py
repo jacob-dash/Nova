@@ -26,6 +26,9 @@ Settings, all optional, under "phone_alerts" in config.json:
                        outside watcher such as healthchecks.io that alerts when
                        the pings stop: the one thing this PC cannot report is
                        itself being off
+    trends, trend_*    early warnings from the figures services report in their
+                       /healthz (database write backlog, dropped writes, database
+                       away): see app/trends.py
 
 Nothing here names a port, path, process or log line: service names and states only."""
 import asyncio
@@ -37,11 +40,12 @@ from urllib.parse import urlsplit
 
 from . import discord_outbox
 from .sphere_kit import write_json
+from .trends import DEFAULTS as TREND_DEFAULTS, Trends
 
 DEFAULTS = {
     "enabled": True, "after_seconds": 60, "skip": [], "critical": ["auth", "nova", "newsmap"],
     "quiet_hours": "", "max_per_hour": 6, "repairs": True, "heartbeat_url": "", "heartbeat_seconds": 60,
-    "startup_grace_seconds": 90,
+    "startup_grace_seconds": 90, **TREND_DEFAULTS,
 }
 OK_FAULTS = ("unconfigured", "recovering", "idle")   # the monitor's own "nothing wrong" notes
 GROUP = 3            # this many going down in one look is one outage, told as one
@@ -105,6 +109,7 @@ class Alerter:
         self.muted = {}       # service id -> muted until
         self.held = []        # lines kept back during quiet hours
         self.pinged = 0.0
+        self.trends = Trends(self.opt)   # in memory only: a restart starts its windows again
         self.load()
 
     # ---------------------------------------------------------------- state ----
@@ -181,7 +186,9 @@ class Alerter:
         lines = self.compose(now, down, up)
         if changed:
             self.save()
-        return lines
+        trend = self.trends.observe(now, apps, lambda app: self.skipped(app, services.get(app["id"])))
+        self.deliver(trend, kind="trend")
+        return lines + trend
 
     def compose(self, now, down, up):
         lines, critical = [], set(self.opt.get("critical") or [])
