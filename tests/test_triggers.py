@@ -201,6 +201,7 @@ class MessageAndKeywordTests(Base):
         self.fires.clear()
         self.engine.max_per_hour = 2
         self.engine.fired = []
+        self.store.delete(t["id"])   # its six fires would already fill the shared cap
         self.store.add(dict(type="keyword", phrase="pong", repeat=True, cooldown="30s"))
         for _ in range(5):
             self.clock.now += 31
@@ -208,6 +209,17 @@ class MessageAndKeywordTests(Base):
         self.assertEqual(len(self.fires), 2)
         held = [l for l in self.log.read() if l["outcome"] in ("trigger_rate", "global_rate")]
         self.assertTrue(held)
+
+    async def test_the_hourly_cap_survives_a_restart(self):
+        self.engine.max_per_hour = 2
+        for phrase in ("one", "two", "three"):
+            self.store.add(dict(type="keyword", phrase=phrase))
+        await self.engine.take([text_event("one"), text_event("two")])
+        self.assertEqual(len(self.fires), 2)
+        again = tr.Engine(tr.Triggers(self.root), self.log, self.engine.deliver, max_per_hour=2, clock=self.clock)
+        self.assertEqual(again.fires_last_hour(), 2)   # a new process starts with no memory of its own
+        await again.take([text_event("three")])
+        self.assertEqual(len(self.fires), 2)
 
     async def test_a_burst_from_one_poll_fires_once(self):
         self.store.add(dict(type="keyword", phrase="spam", repeat=True))
@@ -328,6 +340,7 @@ class ToolTests(Base):
         listed = await self.call(action="list")
         self.assertIn("eth dip", listed)
         self.assertIn("Fires in the last hour", listed)
+        self.assertIn("Source Market Wall: not checked yet", listed)
         self.assertIn("Paused.", await self.call(action="pause", trigger="eth dip"))
         self.assertIn("paused", await self.call(action="list"))
         self.assertIn("Resumed.", await self.call(action="resume", trigger="eth dip"))
