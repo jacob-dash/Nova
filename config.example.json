@@ -19,6 +19,7 @@
   "whisper_model": "small.en",
   "whisper_idle_minutes": 5,
   "whisper_device": "auto",
+  "stt_timeout_seconds": 20,
   "fish_key_file": "",
   "fish_api_key": "",
   "fish_voice_id": "c21b16aeddda4b749c93f96787d5a3b6",
@@ -51,6 +52,14 @@
   "mcp_lookups": false,
   "status_hostname": "",
   "status_port": 8779,
+  "captcha_hostname": "",
+  "captcha_port": 8783,
+  "captcha_solver": {
+    "enabled": false,
+    "provider": "2captcha",
+    "api_key_env": "TWOCAPTCHA_API_KEY",
+    "allowed_hosts": []
+  },
   "spiderfoot_script": "",
   "spiderfoot_python": "",
   "spiderfoot_modules": [

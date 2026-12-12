@@ -1,0 +1,34 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="robots" content="noindex, nofollow">
+<title>Human checks</title>
+<link rel="stylesheet" href="/style.css">
+</head>
+<body>
+<main id="queue">
+  <header><h1>Human checks</h1><span id="count" class="muted"></span></header>
+  <section id="open"></section>
+  <h2>Recent</h2>
+  <section id="recent"></section>
+</main>
+<main id="live" hidden>
+  <header>
+    <button id="back" title="Back to the queue">Back</button>
+    <div class="what"><b id="l-site"></b> <span id="l-job" class="muted"></span><div id="l-url" class="muted url"></div></div>
+    <button id="cancel" class="quiet" title="Give up on this check; the job stops">Cancel</button>
+    <button id="done" class="go" title="Re-check the page and resume the job">Done</button>
+  </header>
+  <div id="note" class="note" hidden></div>
+  <div id="stage"><img id="screen" alt="Live view of the paused tab" draggable="false" tabindex="0"></div>
+  <form id="typebar">
+    <input id="typed" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="Type into the focused field">
+    <button type="submit">Send</button>
+    <button type="button" id="enter">Enter</button>
+  </form>
+</main>
+<script src="/app.js"></script>
+</body>
+</html>

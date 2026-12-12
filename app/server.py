@@ -37,7 +37,7 @@ from .tools import (DESKTOP, HOME, IMAGE_TOOLS, NO_WINDOW, approval_level, built
                     resolve_call, run_tool, validate_args)
 from .voice import FISH_RATE, SOUNDS, Voice
 from .hearing import wav_delivery, delivery_context
-from . import usermodel, wake
+from . import captcha, usermodel, wake
 from .sphere_kit import health, write_json
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -85,6 +85,8 @@ LOOPBACK = {"127.0.0.1", "localhost", "::1"}
 GATE = weblogin.Gate(CFG)
 # The App Monitor on the internet: a third port, read-only, for the tunnel (see statuspage.py).
 STATUS = statuspage.StatusPort(CFG)
+# Human checks handed to the owner: a fourth port, for the tunnel (see captcha.py).
+CAPTCHA = captcha.configure(CFG, ROOT / "data")
 # Her local port's key, new at every start: programs show it on /ws and /api, her pages carry it
 # written into the HTML (see local_token.py). Written to its file in main(), not here (tests import this module).
 LOCAL = local_token.LocalToken(CFG["port"])
@@ -1631,23 +1633,41 @@ async def stt(request: Request):
         if len(audio) > STT_MOST_BYTES:
             return JSONResponse({"error": "that recording is too long"}, status_code=413)
     audio = bytes(audio)
+    began, timings = time.monotonic(), {}
+    seconds = max(0, len(audio) - 44) / 32000
+    # Never "working out what you said" for longer than this: a stuck engine answers with an
+    # error the page shows, and the work left running is not waited for.
+    limit = float(CFG.get("stt_timeout_seconds") or 20)
     try:
         # How it was said is worked out while the words are, not after them.
         observing = asyncio.create_task(asyncio.to_thread(wav_delivery, audio))
         try:
-            text = await asyncio.to_thread(voice.transcribe, audio)
+            text = await asyncio.wait_for(asyncio.to_thread(voice.transcribe, audio, timings), limit)
         finally:
-            try:
-                observation = await observing
-            except (ValueError, EOFError, OSError):
+            try:   # a cue, not worth holding the words up for
+                observation = await asyncio.wait_for(asyncio.shield(observing), 0.5)
+            except (asyncio.TimeoutError, ValueError, EOFError, OSError):
                 observation = {}
+        print("[voice] heard " + _stt_timing(seconds, began, timings, f"{len(text.split())} words"), flush=True)
         # Wake word (off unless configured): speech not meant for her is recognised and dropped here,
         # before the page shows or sends it.
         if text.strip() and not wake.lets_through(CFG, text):
             return {"text": text, "delivery": observation, "ignored": True}
         return {"text": text, "delivery": observation}
+    except asyncio.TimeoutError:
+        print("[voice] speech recognition gave up " + _stt_timing(seconds, began, timings, f"limit {limit:.0f}s"), flush=True)
+        return JSONResponse({"error": f"speech recognition took longer than {limit:.0f} seconds"}, status_code=504)
     except Exception as e:
+        print("[voice] speech recognition failed " + _stt_timing(seconds, began, timings, f"{type(e).__name__}: {e}"), flush=True)
         return JSONResponse({"error": str(e)}, status_code=503)
+
+
+def _stt_timing(seconds, began, timings, outcome):
+    """One log line's worth: the clip's length, where the time went, how it ended."""
+    parts = [f"{k[:-2]} {timings[k]:.2f}s" for k in ("wait_gpu_s", "fast_s", "load_s", "queue_s", "cpu_s") if timings.get(k, 0) >= 0.01]
+    engine = timings.get("engine") or "unfinished"
+    return (f"{seconds:.1f}s clip in {time.monotonic() - began:.2f}s ({engine}"
+            + (": " + ", ".join(parts) if parts else "") + f"); {outcome}").encode("ascii", "backslashreplace").decode("ascii")
 
 
 @app.post("/api/stt/ready")
@@ -1899,7 +1919,7 @@ def main():
     # proxy_headers off: cloudflared connects from loopback, which uvicorn would
     # otherwise trust to rewrite the client address and scheme (X-Forwarded-*).
     LOCAL.publish()   # before the port opens: the bridge reads it to connect
-    config = uvicorn.Config(STATUS.wrap(app, local_ok=_status_host_ok), host=CFG["host"], port=CFG["port"], log_level="warning",
+    config = uvicorn.Config(CAPTCHA.wrap(STATUS.wrap(app, local_ok=_status_host_ok)), host=CFG["host"], port=CFG["port"], log_level="warning",
                             proxy_headers=False)
     # Her own port was taken, for her alone, before anything else ran (_DOOR above).
     # config.bind_socket() would set SO_REUSEADDR, which on Windows lets a second copy listen too.
@@ -1923,6 +1943,9 @@ def main():
     status = STATUS.bind()
     if status is not None:
         listen.append(status)
+    desk = CAPTCHA.bind()
+    if desk is not None:
+        listen.append(desk)
     uvicorn.Server(config).run(sockets=listen)
 
 
