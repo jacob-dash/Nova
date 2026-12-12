@@ -25,6 +25,7 @@ import uuid
 from datetime import datetime
 from pathlib import Path
 
+from . import trigger_chains as chains
 from .db import DocStore
 from .sphere_kit import gzip_old
 
@@ -32,11 +33,11 @@ MAX_TRIGGERS = 50
 MAX_PER_TRIGGER_HOUR = 6
 MAX_FIRES_PER_HOUR = 20          # all triggers together; config "triggers": {"max_fires_per_hour"}
 MIN_COOLDOWN = 30
-DEFAULT_COOLDOWN = {"price": 900, "message": 300, "keyword": 300}
+DEFAULT_COOLDOWN = {"price": 900, "message": 300, "keyword": 300, "presence": 600}
 MAX_TEXT = 4000                  # longest event text looked at
 MAX_AGE = 600                    # a message older than this (a rule's read-back of history) never fires
 KEEP_FIRES = 10
-ACTIONS = ("announce", "t3", "routine")
+ACTIONS = ("announce", "t3", "routine", "chain")
 DELIVER = ("auto", "discord", "both")
 TEXT_SOURCES = ("relay", "news", "chat")
 OPS = {"below": "drops below", "above": "rises above", "up": "is up at least", "down": "is down at least",
@@ -276,7 +277,58 @@ class KeywordKind(Kind):
         return f"the {how} \"{condition['phrase']}\" in {', '.join(condition['sources'])}"
 
 
-KINDS = {k.name: k for k in (PriceKind(), MessageKind(), KeywordKind())}
+GAMES = ("minecraft", "hytale")
+_PLAYER = re.compile(r"[A-Za-z0-9_.\-]{1,32}")
+DEFAULT_MIN_OFFLINE = 600
+
+
+class PresenceKind(Kind):
+    """A player logging in to Minecraft (the ZenithProxy bots' view) and/or Hytale (Orbi's
+    instances). Fires on the offline-to-online change, only when the player had been away at least
+    min_offline seconds (a quick reconnect is not a login)."""
+    name = "presence"
+
+    def validate(self, args, store=None):
+        player = str(args.get("player") or args.get("user") or "").strip().lstrip("@")
+        if not _PLAYER.fullmatch(player):
+            raise TriggerError("A presence trigger needs the player's in-game name (letters, digits, _ . -, up to 32)")
+        raw = args.get("games") or "both"
+        raw = raw.split(",") if isinstance(raw, str) else raw
+        games = set()
+        for g in raw:
+            g = str(g).strip().lower()
+            if g in ("both", "all", "any", "either"):
+                games |= set(GAMES)
+            elif g in ("minecraft", "mc", "noo", "zenith", "2b2t"):
+                games.add("minecraft")
+            elif g in ("hytale", "orbi", "meridian"):
+                games.add("hytale")
+            elif g:
+                raise TriggerError("games is minecraft, hytale or both")
+        min_offline = _duration(args.get("min_offline"), DEFAULT_MIN_OFFLINE)
+        if not 0 <= min_offline <= 7 * 86400:
+            raise TriggerError("min_offline is between 0 and 7 days")
+        return {"player": player, "games": sorted(games or GAMES), "min_offline": min_offline}
+
+    def sources(self, condition):
+        return ["presence"]
+
+    def match(self, condition, event):
+        if event.get("type") != "presence" or event.get("game") not in condition["games"]:
+            return None
+        if str(event.get("name") or "").casefold() != condition["player"].casefold():
+            return None
+        if float(event.get("offline_for") or 0) < condition["min_offline"]:
+            return None
+        return {"where": "presence", "game": event["game"], "offline_for": float(event.get("offline_for") or 0),
+                "simulated": bool(event.get("simulated"))}
+
+    def describe(self, condition):
+        games = " or ".join(g.capitalize() for g in condition["games"])
+        return f"{condition['player']} logging in to {games}"
+
+
+KINDS = {k.name: k for k in (PriceKind(), MessageKind(), KeywordKind(), PresenceKind())}
 
 
 def register_kind(kind):
@@ -306,9 +358,23 @@ def _action(args, previous=None):
             raise TriggerError(f"deliver is one of: {', '.join(DELIVER)}")
         action["deliver"] = deliver
     then = str(args.get("then") or "").strip().lower()
+    if args.get("steps") not in (None, "", []) and then in ("", "chain", "steps"):
+        then = "chain"
     if then in ("none", "announce", "nothing"):
         action.update(kind="announce")
-        for k in ("project", "prompt", "routine", "auto_run"):
+        for k in ("project", "prompt", "routine", "auto_run", "steps", "timeout"):
+            action.pop(k, None)
+    elif then == "chain":
+        try:
+            steps = chains.parse_steps(args.get("steps") if args.get("steps") not in (None, "") else action.get("steps"))
+        except chains.ChainError as e:
+            raise TriggerError(str(e)) from None
+        timeout = _duration(args.get("timeout"), action.get("timeout") or chains.DEFAULT_TIMEOUT)
+        if not 60 <= timeout <= chains.MAX_TIMEOUT:
+            raise TriggerError("timeout (the whole follow-up's time limit) is between 1 minute and 24 hours")
+        auto = bool(args.get("auto_run")) if "auto_run" in args else bool(action.get("auto_run"))
+        action.update(kind="chain", steps=steps, timeout=timeout, auto_run=auto)
+        for k in ("project", "prompt", "routine"):
             action.pop(k, None)
     elif then == "t3":
         project, prompt = _plain(args.get("project") or action.get("project")), str(args.get("prompt") or action.get("prompt") or "").strip()
@@ -317,16 +383,16 @@ def _action(args, previous=None):
         if len(prompt) > 4000:
             raise TriggerError("Keep the prompt under 4,000 characters")
         action.update(kind="t3", project=project[:120], prompt=prompt, auto_run=bool(args.get("auto_run")))
-        action.pop("routine", None)
+        action.pop("routine", None), action.pop("steps", None), action.pop("timeout", None)
     elif then == "routine":
         routine = _plain(args.get("routine") or action.get("routine"))
         if not routine:
             raise TriggerError("then=routine needs the routine's name")
         action.update(kind="routine", routine=routine[:80], auto_run=False)   # never unattended
-        action.pop("project", None), action.pop("prompt", None)
+        action.pop("project", None), action.pop("prompt", None), action.pop("steps", None), action.pop("timeout", None)
     elif then:
-        raise TriggerError("then is one of: none, t3, routine")
-    elif "auto_run" in args and action.get("kind") == "t3":
+        raise TriggerError("then is one of: none, t3, routine, chain")
+    elif "auto_run" in args and action.get("kind") in ("t3", "chain"):
         action["auto_run"] = bool(args.get("auto_run"))
     return action
 
@@ -383,7 +449,8 @@ class Triggers:
             trigger = self.get(key)
             kind = KINDS[trigger["kind"]]
             fields = {k: v for k, v in args.items() if v not in (None, "")}
-            changing = {"symbol", "op", "value", "user", "channel", "phrase", "regex", "case_sensitive", "sources"}
+            changing = {"symbol", "op", "value", "user", "channel", "phrase", "regex", "case_sensitive", "sources",
+                        "player", "games", "min_offline"}
             if changing & set(fields):
                 merged = dict(_condition_args(trigger), **fields)
                 trigger["condition"] = kind.validate(merged, self)
@@ -434,7 +501,9 @@ def line(trigger):
     """One line about a trigger for her tool results: owner-written text and numbers only."""
     a = trigger.get("action") or {}
     then = {"t3": f"; then a T3 thread in {a.get('project')}" + (" (runs by itself)" if a.get("auto_run") else " (offered)"),
-            "routine": f"; then offers routine {a.get('routine')}"}.get(a.get("kind"), "")
+            "routine": f"; then offers routine {a.get('routine')}",
+            "chain": f"; then {chains.describe_steps(a.get('steps') or [], a.get('auto_run'))}"
+                     f" (time limit {chains._minutes(a.get('timeout') or chains.DEFAULT_TIMEOUT)})"}.get(a.get("kind"), "")
     state = "on" if trigger["enabled"] else ("done" if not trigger["repeat"] and trigger.get("fires") else "paused")
     return (f"{trigger['id']} \"{trigger['name']}\": {describe(trigger)}; {state}; "
             f"{'repeats' if trigger['repeat'] else 'once'}, cooldown {trigger['cooldown'] // 60 or 1} min; "
@@ -457,6 +526,10 @@ def facts_text(trigger, facts):
         closed = "" if facts.get("open", True) else ", its market is closed"
         return ", ".join(bits) + f" ({target}{closed})"
     where = facts.get("where")
+    if where == "presence":
+        away = _away(facts.get("offline_for"))
+        sim = " (a simulated join, for a test)" if facts.get("simulated") else ""
+        return f"{trigger['condition']['player']} logged in to {str(facts.get('game') or '').capitalize()}{away}{sim}"
     if where == "relay":
         place = f" in #{facts['channel']}" if facts.get("channel") else ""
         what = "a relayed message" if kind == "message" else f"\"{trigger['condition']['phrase']}\" in a relayed message"
@@ -468,10 +541,22 @@ def facts_text(trigger, facts):
     return "its condition was met"
 
 
+def _away(seconds):
+    try:
+        seconds = float(seconds)
+    except (TypeError, ValueError):
+        return ""
+    if seconds >= 2 * 86400:
+        return f", away {seconds / 86400:.0f} days or more"
+    if seconds >= 3600:
+        return f", away {seconds / 3600:.0f} h or more"
+    return f", away {max(1, round(seconds / 60))} min or more"
+
+
 def facts_brief(trigger, facts):
     """What happened, for her tool results, the fire history and a T3 prompt: no names from outside."""
-    if trigger["kind"] == "price":
-        return facts_text(trigger, facts)
+    if trigger["kind"] in ("price", "presence"):
+        return facts_text(trigger, facts)   # numbers and the owner's own words only
     return {"relay": "a relayed message matched", "news": "a NewsMap headline matched",
             "chat": "your own message matched"}.get(facts.get("where"), "its condition was met")
 
@@ -492,6 +577,9 @@ def announcement(fire):
                  else f" I can start the T3 job in {action['project']} when you say so.")
     elif action.get("kind") == "routine" and not fire.get("test"):
         text += f" I can run the routine {action['routine']} when you say so."
+    elif action.get("kind") == "chain" and not fire.get("test"):
+        text += (" Its follow-up has started." if fire.get("chain") else
+                 f" Its follow-up could not start: {fire.get('chain_error') or 'unknown'}." if fire.get("chain_error") else "")
     return text
 
 
@@ -546,6 +634,9 @@ class Engine:
 
     def wanted_symbols(self):
         return {t["condition"]["symbol"] for t in self.store.list() if t["enabled"] and t["kind"] == "price"}
+
+    def wanted_games(self):
+        return {g for t in self.store.list() if t["enabled"] and t["kind"] == "presence" for g in t["condition"]["games"]}
 
     async def take(self, events):
         """Run a batch of events (one poll, or pushed ones) against every enabled trigger."""
@@ -633,14 +724,15 @@ class Engine:
                 current["pending"] = dict(at=now, facts=brief)
             self.store.put(current)
             self.fired.append(now)
-        fire = dict(trigger=current, facts=facts, facts_text=said, at=now,
+        fire = dict(trigger=current, facts=facts, facts_text=said, at=now, simulated=bool(event.get("simulated")),
                     quote=excerpt(event.get("text")) if event.get("type") == "text" and event.get("source") != "chat" else "")
         try:
             outcome = await self.deliver(fire)
         except Exception as e:   # a failed delivery is logged, never retried into a flood
             outcome = f"delivery failed: {type(e).__name__}: {e}"
         self.log.write(dict(id=current["id"], name=current["name"], kind=current["kind"], outcome="fired",
-                            facts=said, source=event.get("source"), delivered=outcome))
+                            facts=said, source=event.get("source"), delivered=outcome,
+                            simulated=bool(event.get("simulated")) or None, chain=fire.get("chain")))
         return fire
 
 
@@ -648,7 +740,7 @@ _WATCH = re.compile(
     r"\b(tell|let|alert|notify|ping|warn|dm|message|text)\s+me\s+(know\s+)?(when|if|whenever|the next time|"
     r"once|as soon as|every time)\b|\b(price alert|triggers?)\b|"
     r"\b(when|whenever|if|once)\b[^.?!]{0,60}\b(drops?|falls?|rises?|goes|crosses|hits|reaches|moves?|posts?|"
-    r"says|mentions?|shows up|comes up)\b", re.I)
+    r"says|mentions?|shows up|comes up|logs? (?:in|on)|joins?|gets? on)\b", re.I)
 
 
 def hint(text):
@@ -658,5 +750,5 @@ def hint(text):
         return ""
     return ("If this asks you to tell the user when something happens (a price crossing a line or moving a "
             "percent, a relayed Discord message from someone, a phrase turning up in relays, the news or their "
-            "messages), that is trigger_manage (find_tools shows its arguments, use_tool runs it); never just "
+            "messages, a player logging in to Minecraft or Hytale), that is trigger_manage (find_tools shows its arguments, use_tool runs it); never just "
             "promise to watch. A plain 'remind me at a time' is reminders.")

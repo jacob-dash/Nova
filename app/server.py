@@ -986,6 +986,9 @@ async def run_job(job) -> bool:
                 parts.append(piece)
         report = _TAGS.sub("", "".join(parts if "".join(parts).strip() else said)).strip()
         ok = bool(report) and not session.sequence_failed
+        if job.get("chain"):   # a trigger's follow-up check (app/trigger_chains.py): the chain reports it
+            job["ok"], job["report"] = ok, report or "It was interrupted before she could report."
+            return True
         store.finished(job["id"], ok, report or "It was interrupted before she could report.",
                        len(session.turn_log), started)
         if report and (job["deliver"] == "discord" or (job["deliver"] == "auto" and not aloud)):

@@ -14,8 +14,10 @@ while an enabled trigger reads it, and one that fails backs off (`backoff` secon
 Text from relays and NewsMap is outside text: it is only matched here, never passed on except as
 the defused DM quote (triggers.excerpt).
 """
+import asyncio
 import collections
 import os
+import re
 import time
 from pathlib import Path
 from urllib.parse import urlsplit
@@ -244,6 +246,133 @@ class ChatSource(Source):
     name, interval, label = "chat", 0, "your messages to Nova"
 
 
+# ------------------------------------------------------------------ presence ----
+GAMES = ("minecraft", "hytale")
+PLAYER_NAME = re.compile(r"[A-Za-z0-9_.\-]{1,32}")
+_ONLINE = re.compile(r"^(\d+) online: (.*)$", re.S)
+_NOBODY = "Nobody is online."
+
+
+def parse_online(lines):
+    """The names in a proxy's answer to `bridge online`, or None when it cannot see (not connected,
+    an error, or an answer that does not add up). Names are outside text: anything that is not a
+    plain player name is dropped, never passed on."""
+    text = " ".join(str(line) for line in lines or []).strip()
+    if text == _NOBODY:
+        return set()
+    match = _ONLINE.match(text)
+    if not match:
+        return None
+    raw = [re.sub(r"\\(.)", r"\1", n).strip() for n in match.group(2).split(", ")]   # Zenith escapes markdown
+    if len(raw) != int(match.group(1)):
+        return None
+    return {n for n in raw if PLAYER_NAME.fullmatch(n)}
+
+
+class PresenceSource(Source):
+    """Who is online in Minecraft (the ZenithProxy bots, as game_bot / minecraft_zenith reads them) and
+    Hytale (Orbi's instances), from each proxy's read-only `bridge online` answer over its control
+    port. Nothing is sent in-game and no game or instance is started, stopped or changed.
+
+    Per game it keeps when each name was last seen online. A name that shows up gives one event with
+    `offline_for` (how long it had not been seen); the kind decides whether that was long enough (the
+    debounce for reconnects). A proxy that answers for the first time, or again after failing, only
+    teaches who is already on: its names give no events that poll. With no proxy of a game answering,
+    that game is unobserved, and the next good poll starts it again from that moment."""
+    name, interval, label = "presence", 30, "game presence"
+    FORGET = 86400          # names unseen this long are dropped from memory (still counted as long offline)
+
+    def __init__(self, reader=None):
+        super().__init__()
+        self.reader = reader    # tests: async (ctx) -> {game: {proxy id: lines or None}}
+        self.state = {}         # game -> {"since", "online", "proxies", "last_seen"}
+
+    def idle(self):
+        self.state, self.problem, self.polled = {}, "", False
+
+    @staticmethod
+    def _helpers(tool):
+        from . import toolkit   # the game plugins' own readers, so the control files are found the same way
+        entry = toolkit.registry.get(tool)
+        return entry.handler.__globals__ if entry else None
+
+    async def _ask(self, talk, game):
+        try:
+            answers = await asyncio.wait_for(talk(game, ["bridge online"], 15), 20)
+        except (OSError, ValueError, asyncio.TimeoutError):
+            return None
+        if not answers or answers[0].get("error"):
+            return None
+        return answers[0].get("lines") or []
+
+    async def read(self, ctx, games):
+        out = {}
+        if "minecraft" in games:
+            mc = self._helpers("minecraft_zenith")
+            if mc:
+                proxies = [g for g in mc["_games"](mc["_zenith_dir"](ctx)) if g.get("mode", "zenith") == "zenith"]
+                out["minecraft"] = {f"mc:{g['file']}": await self._ask(mc["_talk"], g) for g in proxies}
+        if "hytale" in games:
+            hy = self._helpers("hytale_modules")
+            if hy:
+                out["hytale"] = {f"hy:{g['folder']}:{g['port']}": await self._ask(hy["_talk"], g) for g in hy["_games"](ctx)}
+        return out
+
+    def observe(self, game, answers, now):
+        """One poll's answers for a game ({proxy id: lines or None}) -> presence events."""
+        seen = {p: parse_online(lines) for p, lines in (answers or {}).items() if lines is not None}
+        seen = {p: names for p, names in seen.items() if names is not None}
+        state = self.state.get(game)
+        if not seen:
+            if state:
+                state.update(online=set(), proxies=set(), since=None)
+            return []
+        if state is None:
+            state = self.state[game] = dict(since=None, online=set(), proxies=set(), last_seen={})
+        steady = {p for p in seen if p in state["proxies"]} if state["since"] is not None else set()
+        known = set().union(*(seen[p] for p in steady)) if steady else set()
+        online = set().union(*seen.values())
+        events = []
+        for name in sorted(online - state["online"]):
+            if name not in known:
+                continue          # only on a proxy that just started answering: it was already on
+            key = name.casefold()
+            last = state["last_seen"].get(key)
+            offline_for = now - (last if last is not None else state["since"])
+            events.append(dict(type="presence", source="presence", game=game, name=name,
+                               offline_for=offline_for, id=f"{game}-{key}-{int(now)}", at=now))
+        if state["since"] is None:
+            state["since"] = now
+        for name in online:
+            state["last_seen"][name.casefold()] = now
+        state["last_seen"] = {k: t for k, t in state["last_seen"].items() if now - t < self.FORGET}
+        state["online"], state["proxies"] = online, set(seen)
+        return events
+
+    async def poll(self, ctx, engine):
+        games = engine.wanted_games() if hasattr(engine, "wanted_games") else set(GAMES)
+        if not games:
+            return []
+        answers = await (self.reader(ctx) if self.reader else self.read(ctx, games))
+        now, events, blind = time.time(), [], []
+        for game in sorted(games):
+            got = answers.get(game) or {}
+            if not any(v is not None for v in got.values()):
+                blind.append(game)
+            events += self.observe(game, got, now)
+        if blind and len(blind) == len(games):
+            raise Unavailable(f"no {' or '.join(blind)} bot answered (is one running?)", 60)
+        self.problem = f"no {' or '.join(blind)} bot answered" if blind else ""
+        return events
+
+    @staticmethod
+    def simulated(game, name, offline_for):
+        """A made-up join for trigger_manage test: the same event a real one gives, marked."""
+        now = time.time()
+        return dict(type="presence", source="presence", game=game, name=name, offline_for=offline_for,
+                    id=f"{game}-sim-{time.time_ns()}", at=now, simulated=True)
+
+
 SOURCES = {}
 
 
@@ -255,7 +384,7 @@ def register(source):
 def reset():
     """Fresh source objects (tests, and the plugin at start)."""
     SOURCES.clear()
-    for cls in (MarketSource, RelaySource, NewsSource, ChatSource):
+    for cls in (MarketSource, RelaySource, NewsSource, ChatSource, PresenceSource):
         register(cls())
 
 

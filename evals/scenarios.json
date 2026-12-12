@@ -369,5 +369,15 @@
     "fixtures": [
       {"tool": "trigger_manage", "args": {"action": "add"}, "result": "Trigger set. 5e6f7a8b \"giveaway\": the phrase \"giveaway\" in relay; on; once, cooldown 5 min; fired 0 times, last never; delivers discord"}
     ]
+  },
+  {
+    "id": "trigger_presence",
+    "prompt": "Ping me the next time uwah logs in to Hytale.",
+    "expected_tools": ["trigger_manage"],
+    "forbidden_tools": ["set_reminder", "schedule", "run_powershell", "hytale_command", "game_bot"],
+    "answer_contains": [],
+    "fixtures": [
+      {"tool": "trigger_manage", "args": {"action": "add"}, "result": "Trigger set. 9c8d7e6f \"uwah logging in to Hytale\": uwah logging in to Hytale; on; once, cooldown 10 min; fired 0 times, last never; delivers auto"}
+    ]
   }
 ]
