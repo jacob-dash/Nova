@@ -26,6 +26,8 @@ class SkillBody(BaseModel):
     name: str = Field(min_length=3, max_length=60)
     when: str = Field(min_length=1, max_length=300)
     body: str = Field(min_length=1, max_length=3400)
+    proposed: bool = False                      # from a program, not the owner: it waits for their OK
+    reason: str = Field(default='', max_length=400)
 
 
 class SkillChange(BaseModel):
@@ -68,10 +70,15 @@ def make_router(memory, store, cfg, data_dir, changed):
                     skills=skills.all(), schedules=jobs.list(), approvals=rules.listing())
 
     # Her skills (app/skills.py). What is saved here is the owner's own word: it needs no approval,
-    # and it may change a locked skill.
+    # and it may change a locked skill. A program on this PC (a coding agent, a script) sends
+    # "proposed": true instead: a new skill then waits in the Skills tab, a change to a skill in
+    # use waits as its pending text, a locked skill is refused, and it is labelled as an agent's.
     @router.post('/skills')
     async def save_skill(body: SkillBody):
-        item = tried(skills.save, body.name, body.when, body.body, by='owner')
+        if body.proposed:
+            item = tried(skills.save, body.name, body.when, body.body, by='agent', proposed=True, reason=body.reason)
+        else:
+            item = tried(skills.save, body.name, body.when, body.body, by='owner', reason=body.reason)
         changed()
         return item
 
