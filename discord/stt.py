@@ -34,7 +34,15 @@ def main():
             os.environ["PATH"] = f"{folder}{os.pathsep}{os.environ['PATH']}"
         from faster_whisper import WhisperModel
 
-        model = WhisperModel(model_name, device="cuda", compute_type="float16")
+        # From the copy on disk, without first asking huggingface.co whether it changed: with DNS
+        # failing that question hung the load for 20 s and more. Only a model never downloaded
+        # goes to the network.
+        try:
+            model = WhisperModel(model_name, device="cuda", compute_type="float16", local_files_only=True)
+        except Exception as e:
+            if not any(c.__name__ == "LocalEntryNotFoundError" for c in type(e).__mro__):
+                raise
+            model = WhisperModel(model_name, device="cuda", compute_type="float16")
 
         def transcribe(wav):
             segments, _ = model.transcribe(

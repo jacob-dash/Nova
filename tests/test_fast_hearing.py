@@ -25,12 +25,21 @@ while True:
     else:
         print(json.dumps({"text": f" {len(wav)} bytes "}), flush=True)
 '''
+SLOW_START = 'import time\ntime.sleep(0.6)\n' + WORKING
+STUCK = '''
+import json, sys, time
+print(json.dumps({"ready": True}), flush=True)
+sys.stdin.buffer.read(4)
+time.sleep(60)
+'''
 BROKEN = 'import json\nprint(json.dumps({"error": "no card"}), flush=True)\n'
 
 
 class CpuModel:
+    made = []
+
     def __init__(self, *args, **kwargs):
-        pass
+        CpuModel.made.append(kwargs)
 
     def transcribe(self, audio, **options):
         return [types.SimpleNamespace(text=' from the cpu ')], None
@@ -61,6 +70,7 @@ class FastHearingTests(unittest.TestCase):
             self.addCleanup(patch.stop)
 
     def make(self, source, **cfg):
+        CpuModel.made = []
         self.script.write_text(source, encoding='utf-8')
         voice = Voice({'whisper_model': 'stub', 'whisper_idle_minutes': 5, **cfg})
         self.addCleanup(voice.fast.stop)
@@ -101,6 +111,59 @@ class FastHearingTests(unittest.TestCase):
         self.assertTrue(wait_for(lambda: voice.fast.ready))
         self.assertEqual(voice.transcribe(b'123'), '3 bytes')
         self.assertTrue(wait_for(lambda: not voice.stt_loaded and not voice.fast.running))
+
+    def test_a_clip_waits_briefly_for_a_card_that_is_still_loading(self):
+        voice = self.make(SLOW_START)
+        voice.fast.start()
+        timings = {}
+        self.assertEqual(voice.transcribe(b'12345', timings), '5 bytes')
+        self.assertEqual(timings['engine'], 'gpu')
+        self.assertGreater(timings['wait_gpu_s'], 0.2)
+
+    def test_a_stuck_card_hands_the_clip_to_the_cpu_in_seconds(self):
+        voice = self.make(STUCK)
+        voice.fast.ANSWER_BASE_SECONDS = 0.5
+        voice.warm_up()
+        self.assertTrue(wait_for(lambda: voice.fast.ready))
+        began = time.monotonic()
+        self.assertEqual(voice.transcribe(b'12345'), 'from the cpu')
+        self.assertLess(time.monotonic() - began, 2)
+        self.assertTrue(any('no answer' in line for line in self.logs), self.logs)
+
+    def test_the_cpu_model_is_loaded_from_disk_without_asking_the_internet(self):
+        voice = self.make(WORKING, whisper_device='cpu')
+        voice.transcribe(b'12345')
+        self.assertEqual(CpuModel.made, [{'device': 'cpu', 'compute_type': 'int8', 'local_files_only': True}])
+
+
+class LoadWhisperTests(unittest.TestCase):
+    def test_only_a_model_never_downloaded_goes_to_the_network(self):
+        class LocalEntryNotFoundError(FileNotFoundError):
+            pass
+
+        calls = []
+
+        def model(name, **kwargs):
+            calls.append(kwargs)
+            if kwargs.get('local_files_only'):
+                raise LocalEntryNotFoundError('not cached')
+            return 'model'
+
+        fake = types.ModuleType('faster_whisper')
+        fake.WhisperModel = model
+        with mock.patch.dict(sys.modules, {'faster_whisper': fake}), mock.patch.object(voice_module, '_log'):
+            self.assertEqual(voice_module.load_whisper('small.en', device='cpu'), 'model')
+        self.assertEqual(calls, [{'local_files_only': True, 'device': 'cpu'}, {'device': 'cpu'}])
+
+    def test_other_failures_are_not_retried_online(self):
+        def model(name, **kwargs):
+            raise RuntimeError('no card')
+
+        fake = types.ModuleType('faster_whisper')
+        fake.WhisperModel = model
+        with mock.patch.dict(sys.modules, {'faster_whisper': fake}):
+            with self.assertRaisesRegex(RuntimeError, 'no card'):
+                voice_module.load_whisper('small.en')
 
 
 if __name__ == '__main__':

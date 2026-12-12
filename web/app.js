@@ -551,9 +551,17 @@ function answerApprovalByVoice(words) {
 
 // What was said in these microphone blocks, as the server's answer:
 // { text, delivery }. Rejects with the reason when it could not be recognised.
+// The server gives up on a clip after its own limit (stt_timeout_seconds, 20 s); this is the
+// backstop for a server that does not answer at all, so the page is never stuck on it.
+const RECOGNISE_MOST_MS = 30000;
 function recognise(parts) {
   const answer = (async () => {
-    const r = await fetch('/api/stt', { method: 'POST', body: toWav(parts) });
+    let r;
+    try {
+      r = await fetch('/api/stt', { method: 'POST', body: toWav(parts), signal: typeof AbortSignal === 'function' ? AbortSignal.timeout(RECOGNISE_MOST_MS) : undefined });
+    } catch (e) {
+      throw new Error(e.name === 'TimeoutError' ? 'speech recognition did not answer' : e.message);
+    }
     const data = await r.json();
     if (!r.ok) throw new Error(data.error);
     return data;

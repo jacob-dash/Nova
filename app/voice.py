@@ -82,6 +82,31 @@ def _log(message):
     print("[voice] " + str(message).encode("ascii", "backslashreplace").decode("ascii"), flush=True)
 
 
+def load_whisper(name, **options):
+    """faster_whisper's WhisperModel, loaded from the copy already on disk.
+
+    Left to itself, WhisperModel first asks huggingface.co whether the model
+    changed, even when it is downloaded. With the internet slow or DNS failing
+    that question hangs: a 1.2 s load took 22 s with the network unreachable
+    (measured 2026-12-12), and every word said meanwhile waited behind it. So
+    the disk copy is used without asking; only a model that was never
+    downloaded goes to the network, once."""
+    from faster_whisper import WhisperModel
+
+    try:
+        return WhisperModel(name, local_files_only=True, **options)
+    except Exception as e:
+        if not any(c.__name__ == "LocalEntryNotFoundError" for c in type(e).__mro__):
+            raise
+    _log(f"speech model {name} is not on this PC yet: downloading it")
+    return WhisperModel(name, **options)
+
+
+def _wav_seconds(audio: bytes) -> float:
+    """Length of a 16 kHz mono 16-bit WAV (what the page and the bridge send)."""
+    return max(0, len(audio) - 44) / 32000
+
+
 def _release_freed_memory():
     """Hand memory that was just freed back to Windows. The C runtime keeps
     freed blocks for reuse, so without this an unloaded model still counts
@@ -121,14 +146,20 @@ class FastHearing:
     loaded, and is unloaded with the CPU model after "whisper_idle_minutes".
     """
     RETRY_SECONDS = 600     # after a failure, how long before it is tried again
-    ANSWER_SECONDS = 30
+    # How long a clip may take on the card before the CPU is given it instead. The card does a
+    # 30-second clip in well under a second, so anything near this is a stuck helper, not work.
+    ANSWER_BASE_SECONDS = 4.0
+    ANSWER_PER_AUDIO_SECOND = 0.25
 
     def __init__(self, cfg, log):
         self.cfg, self._log = cfg, log
         self._child = None
         self._answers = None
         self._lock = threading.Lock()
+        self._use = threading.Lock()   # one clip at a time through the pipe
         self._retry_at = 0.0
+        self._started_at = 0.0
+        self._settled = threading.Event()   # set once the helper is ready or has failed
         self.ready = False
 
     def _paths(self):
@@ -165,6 +196,8 @@ class FastHearing:
                 self._log(f"fast speech recognition could not start ({e}); using the CPU")
                 return
             self._child, self._answers = child, queue.Queue()
+            self._started_at = time.monotonic()
+            self._settled = threading.Event()
             threading.Thread(target=self._read, args=(child, self._answers), daemon=True).start()
 
     def _read(self, child, answers):
@@ -182,6 +215,9 @@ class FastHearing:
                     if not message.get("ready"):
                         return self._failed(str(message.get("error") or "it did not load"))
                     self.ready = True
+                    self._settled.set()
+                    took = time.monotonic() - self._started_at
+                    self._log(f"fast speech recognition ready on the graphics card in {took:.1f}s")
                     continue
                 answers.put(message)
         except (OSError, ValueError):
@@ -198,20 +234,48 @@ class FastHearing:
     def _failed(self, why):
         self._log(f"fast speech recognition is off ({why}); using the CPU")
         self._retry_at = time.monotonic() + self.RETRY_SECONDS
-        self.stop()
+        # Stopping a stuck helper can take seconds (it is asked to leave, then killed): the clip
+        # that found it stuck goes to the CPU now rather than after that.
+        with self._lock:
+            self.ready = False
+        self._settled.set()
+        threading.Thread(target=self.stop, daemon=True).start()
+
+    # A helper still loading is usually ready within about 2 s of starting (measured: 1.8-2.0 s),
+    # and then does a clip in a fifth of a second, where the CPU takes 1.2-1.7 s. So a clip that
+    # arrives while it loads waits for it, but never past this long after it was started.
+    LOADING_WAIT_SECONDS = 3.0
+
+    def wait_while_loading(self) -> float:
+        """Wait (bounded) for a helper that is still loading; seconds waited."""
+        if self.ready or self._child is None:
+            return 0.0
+        left = self._started_at + self.LOADING_WAIT_SECONDS - time.monotonic()
+        if left <= 0:
+            return 0.0
+        began = time.monotonic()
+        self._settled.wait(left)
+        return time.monotonic() - began
 
     def transcribe(self, audio: bytes):
         """The words in a WAV clip, or None when the CPU has to do it."""
-        child, answers = self._child, self._answers
-        if not self.ready or child is None:
+        if not self.ready:
             return None
-        try:
-            child.stdin.write(len(audio).to_bytes(4, "little") + audio)
-            child.stdin.flush()
-            message = answers.get(timeout=self.ANSWER_SECONDS)
-        except (OSError, ValueError, queue.Empty) as e:
-            self._failed(type(e).__name__)
-            return None
+        limit = self.ANSWER_BASE_SECONDS + self.ANSWER_PER_AUDIO_SECOND * _wav_seconds(audio)
+        with self._use:
+            child, answers = self._child, self._answers
+            if not self.ready or child is None:
+                return None
+            try:
+                child.stdin.write(len(audio).to_bytes(4, "little") + audio)
+                child.stdin.flush()
+                message = answers.get(timeout=limit)
+            except queue.Empty:
+                self._failed(f"no answer in {limit:.0f}s")
+                return None
+            except (OSError, ValueError) as e:
+                self._failed(type(e).__name__)
+                return None
         if not message or "text" not in message:
             self._failed(str((message or {}).get("error") or "it stopped"))
             return None
@@ -220,6 +284,7 @@ class FastHearing:
     def stop(self):
         with self._lock:
             child, self._child, self._answers, self.ready = self._child, None, None, False
+        self._settled.set()
         if child is not None:
             try:
                 child.stdin.close()     # stt.py leaves when its input ends
@@ -236,13 +301,19 @@ class FastHearing:
 
 
 class Voice:
+    LOAD_RETRY_SECONDS = 30
+
     def __init__(self, cfg):
         self.cfg = cfg
         self.fast = FastHearing(cfg, _log)
         self._whisper = None
         self._stt_used = 0.0        # when Whisper last did anything
         self._idle_watch = None     # the thread that unloads it once idle
-        self._stt_lock = threading.Lock()
+        self._stt_lock = threading.Lock()    # the two above; held only for a moment
+        self._load_lock = threading.Lock()   # loading the CPU model
+        self._cpu_lock = threading.Lock()    # one clip at a time on the CPU model
+        self._load_problem = ""
+        self._load_retry_at = 0.0
         # Whisper is no longer loaded at startup, so a missing install is
         # noticed here instead: the page hides the mic when there is no hearing.
         self.stt_error = (
@@ -284,41 +355,58 @@ class Voice:
         """Have Whisper loaded before the words arrive: called when the mic is
         switched on and when speech starts, so loading overlaps the talking.
         The copy on the graphics card is started as well (it loads in its own
-        process); until that one is ready the CPU model does the work."""
+        process); until that one is ready the CPU model does the work. Never
+        holds up a clip being recognised: loading has a lock of its own."""
         try:
             self.fast.start()
-            with self._stt_lock:
-                if self.fast.ready:
-                    self._touch()
-                else:
-                    self._model()
+            if self.fast.ready:
+                self._touch()
+            else:
+                self._model()
         except Exception as e:
             _log(f"speech recognition failed to load: {e}")
 
     def _touch(self):
         """Speech recognition was just used, or is about to be: idle time is
-        counted from here. Call with _stt_lock held."""
-        self._stt_used = time.monotonic()
-        if self.idle_seconds and self._idle_watch is None:
-            self._idle_watch = threading.Thread(target=self._unload_when_idle, daemon=True)
-            self._idle_watch.start()
+        counted from here."""
+        with self._stt_lock:
+            self._stt_used = time.monotonic()
+            if self.idle_seconds and self._idle_watch is None:
+                self._idle_watch = threading.Thread(target=self._unload_when_idle, daemon=True)
+                self._idle_watch.start()
 
-    def _model(self):
-        """The loaded CPU model. Call with _stt_lock held."""
+    def _model(self, timings=None):
+        """The loaded CPU model, loading it if need be. A failed load is not
+        tried again for LOAD_RETRY_SECONDS, so a broken install answers at once
+        rather than costing every clip another attempt; it never switches
+        hearing off for good, as a passing fault (a full disk, say) would have."""
         if self.stt_error is not None:
             raise RuntimeError(self.stt_error)
-        if self._whisper is None:
-            try:
-                from faster_whisper import WhisperModel
-
-                self._whisper = WhisperModel(
-                    self.cfg["whisper_model"], device="cpu", compute_type="int8"
-                )
-            except Exception as e:
-                self.stt_error = str(e)
-                raise
+        model = self._whisper
+        if model is None:
+            waited = time.monotonic()
+            with self._load_lock:
+                model = self._whisper
+                if model is None:
+                    if time.monotonic() < self._load_retry_at:
+                        raise RuntimeError(self._load_problem)
+                    began = time.monotonic()
+                    try:
+                        model = self._whisper = load_whisper(
+                            self.cfg["whisper_model"], device="cpu", compute_type="int8"
+                        )
+                    except Exception as e:
+                        self._load_problem = f"the speech model could not be loaded: {e}"
+                        self._load_retry_at = time.monotonic() + self.LOAD_RETRY_SECONDS
+                        _log(self._load_problem)
+                        raise RuntimeError(self._load_problem) from e
+                    took = time.monotonic() - began
+                    if took > 3:   # normally about a second
+                        _log(f"CPU speech model took {took:.1f}s to load")
+            if timings is not None:
+                timings["load_s"] = time.monotonic() - waited
         self._touch()
-        return self._whisper
+        return model
 
     def _unload_when_idle(self):
         while True:
@@ -330,9 +418,14 @@ class Voice:
                     return
                 if left <= 0:
                     self._idle_watch = None
-                    self._unload()
-                    return
+                    break
             time.sleep(left)
+        # Not while a clip is being loaded for or worked on: those locks are taken first.
+        with self._load_lock, self._cpu_lock, self.fast._use:
+            with self._stt_lock:
+                if self._idle_watch is not None or self._stt_used + idle > time.monotonic():
+                    return  # used again meanwhile; its own watch takes over
+            self._unload()
 
     def _unload(self):
         self.fast.stop()
@@ -346,18 +439,39 @@ class Voice:
         gc.collect()
         _release_freed_memory()
 
-    def transcribe(self, audio: bytes) -> str:
+    def transcribe(self, audio: bytes, timings=None) -> str:
+        """The words in a WAV clip. timings, a dict if given, gets how long each
+        part took (engine, wait_gpu_s, fast_s, load_s, queue_s, cpu_s, total_s) for the log.
+        Accuracy is not traded for speed here: both engines run the same model
+        with the same beam."""
+        t = timings if timings is not None else {}
+        began = time.monotonic()
         self.fast.start()   # no wait: it is used from the first clip it is ready for
-        with self._stt_lock:
+        text = None
+        waited = self.fast.wait_while_loading()
+        if waited >= 0.01:
+            t["wait_gpu_s"] = waited
+        if self.fast.ready:
             text = self.fast.transcribe(audio)
-            if text is None:
-                segments, _ = self._model().transcribe(
+            t["fast_s"] = time.monotonic() - began
+        if text is not None:
+            t["engine"] = "gpu"
+        else:
+            model = self._model(t)
+            waited = time.monotonic()
+            with self._cpu_lock:
+                t["queue_s"] = time.monotonic() - waited
+                run = time.monotonic()
+                segments, _ = model.transcribe(
                     io.BytesIO(audio), language="en", vad_filter=True, beam_size=5,
                     condition_on_previous_text=False,
                 )
                 text = " ".join(s.text.strip() for s in segments).strip()
-            self._touch()   # idle is counted from the end of the work
-            return text
+                t["cpu_s"] = time.monotonic() - run
+            t["engine"] = "cpu"
+        self._touch()   # idle is counted from the end of the work
+        t["total_s"] = time.monotonic() - began
+        return text
 
     # ---- speaking ---------------------------------------------------------
     def _local_languages(self):
