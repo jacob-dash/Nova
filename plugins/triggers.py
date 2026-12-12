@@ -91,7 +91,40 @@ async def deliver(ctx, fire):
 
 
 # ------------------------------------------------------------------ the tool ----
+_ALIASES = {"op": ("direction", "condition", "when", "comparison"),
+            "value": ("price", "threshold", "level", "percent", "amount", "target"),
+            "phrase": ("keyword", "text", "words", "pattern"),
+            "user": ("from_user", "author", "username", "user_id"),
+            "type": ("kind", "trigger_type"),
+            "trigger": ("id", "trigger_id"),
+            "say": ("message",)}
+
+
+def normalise(args):
+    """The model's near-miss argument names, read as meant (a spoken request should work first time):
+    direction/price/once/channels and the like. Never overrides an argument given by its real name."""
+    args = dict(args or {})
+    for real, others in _ALIASES.items():
+        for other in others:
+            if args.get(real) in (None, "") and args.get(other) not in (None, ""):
+                args[real] = args.pop(other)
+    if "repeat" not in args:
+        if args.get("once") is not None:
+            args["repeat"] = not bool(args.pop("once"))
+        elif args.get("repeating") is not None:
+            args["repeat"] = bool(args.pop("repeating"))
+    if not args.get("deliver"):
+        ways = args.get("channels") or args.get("delivery") or args.get("via")
+        ways = ways.split(",") if isinstance(ways, str) else (ways or [])
+        ways = {str(w).strip().lower() for w in ways}
+        spoken = bool(ways & {"voice", "aloud", "speak", "say", "speech", "auto", "nova"})
+        if "discord" in ways or "dm" in ways:
+            args["deliver"] = "both" if spoken else "discord"
+    return args
+
+
 def _risk(args, ctx):
+    args = normalise(args)
     action = str(args.get("action") or "").strip().lower()
     then = str(args.get("then") or "").strip().lower()
     if action in ("add", "edit") and args.get("auto_run") and (then == "t3" or (action == "edit" and not then)):
@@ -196,6 +229,7 @@ async def _check_symbol(ctx, symbol):
     "and how it will reach them. A trigger never messages anyone but the user, spends money or makes calls.",
 )
 async def trigger_manage(args, ctx):
+    args = normalise(args)
     store, log, engine = _parts(ctx)
     action = str(args.get("action") or "").strip().lower()
     try:

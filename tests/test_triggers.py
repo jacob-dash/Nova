@@ -365,6 +365,18 @@ class ToolTests(Base):
             self.assertEqual(await self.call(action="run_action", trigger="deploy"), "Started")
         self.assertIn("Do it", start.call_args.args[1])
 
+    async def test_near_miss_argument_names(self):
+        # Seen live: the model called add with direction, price, once and channels.
+        out = await self.call(action="add", name="live", type="price", symbol="ETH", direction="above", price=1000,
+                              once=True, channels=["voice", "discord"])
+        self.assertTrue(out.startswith("Trigger set."), out)
+        t = tr.Triggers(self.root).get("live")
+        self.assertEqual(t["condition"], {"symbol": "ETH-USD", "op": "above", "value": 1000.0})
+        self.assertFalse(t["repeat"])
+        self.assertEqual(t["action"]["deliver"], "both")
+        n = PLUGIN["normalise"]({"op": "below", "direction": "above", "keyword": "x", "channels": "discord"})
+        self.assertEqual((n["op"], n["phrase"], n["deliver"]), ("below", "x", "discord"))
+
     def test_risk_and_approval(self):
         risk = toolkit.registry["trigger_manage"].risk
         self.assertIsNone(risk({"action": "add", "type": "price"}, self.ctx))
