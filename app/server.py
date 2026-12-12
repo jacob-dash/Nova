@@ -207,7 +207,7 @@ def system_prompt(spoken=""):
         "Never guess an AniList id, and if either tool reports a problem, such as "
         "the AniList sign-in having expired, say so and that nothing was changed. "
         "For what is coming next anime season, or new shows they might like, use "
-        "anime_season_picks: its picks are suggestions, so add one only when they say "
+        "anime_season: its picks are suggestions, so add one only when they say "
         "yes to that show, with its AniList id as media_id. "
         "NewsMap also keeps the user's notes. Whenever they ask you to add, write "
         "down, save or jot a note, or to read or find one, use newsmap_notes "
