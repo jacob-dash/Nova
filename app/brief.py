@@ -34,7 +34,7 @@ from datetime import date, datetime, timedelta
 from pathlib import Path
 
 import httpx
-from fastapi import APIRouter
+from fastapi import APIRouter, Body
 from fastapi.responses import FileResponse, JSONResponse
 
 from . import newsmap, t3, toolkit
@@ -222,12 +222,14 @@ def _all_reminders() -> list[dict]:
     """Every pending reminder, from both places they are kept: Nova's own
     (data/reminders.json, set by talking to her) and the Discord bridge's
     (!remind, in %LOCALAPPDATA%\\waifu\\discord-bridge\\reminders.json, due in
-    milliseconds). Each as {"due": seconds, "text", "via"}."""
+    milliseconds). Each as {"due": seconds, "text", "via"}; Nova's own also carry
+    their "id", which is what cancelling one takes."""
     found = []
     try:
         for item in json.loads(_data("reminders.json").read_text(encoding="utf-8")):
             if isinstance(item, dict) and isinstance(item.get("due"), (int, float)):
-                found.append({"due": float(item["due"]), "text": str(item.get("text") or ""), "via": "Nova", "repeat": item.get("repeat") or ""})
+                found.append({"due": float(item["due"]), "text": str(item.get("text") or ""), "via": "Nova", "repeat": item.get("repeat") or "",
+                              "id": item.get("id")})
     except (OSError, ValueError, TypeError):
         pass
     bridge = Path(toolkit.ctx.cfg.get("discord_reminders_file") or
@@ -799,7 +801,8 @@ async def schedule(start: date, days: int = 42):
             moment = datetime.fromtimestamp(at)
             return {"title": item["text"], "at": at, "date": moment.date().isoformat(),
                     "time": _clock(at), "allDay": False, "source": item["via"], "kind": "reminder",
-                    "repeat": item.get("repeat", ""), "projected": projected, "late": at < time.time()}
+                    "repeat": item.get("repeat", ""), "projected": projected, "late": at < time.time(),
+                    "id": item.get("id")}
         if due < ceiling:
             events.append(row(due))
         step = repeats.get(item.get("repeat"))
@@ -815,8 +818,11 @@ async def schedule(start: date, days: int = 42):
                     break
                 if at >= floor and at > due:
                     events.append(row(at, True))
+    # writes: what a page showing this may change. The calendar itself is read-only (check_calendar reads
+    # Mailspring's database and has no way to add an event); Nova's own reminders can be set and cancelled.
     return {"events": sorted(events, key=lambda e: e["at"]), "notes": notes,
-            "generated": time.time(), "start": start.isoformat(), "days": days}
+            "generated": time.time(), "start": start.isoformat(), "days": days,
+            "writes": {"calendar": False, "reminders": "set_reminder" in toolkit.registry}}
 
 
 def make_router():
@@ -829,6 +835,33 @@ def make_router():
             return await schedule(first, max(1, min(42, days)))
         except ValueError:
             return JSONResponse({"error": "Invalid start date"}, status_code=400)
+
+    @router.post("/api/schedule/reminders")
+    async def add_reminder(body: dict = Body(...)):
+        """A reminder set from a schedule page (NewsMap's, after the owner confirmed it there). It goes
+        through set_reminder itself, so its rules and its lock on the list are the same as when she sets one."""
+        args = {"text": " ".join(str(body.get("text") or "").split())[:300], "at": str(body.get("at") or "").strip()[:16],
+                "repeat": str(body.get("repeat") or "").strip()[:10]}
+        try:
+            said = await _tool("set_reminder", args)
+        except Skip as e:
+            return JSONResponse({"error": str(e)}, status_code=503)
+        except ValueError as e:
+            return JSONResponse({"error": str(e)}, status_code=400)
+        if said.startswith("Error:"):
+            return JSONResponse({"error": said[6:].strip()}, status_code=400)
+        return {"ok": True, "message": said}
+
+    @router.delete("/api/schedule/reminders/{reminder_id}")
+    async def remove_reminder(reminder_id: int):
+        """Cancel one of Nova's own reminders by its id (the "id" on a schedule row)."""
+        try:
+            said = await _tool("cancel_reminder", {"reminder_id": reminder_id})
+        except Skip as e:
+            return JSONResponse({"error": str(e)}, status_code=503)
+        if said != "Cancelled.":
+            return JSONResponse({"error": said}, status_code=404)
+        return {"ok": True}
 
     @router.get("/api/brief/mail/{thread_id}")
     async def mail(thread_id: str):
