@@ -42,7 +42,7 @@ from urllib.parse import urldefrag, urljoin, urlsplit
 
 import httpx
 
-from . import public_proxy, web
+from . import captcha, public_proxy, web
 
 # FireCrawl's limits and defaults (see the docstring); "Nova's guard" where FireCrawl has none.
 TIMEOUT_MS, TIMEOUT_MIN_MS, TIMEOUT_MAX_MS = 60_000, 1000, 300_000   # scrape timeout
@@ -569,6 +569,16 @@ async def browse(url: str, seconds: float = RENDER_SECONDS, *, wait_ms: int = 0,
                     pass   # a page that never goes quiet is read as it stands
                 if wait_ms:
                     await page.wait_for_timeout(wait_ms)
+                # This browser lives for one page and holds the render lock, so a check here is not
+                # handed over (a pass would die with it): say so, and never try to get past it.
+                found = await captcha.inspect(page, settle=min(8, seconds / 4))
+                if found and found.blocked:
+                    raise web.WebError(f"{captcha.site_of(page.url)} refused the browser ({found.kind}). "
+                                       "Leave that site be; do not try another way in.")
+                if found:
+                    raise web.WebError(f"{captcha.site_of(page.url)} shows a human check ({found.kind}), so the "
+                                       "page could not be read. Open it with browser_control instead: there the "
+                                       "check goes to Jacob to solve, and the job carries on after.")
                 for n, step in enumerate(actions, 1):
                     try:
                         await _act(page, step, n, out)

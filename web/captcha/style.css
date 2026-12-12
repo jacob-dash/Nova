@@ -1,0 +1,35 @@
+:root { color-scheme: dark; --bg: #0d0d0d; --panel: #161616; --line: #262626; --text: #e6e6e6; --muted: #8a8a8a;
+  --go: #2f7d4f; --warn: #b5832a; --bad: #a33a3a; }
+* { box-sizing: border-box; }
+body { margin: 0; background: var(--bg); color: var(--text); font: 14px/1.4 "Segoe UI", system-ui, sans-serif; }
+[hidden] { display: none !important; }
+header { display: flex; align-items: center; gap: 10px; padding: 10px 14px; border-bottom: 1px solid var(--line); }
+h1 { font-size: 16px; margin: 0; font-weight: 600; }
+h2 { font-size: 12px; margin: 18px 14px 6px; color: var(--muted); font-weight: 600; text-transform: uppercase; letter-spacing: .04em; }
+.muted { color: var(--muted); }
+button { background: var(--panel); color: var(--text); border: 1px solid var(--line); border-radius: 4px; padding: 6px 12px;
+  font: inherit; cursor: pointer; }
+button:hover { border-color: #3a3a3a; }
+button.go { background: var(--go); border-color: var(--go); }
+button.quiet { color: var(--muted); }
+button:disabled { opacity: .5; cursor: default; }
+#open, #recent { display: flex; flex-direction: column; gap: 1px; margin: 8px 14px; }
+.row { display: grid; grid-template-columns: 1fr auto; gap: 4px 12px; background: var(--panel); padding: 10px 12px; }
+.row .site { font-weight: 600; }
+.row .meta { color: var(--muted); font-size: 12px; }
+.row .acts { grid-row: 1 / span 3; grid-column: 2; display: flex; gap: 6px; align-items: center; }
+.state { font-size: 12px; padding: 1px 6px; border-radius: 3px; background: #222; color: var(--muted); }
+.state.waiting, .state.checking { color: #e9c46a; }
+.state.solved { color: #6ccf8e; }
+.state.expired, .state.lost, .state.blocked { color: #e07a7a; }
+.empty { color: var(--muted); padding: 10px 0; }
+#live header .what { flex: 1; min-width: 0; }
+.url { font-size: 12px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.note { margin: 8px 14px 0; padding: 8px 10px; background: #2a2212; border: 1px solid #4a3a18; }
+#stage { padding: 10px 14px; display: flex; justify-content: center; }
+#screen { max-width: 100%; max-height: calc(100vh - 150px); border: 1px solid var(--line); background: #000;
+  cursor: default; touch-action: none; user-select: none; outline: none; min-height: 200px; min-width: 300px; }
+#screen:focus { border-color: #3d5a80; }
+#typebar { display: flex; gap: 6px; padding: 0 14px 12px; }
+#typebar input { flex: 1; min-width: 0; background: var(--panel); color: var(--text); border: 1px solid var(--line);
+  border-radius: 4px; padding: 6px 8px; font: inherit; }
