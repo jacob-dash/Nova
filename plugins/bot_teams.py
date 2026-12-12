@@ -2,7 +2,7 @@
 import asyncio
 import json
 
-from app import bot_teams as teams, issue_worker, plan_usage, t3, task_inbox, toolkit
+from app import bot_teams as teams, issue_worker, plan_usage, t3, task_inbox, toolkit, workspec
 
 
 def _agent_risk(args, ctx):
@@ -26,7 +26,12 @@ def _agent_risk(args, ctx):
      "start_at": ("string", 'When to start: "now" (default), "tonight" (off-hours), HH:MM or an ISO date and time'),
      "review": ("boolean", "true to follow every writing job with an independent read-only reviewer agent "
                            "(does it meet the assignment, then is it built well). A job sent back fixes the "
-                           'findings once. One more agent per job; a job in plan_json can opt out with "review":false')},
+                           'findings (up to bot_team_review_rounds rounds). Runs on a second model when one is '
+                           'switched on in T3. One more agent per job; a job in plan_json can opt out with "review":false'),
+     "spec_json": ("string", 'The spec, written before any job: {"goal","rules":[...],"risk","must_not_break",'
+                   '"asks":[{"id":"a1","text","check":"how it is checked","proof":"test|ui|review|manual"}],'
+                   '"out_of_scope":[...],"assumptions":[...]}. Omit to have one drafted from the request; '
+                   '"none" only for a trivial job')},
     required=["title", "project", "request", "plan_json"], approval="ask", risk=_agent_risk,
     keywords=["team", "teams", "bots", "parallel", "t3", "jobs"],
     guide="For substantial coding requests that benefit from independent assignments, use t3_team_start. "
@@ -41,18 +46,36 @@ def _agent_risk(args, ctx):
           "Pass review=true when the change is large or risky (auth, money, data, many files) or the user asks for "
           "a review or for it to be done carefully; leave it off for small jobs, since each review is another agent. "
           "A job whose review still fails after one fix round stops with state failed_review: tell the user what "
-          "the reviewer found and let them choose accept or retry.",
+          "the reviewer found and let them choose accept or retry. "
+          "Spec first: pass spec_json (from work_spec, or written yourself) so every agent gets the goal, the rules, "
+          "the riskiest part and how each ask is checked; when the team is done, run team_finish before saying it works.",
 )
 async def t3_team_start(args, ctx):
     raw = args["plan_json"]
     if len(raw) > 60000:
         raise ValueError("Team plan is too large")
+    spec_text = str(args.get("spec_json") or "").strip()
+    drafted = False
+    if spec_text.lower() == "none":
+        spec = None
+    elif spec_text:
+        spec = workspec.validate(spec_text)
+    else:
+        try:
+            spec = await workspec.draft(ctx.cfg, args["request"], args["project"])
+            drafted = True
+        except Exception as exc:
+            raise ValueError(f"No spec was given and none could be drafted ({str(exc)[:200]}). Write spec_json "
+                             'yourself (or call work_spec), or pass "none" for a trivial job.') from None
     async with teams.LOCK:
         db = teams.Teams(ctx.data_dir)
         team = db.create(args["title"], args["project"], args["request"], json.loads(raw),
                          args.get("max_parallel", 3), ctx.origin,
                          start_after=teams.start_time(args.get("start_at", ""), ctx.cfg),
-                         review=args.get("review") is True)
+                         review=args.get("review") is True, spec=spec)
+    if drafted:
+        teams._file(ctx.data_dir, team, lambda ev: ev.decide("the spec was drafted by the chat model from the request",
+                                                            "no spec_json was given", by="nova"))
     when = f" It starts at {teams.describe(team)['starts_at']}." if team["start_after"] else ""
     return json.dumps(teams.describe(team)) + f"\nTeam queued; Nova's background scheduler starts eligible jobs.{when}"
 
@@ -115,6 +138,10 @@ async def t3_team_manage(args, ctx):
         else:
             raise ValueError("Unknown team action")
         db.put(team)
+        if action in {"retry", "accept", "attach"}:
+            teams._file(ctx.data_dir, team, lambda ev: ev.decide(
+                f"{action} {args.get('job_id')}" + (f" (thread {args.get('thread_id')})" if action == "attach" else ""),
+                "asked by the owner through t3_team_manage", by="owner"))
         return json.dumps(teams.describe(team))
 
 

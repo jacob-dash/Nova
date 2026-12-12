@@ -74,6 +74,8 @@ SOURCES = {
     "discord_relays", "wireless_network_info", "ip_reputation", "blackbird_account_search", "hotels",
     "car_rental", "find_subdomains", "map_domain_hosts", "email_domain_info", "microsoft_tenant_lookup",
     "recording_import",
+    # agents' reports and the pages of apps they built (team evidence, screen checks); ledger rows any committer wrote
+    "team_finish", "ui_check", "verify_ledger",
 }
 # Tools whose result is outside text only for some calls: (argument, values that make it so).
 SOURCE_WHEN = {
@@ -101,6 +103,7 @@ OWN_RESULTS = {
     "system_status", "t3_answer", "t3_stop", "t3_team_manage", "t3_team_start", "thread_track", "thread_untrack",
     "undo_file", "url_safety_check", "usage_watch", "user_model", "vin_lookup", "volume_control",
     "watch_something", "webcam_information", "where_were_we", "window_control",
+    "team_waive", "work_spec",
     # built in (app/tools.py)
     "find_tools", "forget", "look_at_screen", "newsmap_anime_add", "newsmap_anime_list", "newsmap_anime_remove",
     "open", "remember", "search_memory", "t3_archive", "t3_create_project", "t3_projects", "t3_send", "t3_start",
@@ -149,6 +152,8 @@ ACTING = {
     "briefing_schedule", "risk_register",
     # game clients
     "minecraft_command", "minecraft_hotwire", "minecraft_stash_order", "hytale_command", "hytale_hotwire",
+    # excuses an item from a team's proof
+    "team_waive",
 }
 # Tools that change something only for some calls: (argument, values that do; None = any value given).
 ACTING_WHEN = {
@@ -180,6 +185,8 @@ HARMLESS = {
     "site_fingerprint", "skill", "start_research", "steam_profile", "stream_wall", "system_status",
     "t3_team_status", "tail_log", "thread_tracker", "url_safety_check", "vin_lookup", "volume_control",
     "web_archive", "webcam_information", "where_were_we", "whois_lookup", "wireless_network_info", "youtube_transcript",
+    # notes in Nova's own data folder, a loopback-only browser, a model's draft, reading a repo file
+    "team_finish", "ui_check", "verify_ledger", "work_spec",
     # built in (app/tools.py)
     "find_tools", "list_directory", "look_at_screen", "newsmap_anime_list", "newsmap_news",
     "open", "read_file", "read_web_page", "search_memory", "t3_projects", "t3_show", "t3_threads",

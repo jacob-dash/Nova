@@ -1,0 +1,21 @@
+ts	id	event	hash	result	note
+2026-12-12T10:56:52	spec-checked	add			1 files
+2026-12-12T10:56:52	review-second-model	add			2 files
+2026-12-12T10:56:52	finish-refuses	add			1 files
+2026-12-12T10:56:53	ledger-goes-stale	add			1 files
+2026-12-12T10:56:53	screens-checked	add			3 files
+2026-12-12T10:56:53	tools-sorted	add			3 files
+2026-12-12T10:57:52	spec-checked	run	6aafe6a480ad7f1e	pass	
+2026-12-12T10:58:02	review-second-model	run	4a2b86541134fd56	pass	
+2026-12-12T10:58:05	finish-refuses	run	d87b9fd3fee86f2a	pass	
+2026-12-12T10:58:06	ledger-goes-stale	run	706cab211370d36b	pass	
+2026-12-12T10:58:25	screens-checked	run	3725231609ff5d10	pass	
+2026-12-12T10:58:27	tools-sorted	run	c1a988f1f7bb792f	pass	
+2026-12-12T10:58:34	spec-checked	sync	6aafe6a480ad7f1e	pass	first version: validate, render, draft and the report-line parsers read in full
+2026-12-12T10:58:34	review-second-model	sync	4a2b86541134fd56	pass	reviewer_model, review_rounds, BACK_TO_BUILDER and NEXT_ROUND wiring in tick read in full
+2026-12-12T10:58:35	finish-refuses	sync	d87b9fd3fee86f2a	pass	finish and _ask_status read; five planted bugs were caught by these tests
+2026-12-12T10:58:35	ledger-goes-stale	sync	706cab211370d36b	pass	digest, row_status, run and sync read; CRLF and LF hash the same
+2026-12-12T10:58:35	screens-checked	sync	3725231609ff5d10	pass	page script, request gate and size list read; real Chromium on fixtures
+2026-12-12T10:58:35	tools-sorted	sync	c1a988f1f7bb792f	pass	new tools sorted in taint.py; qa family keeps the catalog under budget
+2026-12-12T10:59:39	review-second-model	run	697d056256ca82b3	pass	
+2026-12-12T10:59:39	review-second-model	sync	697d056256ca82b3	pass	added SAME_MODEL stranger's-seat note for reviews without a second model; read prompt() again

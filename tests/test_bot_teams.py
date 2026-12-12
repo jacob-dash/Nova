@@ -165,7 +165,7 @@ class TeamTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_submission_and_status_round_trip(self):
         submitted = await plugin.t3_team_start(dict(title="Feature", project="repo", request="Build the feature",
-                                                   plan_json=json.dumps(plan()), max_parallel=2), self.ctx)
+                                                   plan_json=json.dumps(plan()), max_parallel=2, spec_json="none"), self.ctx)
         self.assertIn("Team queued", submitted)
         listed = json.loads(await plugin.t3_team_status({}, self.ctx))
         self.assertEqual(len(listed), 1)
