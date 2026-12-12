@@ -145,7 +145,7 @@
   "brief_speak_at": "",
   "triggers": {
     "max_fires_per_hour": 20,
-    "intervals": {"market": 30, "relay": 15, "news": 60}
+    "intervals": {"market": 30, "relay": 15, "news": 60, "presence": 30}
   },
   "skills": {
     "review": "auto",

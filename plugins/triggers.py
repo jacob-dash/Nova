@@ -1,17 +1,19 @@
 """Triggers the owner sets up by voice or text: price levels on the Market Wall, relayed Discord
-messages from someone, a phrase turning up in relays, the news or what they say to her. She
-announces each when it fires. Design and usage: docs/triggers.md; logic in app/triggers.py and
-app/trigger_sources.py; this file is the tool, the delivery and the loop."""
+messages from someone, a phrase turning up in relays, the news or what they say to her, a player
+logging in to Minecraft or Hytale. She announces each when it fires, and can run a short chain of
+follow-up steps. Design and usage: docs/triggers.md; logic in app/triggers.py,
+app/trigger_sources.py and app/trigger_chains.py; this file is the tool, the delivery and the loop."""
 import asyncio
 import json
 import time
 
-from app import discord_outbox, t3, toolkit
+from app import discord_outbox, t3, t3_feed, toolkit
+from app import trigger_chains as tc
 from app import trigger_sources as sources
 from app import triggers as tr
 
 SPEAK_TRIES_SECONDS = 90      # a busy or quiet moment: keep trying to say it this long, then DM
-_state = {}                   # data dir -> (Triggers, FireLog, Engine)
+_state = {}                   # data dir -> (Triggers, FireLog, Engine); "runner:" + data dir -> chain Runner
 
 
 def _parts(ctx):
@@ -21,6 +23,68 @@ def _parts(ctx):
         cap = int(((ctx.cfg or {}).get("triggers") or {}).get("max_fires_per_hour") or tr.MAX_FIRES_PER_HOUR)
         _state[key] = (store, log, tr.Engine(store, log, lambda fire: deliver(ctx, fire), max_per_hour=cap))
     return _state[key]
+
+
+def _runner(ctx):
+    key = "runner:" + str(ctx.data_dir)
+    if key not in _state:
+        _, log, _ = _parts(ctx)
+        hooks = dict(run_check=lambda chain, prompt: _run_check(ctx, chain, prompt),
+                     start_t3=lambda chain, project, prompt: _start_t3(ctx, chain, project, prompt),
+                     t3_status=_t3_status,
+                     announce=lambda chain, text: _send(ctx, chain["trigger_name"], text, chain.get("deliver") or "auto"))
+        _state[key] = tc.Runner(tc.Chains(ctx.data_dir), log, hooks)
+    return _state[key]
+
+
+async def _run_check(ctx, chain, prompt):
+    """A check step: one turn of hers with safe tools only, run like a scheduled job but reported to
+    the chain (server.run_job). None when she is busy."""
+    run = getattr(ctx, "run_job", None)
+    if run is None:
+        return False, "checks need Nova's server"
+    job = dict(id=f"chain-{chain['id']}", title=f"Trigger {chain['trigger_name']}: check", prompt=prompt, tools=[],
+               deliver="quiet", chain=True)
+    if not await run(job):
+        return None
+    return bool(job.get("ok")), str(job.get("report") or "")
+
+
+async def _start_t3(ctx, chain, project, prompt):
+    thread = await t3.start_job(project, prompt, ctx.cfg, title=f"Trigger: {chain['trigger_name']}"[:80])
+    return thread["threadId"]
+
+
+async def _t3_status(thread_id):
+    rows = await asyncio.to_thread(t3_feed.read)
+    if rows is not None:
+        row = next((r for r in rows if r.get("threadId") == thread_id), None)
+        if row is not None:
+            return row.get("status")
+    try:
+        detail = await t3.thread_detail(thread_id, messages=0)
+        return (detail.get("thread") or {}).get("status")
+    except Exception:
+        return None
+
+
+async def _send(ctx, name, text, deliver_to, quote=""):
+    """Tell the owner: Discord, spoken, or spoken with a DM when that cannot happen. What was done."""
+    fire = dict(trigger={"name": name}, quote=quote)
+    done = []
+    if deliver_to in ("discord", "both"):
+        discord_outbox.post(_dm_text(fire, text), kind="trigger", data_dir=ctx.data_dir)
+        done.append("discord")
+    if deliver_to in ("auto", "both"):
+        if _owner_here(ctx):
+            task = asyncio.create_task(_speak(ctx, fire, text, fallback=deliver_to == "auto"))
+            _state.setdefault("tasks", set()).add(task)
+            task.add_done_callback(_state["tasks"].discard)
+            done.append("speaking")
+        elif deliver_to == "auto":
+            discord_outbox.post(_dm_text(fire, text), kind="trigger", data_dir=ctx.data_dir)
+            done.append("discord (away)")
+    return ", ".join(done) or "nothing"
 
 
 def _owner_here(ctx):
@@ -66,6 +130,15 @@ async def deliver(ctx, fire):
     """Hand one fire to the owner (and start an approved T3 thread). Returns what was done."""
     trigger, done = fire["trigger"], []
     action = trigger.get("action") or {}
+    if action.get("kind") == "chain" and not fire.get("test"):
+        try:
+            chain = _runner(ctx).chains.start(trigger, tr.facts_brief(trigger, fire["facts"]), simulated=fire.get("simulated"))
+            fire["chain"] = chain["id"]
+            done.append(f"follow-up {chain['id']} started")
+            sources.wake()
+        except tc.ChainError as e:
+            fire["chain_error"] = str(e)
+            done.append(f"follow-up not started: {e}")
     if action.get("kind") == "t3" and action.get("auto_run") and not fire.get("test"):
         try:
             await t3.start_thread(action["project"], _t3_prompt(trigger, tr.facts_brief(trigger, fire["facts"])), ctx.cfg)
@@ -74,20 +147,8 @@ async def deliver(ctx, fire):
         except Exception as e:
             done.append(f"t3 failed: {type(e).__name__}")
     text = tr.announcement(fire)
-    deliver_to = action.get("deliver") or "auto"
-    if deliver_to in ("discord", "both"):
-        discord_outbox.post(_dm_text(fire, text), kind="trigger", data_dir=ctx.data_dir)
-        done.append("discord")
-    if deliver_to in ("auto", "both"):
-        if _owner_here(ctx):
-            task = asyncio.create_task(_speak(ctx, fire, text, fallback=deliver_to == "auto"))
-            _state.setdefault("tasks", set()).add(task)
-            task.add_done_callback(_state["tasks"].discard)
-            done.append("speaking")
-        elif deliver_to == "auto":
-            discord_outbox.post(_dm_text(fire, text), kind="trigger", data_dir=ctx.data_dir)
-            done.append("discord (away)")
-    return ", ".join(done) or "nothing"
+    done.append(await _send(ctx, trigger["name"], text, action.get("deliver") or "auto", fire.get("quote") or ""))
+    return ", ".join(d for d in done if d and d != "nothing") or "nothing"
 
 
 # ------------------------------------------------------------------ the tool ----
@@ -98,7 +159,10 @@ _ALIASES = {"op": ("direction", "condition", "when", "comparison"),
             "user": ("from_user", "author", "username", "user_id"),
             "type": ("kind", "trigger_type"),
             "trigger": ("id", "trigger_id"),
-            "say": ("message",)}
+            "say": ("message",),
+            "player": ("player_name", "gamer", "ign"),
+            "games": ("game",),
+            "min_offline": ("debounce", "offline_for", "away_for")}
 
 
 def normalise(args):
@@ -138,6 +202,14 @@ def _risk(args, ctx):
     args = normalise(args)
     action = str(args.get("action") or "").strip().lower()
     then = str(args.get("then") or "").strip().lower()
+    if action in ("add", "edit") and args.get("auto_run") and args.get("steps") not in (None, "", []):
+        try:
+            steps = tc.parse_steps(args.get("steps"))
+        except tc.ChainError:
+            steps = []
+        if any(s["do"] == "t3" for s in steps):
+            return ("this trigger's follow-up will start T3 coding threads by itself every time it fires: "
+                    + tc.describe_steps(steps, True))
     if action in ("add", "edit") and args.get("auto_run") and (then == "t3" or (action == "edit" and not then)):
         return ("this trigger will start a T3 coding thread by itself every time it fires, "
                 f"in {args.get('project') or 'its project'}, with the prompt given")
@@ -146,7 +218,7 @@ def _risk(args, ctx):
     return None
 
 
-def _status(store, engine):
+def _status(store, engine, runner=None):
     wanted = engine.wanted_sources()
     lines = []
     for name in sorted(wanted):
@@ -156,7 +228,36 @@ def _status(store, engine):
                      else "not checked yet")
             lines.append(f"Source {src.label or name}: {state}")
     lines.append(f"Fires in the last hour: {engine.fires_last_hour()} of at most {engine.max_per_hour}.")
+    running = runner.chains.active() if runner else []
+    if running:
+        lines.append(f"Follow-ups under way: {len(running)} (" + ", ".join(
+            f"{c['trigger_name']}: {c['state']}" for c in running) + ").")
     return lines
+
+
+async def _simulate(ctx, engine, trigger):
+    """A made-up join of the trigger's player, through the real engine: it fires (counts, one-shot
+    switches off) and its follow-up runs, all marked simulated in the log."""
+    c = trigger["condition"]
+    if not trigger["enabled"]:
+        return "That trigger is paused or done; resume it first."
+    event = sources.PresenceSource.simulated(c["games"][0], c["player"], c["min_offline"] + 60)
+    fires = await engine.take([event])
+    if not fires:
+        current = store_of(ctx).get(trigger["id"])
+        return ("The simulated join did not fire it (held by its cooldown or the hourly caps: "
+                f"held {current.get('held', 0)} times so far).")
+    fire = fires[0]
+    out = f"Simulated a join of {c['player']} in {c['games'][0].capitalize()}: the trigger fired"
+    if fire.get("chain"):
+        out += f" and its follow-up {fire['chain']} started; trigger_manage show reports its steps"
+    elif fire.get("chain_error"):
+        out += f", but its follow-up could not start ({fire['chain_error']})"
+    return out + "."
+
+
+def store_of(ctx):
+    return _parts(ctx)[0]
 
 
 async def _test(ctx, store, engine, trigger):
@@ -209,11 +310,12 @@ async def _check_symbol(ctx, symbol):
     "Triggers the user sets up: you watch for a condition and announce it when it fires. Types: price (a "
     "Market Wall symbol below/above a price, or up/down/moving a percent in a day), message (a relayed Discord "
     "message from a user, optional channel), keyword (a phrase or regex seen in relay messages, news headlines "
-    "or the user's messages to you). Actions: add, list, show, edit, pause, resume, delete, test, run_action.",
+    "or the user's messages to you), presence (a player logging in to Minecraft and/or Hytale). A trigger can "
+    "run a chain of follow-up steps. Actions: add, list, show, edit, pause, resume, delete, test, run_action.",
     {"action": ("string", "add, list, show, edit, pause, resume, delete, test, or run_action (do the step a fired trigger offered)"),
      "trigger": ("string", "For all but add and list: the trigger's id or name"),
      "name": ("string", "add/edit: a short name; made from the condition when left out"),
-     "type": ("string", "add: price, message or keyword"),
+     "type": ("string", "add: price, message, keyword or presence"),
      "symbol": ("string", "price: the symbol, as on the Market Wall (ETH-USD, BTC-USD, NVDA)"),
      "op": ("string", "price: below or above (a price), up, down or move (a day change in percent)"),
      "value": ("number", "price: the price, or the percent for up/down/move"),
@@ -223,20 +325,30 @@ async def _check_symbol(ctx, symbol):
      "regex": ("boolean", "keyword: the phrase is a regular expression"),
      "case_sensitive": ("boolean", "keyword: match case exactly"),
      "sources": ("string", "keyword: comma-separated, any of relay, news, chat. Default relay"),
+     "player": ("string", "presence: the player's in-game name (exact, any case)"),
+     "games": ("string", "presence: minecraft, hytale or both (default both)"),
+     "min_offline": ("string", "presence: how long they must have been offline for a login to count, like 10m (default)"),
      "say": ("string", "Optional: a sentence of the user's to add to the announcement"),
      "deliver": ("string", "auto (say it when the user is at the PC, else Discord DM; default), discord, or both"),
      "repeat": ("boolean", "true: keep firing (with the cooldown); default false, fires once then switches off"),
      "cooldown": ("string", "Optional: least time between fires, like 15m, 2h, 90s"),
-     "then": ("string", "Optional: none, t3 (start a T3 thread) or routine (offer a saved routine)"),
+     "then": ("string", "Optional: none, t3 (start a T3 thread), routine (offer a saved routine) or chain (see steps)"),
+     "steps": ("string", "then=chain: JSON list of up to 4 steps run in order when it fires: {\"do\":\"check\",\"prompt\"} "
+               "(a read-only look, reported), {\"do\":\"t3\",\"project\",\"prompt\"}, {\"do\":\"announce\",\"say\"} (tell the "
+               "result), {\"do\":\"routine\",\"routine\"} (offered, last only). A failed step stops it and is announced"),
+     "timeout": ("string", "then=chain: time limit for the whole chain, like 2h (default)"),
+     "simulate": ("boolean", "test on a presence trigger: make up a join so it really fires and its follow-up runs"),
      "project": ("string", "then=t3: the T3 project"),
      "prompt": ("string", "then=t3: the full request for the agent, written as the user asked"),
      "routine": ("string", "then=routine: the saved routine's name"),
-     "auto_run": ("boolean", "then=t3: start the thread by itself when it fires (asks the user first). Default false: it offers")},
+     "auto_run": ("boolean", "then=t3 or a chain with t3 steps: start threads by itself (asks the user first). Default false: it offers")},
     required=["action"], approval="ask", risk=_risk,
     keywords=["trigger", "triggers", "alert me", "tell me when", "let me know when", "notify me", "ping me when",
-              "drops below", "goes above", "rises above", "falls below", "next time", "price alert", "whenever"],
+              "drops below", "goes above", "rises above", "falls below", "next time", "price alert", "whenever",
+              "logs in", "logs on", "comes online"],
     guide="When the user wants to be told when something happens (a price crosses a line or moves a percent, a "
-    "person posts in the relays, a phrase turns up in the relays, the news or their own messages), add a trigger "
+    "person posts in the relays, a phrase turns up in the relays, the news or their own messages, a player logs in "
+    "to Minecraft or Hytale), add a trigger "
     "with trigger_manage instead of promising to watch. Say back what you set: the condition, once or repeating, "
     "and how it will reach them. A trigger never messages anyone but the user, spends money or makes calls.",
 )
@@ -263,7 +375,7 @@ async def trigger_manage(args, ctx):
             items = store.list()
             if not items:
                 return "No triggers are set."
-            return "\n".join([tr.line(t) for t in items] + _status(store, engine))
+            return "\n".join([tr.line(t) for t in items] + _status(store, engine, _runner(ctx)))
         if action in ("pause", "resume"):
             trigger = await asyncio.to_thread(store.set_enabled, args.get("trigger"), action == "resume")
             sources.wake()
@@ -277,7 +389,8 @@ async def trigger_manage(args, ctx):
                        fires=[dict(at=time.strftime("%Y-%m-%d %H:%M", time.localtime(h["at"])), what=h["facts"])
                               for h in trigger.get("history") or []],
                        held_by_cooldown_or_caps=trigger.get("held", 0),
-                       offered_step_waiting=bool(trigger.get("pending")))
+                       offered_step_waiting=bool(trigger.get("pending")),
+                       follow_ups=[tc.chain_line(c) for c in _runner(ctx).chains.for_trigger(trigger["id"])])
             return json.dumps(out, ensure_ascii=False)
         if action == "edit":
             if getattr(ctx, "web", False) and args.get("auto_run"):
@@ -288,9 +401,25 @@ async def trigger_manage(args, ctx):
             ignored = _unknown(args)
             return "Changed. " + tr.line(trigger) + (f" Ignored (not arguments of this tool): {', '.join(ignored)}." if ignored else "")
         if action == "test":
+            if args.get("simulate"):
+                if trigger["kind"] != "presence":
+                    return "simulate is for presence triggers: it makes up a join of the player."
+                return await _simulate(ctx, engine, trigger)
             return await _test(ctx, store, engine, trigger)
         if action == "run_action":
             step = trigger.get("action") or {}
+            if step.get("kind") == "chain":
+                runner = _runner(ctx)
+                chain = runner.chains.waiting_for(trigger["id"])
+                if chain is None:
+                    return "None of that trigger's follow-ups is waiting for you."
+                if getattr(ctx, "web", False) and chain["steps"][chain["index"]]["do"] == "t3":
+                    return "Not done: start the T3 job from the PC or Discord."
+                chain, waiting = runner.approve(chain["id"])
+                sources.wake()
+                if waiting["do"] == "routine":
+                    return f"Run the saved routine \"{waiting['routine']}\" now with run_routine, as the user asked."
+                return f"Going on with follow-up {chain['id']}: starting the T3 job in {waiting['project']}."
             if step.get("kind") not in ("t3", "routine"):
                 return "That trigger only announces; it has no step to run."
             with store.lock:
@@ -306,7 +435,7 @@ async def trigger_manage(args, ctx):
                 return result
             return f"Run the saved routine \"{step['routine']}\" now with run_routine, as the user asked."
         return "Unknown action: use add, list, show, edit, pause, resume, delete, test or run_action."
-    except tr.TriggerError as e:
+    except (tr.TriggerError, tc.ChainError) as e:
         return f"Error: {e}"
 
 
@@ -316,12 +445,14 @@ async def trigger_loop(ctx):
     """Poll the sources enabled triggers need, take pushed events, and sleep until the next poll is due
     or a push wakes it. No busy loop: at most one look a second, usually one every 15 to 60 s."""
     store, log, engine = _parts(ctx)
+    runner = _runner(ctx)
     wake = asyncio.Event()
     loop = asyncio.get_running_loop()
     sources.set_waker(lambda: loop.call_soon_threadsafe(wake.set))
     while not store.store.db.ready:
         await asyncio.sleep(5)
     intervals = ((ctx.cfg or {}).get("triggers") or {}).get("intervals") or {}
+    runner.recover()
     while True:
         wake.clear()
         try:
@@ -350,8 +481,11 @@ async def trigger_loop(ctx):
                     continue
                 if events:
                     await engine.take(events)
+            await runner.tick()
             due = [s.next_poll for s in sources.SOURCES.values() if s.interval and s.name in wanted]
             delay = min(60.0, max(1.0, min(due, default=time.time() + 60) - time.time()))
+            if runner.busy():
+                delay = min(delay, 10.0)
         except Exception as e:   # never let one bad poll end the loop
             print(time.strftime("%H:%M:%S"), f"[triggers] loop: {type(e).__name__}: {e}", flush=True)
             delay = 30.0
