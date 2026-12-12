@@ -284,6 +284,9 @@ async def _test(ctx, store, engine, trigger):
     if action.get("kind") in ("t3", "routine"):
         lines.append("A test never starts the T3 thread or the routine.")
     lines.append(f"Test announcement sent ({done}).")
+    if trigger["kind"] == "presence":
+        lines.append("Its follow-up did not run. To make it really fire (as if the player just logged in) and run "
+                     "any follow-up, test again with simulate=true.")
     return " ".join(lines)
 
 

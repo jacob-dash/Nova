@@ -122,6 +122,15 @@ class StepTests(unittest.TestCase):
             with self.assertRaises(tc.ChainError, msg=bad):
                 tc.parse_steps(bad)
 
+    def test_steps_without_do_are_read_from_what_they_carry(self):
+        # as her model first wrote them live: {"task": ...}, {"do": "check", "what": ...}
+        steps = tc.parse_steps([{"task": "count the Orbi instances"}, {"do": "announce", "text": "Here it is"}])
+        self.assertEqual(steps, [{"do": "check", "prompt": "count the Orbi instances"}, {"do": "announce", "say": "Here it is"}])
+        self.assertEqual(tc.parse_steps([{"do": "check", "what": "x"}])[0]["prompt"], "x")
+        self.assertEqual(tc.parse_steps([{"project": "p", "prompt": "y"}])[0]["do"], "t3")
+        with self.assertRaises(tc.ChainError):
+            tc.parse_steps([{"colour": "red"}])
+
     def test_needs_ok(self):
         self.assertTrue(tc.needs_ok({"do": "t3"}, False))
         self.assertFalse(tc.needs_ok({"do": "t3"}, True))
