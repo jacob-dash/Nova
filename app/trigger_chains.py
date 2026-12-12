@@ -75,12 +75,17 @@ def parse_steps(raw):
     for i, step in enumerate(raw):
         if not isinstance(step, dict):
             raise ChainError("each step is an object with \"do\": check, t3, announce or routine")
-        do = _DO.get(str(step.get("do") or step.get("type") or step.get("kind") or step.get("action") or "").strip().lower())
+        named = str(step.get("do") or step.get("type") or step.get("kind") or step.get("action") or "").strip().lower()
+        do = _DO.get(named)
+        if do is None and not named:   # a step given without "do": read it from what it carries
+            do = ("routine" if step.get("routine") else "t3" if step.get("project")
+                  else "check" if any(step.get(k) for k in ("prompt", "task", "what", "question"))
+                  else "announce" if any(step.get(k) for k in ("say", "text", "message")) else None)
         if do is None:
             raise ChainError("each step's \"do\" is one of: check, t3, announce, routine")
         clean = {"do": do}
         if do == "check":
-            prompt = str(step.get("prompt") or step.get("text") or step.get("task") or "").strip()
+            prompt = str(step.get("prompt") or step.get("task") or step.get("what") or step.get("question") or step.get("text") or "").strip()
             if not prompt:
                 raise ChainError("a check step needs a prompt: what to look at and report")
             clean["prompt"] = prompt[:2000]
