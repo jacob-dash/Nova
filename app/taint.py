@@ -55,7 +55,7 @@ SOURCES = {
     "web_archive", "youtube_transcript", "check_email", "ask_email", "mcp_call", "mcp_discover", "t3_show",
     "t3_threads", "t3_team_status", "knowledge_search", "read_clipboard", "research_job", "start_research",
     "search_research", "read_public_record", "newsmap_news", "newsmap_notes",
-    "anime_season_picks",   # AniList titles and genres (anyone can submit edits there)
+    "anime_season",   # AniList titles and genres (anyone can submit edits there)
     "osint_lookup", "oracle_research", "harvest_domain", "discord_archive", "discord_public_search",
     "import_burp_report", "job_search", "site_fingerprint", "crawl_site", "extract_web_data", "scrape_page",
     # 4chan subjects, Discord/Telegram/mail, calendar invites, stream and video titles
@@ -190,7 +190,7 @@ HARMLESS = {
     "web_archive", "webcam_information", "where_were_we", "whois_lookup", "wireless_network_info", "youtube_transcript",
     # notes in Nova's own data folder, a loopback-only browser, a model's draft, reading a repo file
     "team_finish", "ui_check", "verify_ledger", "work_spec",
-    "anime_season_picks",   # reads AniList through NewsMap; the list changes only through newsmap_anime_add
+    "anime_season",   # reads AniList through NewsMap; the list changes only through newsmap_anime_add
     # built in (app/tools.py)
     "find_tools", "list_directory", "look_at_screen", "newsmap_anime_list", "newsmap_news",
     "open", "read_file", "read_web_page", "search_memory", "t3_projects", "t3_show", "t3_threads",

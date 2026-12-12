@@ -259,7 +259,7 @@ def _media(m: dict, entry=None) -> dict:
         "title": {"english": m.get("title") or None, "romaji": m.get("romaji") or None, "native": m.get("native") or None},
         "synonyms": m.get("synonyms") or [], "format": m.get("format") or None,
         "seasonYear": int(season[-1]) if season and season[-1].isdigit() else None,
-        "episodes": m.get("episodes"), "status": m.get("mediaStatus") or None,
+        "episodes": m.get("episodes"), "status": m.get("mediaStatus") or None, "genres": m.get("genres") or [],
         "nextAiringEpisode": {"episode": upcoming.get("episode"), "airingAt": upcoming.get("at")} if upcoming else None,
         "mediaListEntry": entry,
     }
