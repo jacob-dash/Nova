@@ -68,7 +68,8 @@ class LimitsTests(unittest.TestCase):
 
 class PollingTests(unittest.IsolatedAsyncioTestCase):
     async def test_a_look_is_one_get_to_the_usage_endpoint_and_no_model_call(self):
-        plan_usage._cache.update(at=0.0, value=None)
+        plan_usage.forget()
+        self.addCleanup(plan_usage.forget)
         reply = MagicMock(status_code=200)
         reply.json.return_value = answer()
         with tempfile.TemporaryDirectory() as folder:
@@ -79,9 +80,11 @@ class PollingTests(unittest.IsolatedAsyncioTestCase):
                 get = client.return_value.__aenter__.return_value.get = AsyncMock(return_value=reply)
                 client.return_value.__aenter__.return_value.post = AsyncMock()
                 state = fresh()
-                await watch.look(state, CFG, NOW)
-                await watch.look(state, CFG, NOW + 120)
-        self.assertEqual(get.await_count, 2)                        # asked fresh each time, never from the cache
+                with patch.object(plan_usage.time, "time", return_value=NOW):
+                    await watch.look(state, CFG, NOW)
+                with patch.object(plan_usage.time, "time", return_value=NOW + 120):
+                    await watch.look(state, CFG, NOW + 120)
+        self.assertEqual(get.await_count, 2)                        # asked again each look, not from the 5-minute cache
         self.assertEqual({call.args[0] for call in get.await_args_list}, {plan_usage.URL})
         client.return_value.__aenter__.return_value.post.assert_not_awaited()
         cli.assert_not_awaited()                                    # T3 Code is left alone until a trip

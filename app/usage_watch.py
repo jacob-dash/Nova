@@ -30,7 +30,7 @@ from datetime import datetime
 from . import plan_usage, t3
 from .sphere_kit import write_json
 
-POLL_SECONDS = 300        # the usage endpoint answers 429 when asked every few seconds
+POLL_SECONDS = 300        # the usage endpoint answers 429 when asked often; plan_usage waits those out
 MODEL = "opus 5.5"
 GRACE_SECONDS = 15 * 60   # a thread that stopped this long before the trip still counts
 MAX_RESUMES = 10          # per trip
@@ -219,9 +219,9 @@ async def look(state, cfg, now=None) -> dict:
     now = now or time.time()
     usage = await plan_usage.claude(fresh=True)
     state["looked"] = now
-    state["problem"] = "" if usage["ok"] else usage["note"]
-    if not usage["ok"]:
-        return usage   # unknown is never "ran out", and never "back"
+    state["problem"] = "" if usage["ok"] and not usage.get("stale") else usage["note"]
+    if state["problem"]:
+        return usage   # unknown or an old answer is never "ran out", and never "back"
     limits = usage.get("limits") or []
     limit = in_use(limits)
     state["in_use"] = {"name": limit["name"], "percent": limit["percent"]} if limit else None
