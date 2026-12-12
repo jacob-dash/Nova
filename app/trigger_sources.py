@@ -43,6 +43,7 @@ class Source:
     def __init__(self):
         self.problem = ""
         self.next_poll = 0.0
+        self.polled = False      # has answered (or failed) at least once since it was wanted
 
     async def poll(self, ctx, engine):
         return []
@@ -188,7 +189,7 @@ class RelaySource(Source):
                     channel_id=str(m.get("channel_id") or ""), guild=m.get("guild") or "", at=at)
 
     def idle(self):
-        self.cursor, self.problem = None, ""
+        self.cursor, self.problem, self.polled = None, "", False
 
     async def poll(self, ctx, engine):
         if self.cursor is None:   # start from now: history never fires
@@ -219,7 +220,7 @@ class NewsSource(Source):
         self.started = False
 
     def idle(self):
-        self.started, self.problem = False, ""
+        self.started, self.problem, self.polled = False, "", False
 
     async def poll(self, ctx, engine):
         try:

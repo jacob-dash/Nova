@@ -152,9 +152,10 @@ def _status(store, engine):
     for name in sorted(wanted):
         src = sources.SOURCES.get(name)
         if src is not None:
-            lines.append(f"Source {src.label or name}: " + (f"unavailable ({src.problem})" if src.problem else "ok"))
-    now = time.time()
-    lines.append(f"Fires in the last hour: {len([t for t in engine.fired if now - t < 3600])} of at most {engine.max_per_hour}.")
+            state = (f"unavailable ({src.problem})" if src.problem else "ok" if src.polled or not src.interval
+                     else "not checked yet")
+            lines.append(f"Source {src.label or name}: {state}")
+    lines.append(f"Fires in the last hour: {engine.fires_last_hour()} of at most {engine.max_per_hour}.")
     return lines
 
 
@@ -337,6 +338,7 @@ async def trigger_loop(ctx):
                 if now < src.next_poll:
                     continue
                 every = max(5, float(intervals.get(src.name) or src.interval))
+                src.polled = True
                 try:
                     events = await asyncio.wait_for(src.poll(ctx, engine), 45)
                     src.problem, src.next_poll = "", time.time() + every

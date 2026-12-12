@@ -534,6 +534,13 @@ class Engine:
         self.fired = []          # times of every fire in the last hour, all triggers
         self.capped_note = 0     # when the "held back" line was last logged
 
+    def fires_last_hour(self, now=None):
+        """Fires in the last hour, all triggers, from what the store keeps (so a restart does not reset
+        the cap), or from memory when that is more."""
+        now = self.clock() if now is None else now
+        kept = sum(len([t for t in (x.get("recent") or []) if now - t < 3600]) for x in self.store.list())
+        return max(kept, len([t for t in self.fired if now - t < 3600]))
+
     def wanted_sources(self):
         return {s for t in self.store.list() if t["enabled"] for s in t["sources"]}
 
@@ -595,7 +602,7 @@ class Engine:
         if len([t for t in trigger.get("recent") or [] if now - t < 3600]) >= MAX_PER_TRIGGER_HOUR:
             return "trigger_rate"
         self.fired = [t for t in self.fired if now - t < 3600]
-        if len(self.fired) >= self.max_per_hour:
+        if self.fires_last_hour(now) >= self.max_per_hour:
             return "global_rate"
         return None
 
