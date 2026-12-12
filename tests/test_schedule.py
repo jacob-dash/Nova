@@ -45,6 +45,49 @@ class ScheduleTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(projected), 48)
         self.assertTrue(all(first.isoformat() <= r["date"] < (first + timedelta(days=2)).isoformat() for r in projected))
 
+    async def test_rows_carry_the_reminder_id_and_say_what_can_be_written(self):
+        first = date.today()
+        due = datetime.combine(first, datetime.min.time()).timestamp() + 3600
+        reminders = [{"text": "Mine", "due": due, "via": "Nova", "repeat": "", "id": 7}, {"text": "Bridge", "due": due, "via": "Discord"}]
+        with patch.object(brief, "_tool", AsyncMock(return_value="(nothing on the calendar)")), patch.object(brief, "_all_reminders", return_value=reminders):
+            result = await brief.schedule(first, 1)
+        self.assertEqual({r["title"]: r["id"] for r in result["events"]}, {"Mine": 7, "Bridge": None})
+        self.assertIs(result["writes"]["calendar"], False)   # nothing can add a calendar event
+
+
+class ReminderRouteTests(unittest.TestCase):
+    """The add and cancel routes hand the work to her own reminder tools and pass their answer on."""
+
+    def client(self):
+        from fastapi import FastAPI
+        from fastapi.testclient import TestClient
+        app = FastAPI()
+        app.include_router(brief.make_router())
+        return TestClient(app)
+
+    def test_add_goes_through_set_reminder(self):
+        tool = AsyncMock(return_value="Reminder set. #3: Dentist (tomorrow at 9:00 AM)")
+        with patch.object(brief, "_tool", tool):
+            reply = self.client().post("/api/schedule/reminders", json={"text": "  Dentist \n", "at": "2099-01-02 09:00", "repeat": "weekly", "in_minutes": 1})
+        self.assertEqual(reply.status_code, 200)
+        self.assertEqual(tool.call_args.args, ("set_reminder", {"text": "Dentist", "at": "2099-01-02 09:00", "repeat": "weekly"}))
+
+    def test_a_refused_reminder_is_an_error_not_a_success(self):
+        with patch.object(brief, "_tool", AsyncMock(return_value="Error: 2020-01-01 09:00 has already passed.")):
+            reply = self.client().post("/api/schedule/reminders", json={"text": "x", "at": "2020-01-01 09:00"})
+        self.assertEqual((reply.status_code, reply.json()["error"]), (400, "2020-01-01 09:00 has already passed."))
+        with patch.object(brief, "_tool", AsyncMock(side_effect=ValueError("could not read 'soon' as a time"))):
+            self.assertEqual(self.client().post("/api/schedule/reminders", json={"text": "x", "at": "soon"}).status_code, 400)
+
+    def test_cancel_by_id(self):
+        tool = AsyncMock(return_value="Cancelled.")
+        with patch.object(brief, "_tool", tool):
+            self.assertEqual(self.client().delete("/api/schedule/reminders/3").status_code, 200)
+        self.assertEqual(tool.call_args.args, ("cancel_reminder", {"reminder_id": 3}))
+        with patch.object(brief, "_tool", AsyncMock(return_value="No reminder with that id.")):
+            self.assertEqual(self.client().delete("/api/schedule/reminders/3").status_code, 404)
+        self.assertEqual(self.client().delete("/api/schedule/reminders/abc").status_code, 422)
+
 
 if __name__ == "__main__":
     unittest.main()
