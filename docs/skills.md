@@ -39,6 +39,10 @@ and "when", that turn also gets a one-line hint naming it.
    **update**. An update replaces the whole text and keeps the old one.
 3. **`learn_skill`** turns a page, a file or your description into a skill.
 4. **You write one** in the Skills tab.
+5. **A program on this PC hands one in** (a coding agent, a script): `POST /api/companion/skills`
+   with `"proposed": true` and her local key. A new skill then waits for your OK, a change to a
+   skill in use waits as its proposed new text, and a locked skill is refused. Without
+   `"proposed"` the route is your own word and takes effect at once.
 
 `"skills"` in `config.json` tunes the review:
 

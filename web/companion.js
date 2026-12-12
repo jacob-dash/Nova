@@ -194,7 +194,7 @@
   function skillCard(item) {
     const waiting = item.state === 'proposed' || !!item.pending;
     const node = card(item.id, item.when, item.state === 'active' ? (item.locked ? 'locked' : '') : item.state);
-    const by = { review: 'written after a job', nova: 'written by Nova', learned: 'learned from a source', owner: 'written by you' }[item.origin] || item.origin;
+    const by = { review: 'written after a job', nova: 'written by Nova', learned: 'learned from a source', agent: 'written by a coding agent', owner: 'written by you' }[item.origin] || item.origin;
     node.append(el('small', `${by} · version ${item.version} · read ${item.uses || 0} times`
       + ((item.wins || item.misses) ? ` (${item.wins || 0} went well, ${item.misses || 0} did not)` : '') + ` · changed ${when(item.updated)}`));
     if (item.reason) node.append(el('p', 'Why: ' + item.reason));
