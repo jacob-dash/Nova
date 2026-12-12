@@ -3,6 +3,8 @@ test uses, Nova's own included, gets a throwaway PostgreSQL schema (app/db.py, d
 ends), so tool calls a test runs are not counted in her real statistics."""
 import os
 
+# app/plan_usage.py keeps its last answer in memory only, not in Nova's data/plan_usage.json.
+os.environ.setdefault("NOVA_PLAN_USAGE_FILE", "")
 os.environ.setdefault("NOVA_PG_SCHEMA", f"nova_test_{os.getpid()}")
 # The service registry (app/registry.py) reads the gateway's live sphere.config.json; the suites get an
 # empty site list instead (tests/fixtures/sphere.config.json is the status page suite's), so they don't
