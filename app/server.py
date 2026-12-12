@@ -38,6 +38,7 @@ from .tools import (DESKTOP, HOME, IMAGE_TOOLS, NO_WINDOW, approval_level, built
 from .voice import FISH_RATE, SOUNDS, Voice
 from .hearing import wav_delivery, delivery_context
 from . import captcha, usermodel, wake
+from . import trigger_sources, triggers
 from .sphere_kit import health, write_json
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -205,6 +206,9 @@ def system_prompt(spoken=""):
         "go with it, and call again with the media_id only after they say yes. "
         "Never guess an AniList id, and if either tool reports a problem, such as "
         "the AniList sign-in having expired, say so and that nothing was changed. "
+        "For what is coming next anime season, or new shows they might like, use "
+        "anime_season_picks: its picks are suggestions, so add one only when they say "
+        "yes to that show, with its AniList id as media_id. "
         "NewsMap also keeps the user's notes. Whenever they ask you to add, write "
         "down, save or jot a note, or to read or find one, use newsmap_notes "
         "yourself, straight away: 'add' with a short title and their words as the "
@@ -564,6 +568,8 @@ class Session:
                 if quoted:
                     note_outside(row, True)
                     user_text = said   # the tool hint (tools.suggest) reads the owner's own words only
+                if user_text and self.job is None:
+                    trigger_sources.push("chat", user_text)   # keyword triggers on what the owner says (app/triggers.py)
                 await self._respond(nudge, tools, shared_images=images if user_text and images and not screens else (), delivery=delivery,
                                     user_text=user_text)
                 if self.successful_steps and not self.sequence_failed:
@@ -598,7 +604,8 @@ class Session:
             # An on-demand tool that clearly fits this message is named, so she
             # reaches for it instead of web_search or PowerShell (tools.suggest).
             hint = hint_line(user_text)
-            note = "\n".join(part for part in (note, hint, skills.hint(user_text), schedules.hint(user_text)) if part)
+            note = "\n".join(part for part in (note, hint, skills.hint(user_text), schedules.hint(user_text),
+                                                     triggers.hint(user_text)) if part)
         turn = make_turn(CFG, system_prompt(note), rows, nudge, recent_images.for_rows(rows))
         for round_number in range(MAX_TOOL_ROUNDS + 1):
             partial = []
@@ -989,6 +996,14 @@ async def run_job(job) -> bool:
 
 
 toolkit.ctx.run_job, toolkit.ctx.can_run_job = run_job, can_run_job
+
+
+def owner_here() -> bool:
+    """The owner is at the PC with a page of hers open and quiet mode off: speak, don't DM."""
+    return bool(_local_pages()) and not presence.away(toolkit.ctx) and not quiet_status(companion, CFG)['active']
+
+
+toolkit.ctx.owner_here = owner_here
 
 
 async def run_remote(text, name, on_approval=None, auto_approve=False) -> str:

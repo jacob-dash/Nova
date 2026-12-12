@@ -55,6 +55,7 @@ SOURCES = {
     "web_archive", "youtube_transcript", "check_email", "ask_email", "mcp_call", "mcp_discover", "t3_show",
     "t3_threads", "t3_team_status", "knowledge_search", "read_clipboard", "research_job", "start_research",
     "search_research", "read_public_record", "newsmap_news", "newsmap_notes",
+    "anime_season_picks",   # AniList titles and genres (anyone can submit edits there)
     "osint_lookup", "oracle_research", "harvest_domain", "discord_archive", "discord_public_search",
     "import_burp_report", "job_search", "site_fingerprint", "crawl_site", "extract_web_data", "scrape_page",
     # 4chan subjects, Discord/Telegram/mail, calendar invites, stream and video titles
@@ -86,6 +87,7 @@ SOURCE_WHEN = {
 # is in exactly one of SOURCES, SOURCE_WHEN, OWN_RESULTS and PATH_SOURCES (tests/test_taint.py), and a
 # tool in none of them, such as a new plugin nobody sorted yet, counts as a source (fail closed).
 OWN_RESULTS = {
+    "trigger_manage",   # its results carry owner-written text and numbers only (app/triggers.py)
     "anime_site", "app_bookmark", "approval_rules", "background_task", "briefing_schedule", "bug_hunt",
     "canary_manage", "cancel_reminder", "case_report", "computer_click", "computer_key", "computer_type",
     "crypto_wallet_lookup", "dev_method", "dnssec_observe", "dork_queries", "edit_memory", "email_account_check",
@@ -162,6 +164,7 @@ ACTING_WHEN = {
     "sphere_app": ("action", {"restart"}),
     "usage_watch": ("enabled", None),
     "newsmap_notes": ("action", {"add"}),
+    "trigger_manage": ("action", {"add", "edit", "pause", "resume", "delete", "test", "run_action"}),
 }
 # Tools that change nothing that lasts beyond her own notes. Every tool is in exactly one of ACTING,
 # ACTING_WHEN and HARMLESS (tests/test_taint.py); a tool in none of them is held like ACTING.
@@ -187,6 +190,7 @@ HARMLESS = {
     "web_archive", "webcam_information", "where_were_we", "whois_lookup", "wireless_network_info", "youtube_transcript",
     # notes in Nova's own data folder, a loopback-only browser, a model's draft, reading a repo file
     "team_finish", "ui_check", "verify_ledger", "work_spec",
+    "anime_season_picks",   # reads AniList through NewsMap; the list changes only through newsmap_anime_add
     # built in (app/tools.py)
     "find_tools", "list_directory", "look_at_screen", "newsmap_anime_list", "newsmap_news",
     "open", "read_file", "read_web_page", "search_memory", "t3_projects", "t3_show", "t3_threads",

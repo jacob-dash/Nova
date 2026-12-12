@@ -50,7 +50,7 @@ CORE = [
 # Where an on-demand tool is listed when she asks find_tools what there is.
 GROUPS = {
     "PC, desktop and companion": ["accessibility", "clipboard", "companion", "computer", "file_metadata",
-                       "network_info", "screenshots", "windows", "system_tools", "skills", "schedules",
+                       "network_info", "screenshots", "windows", "system_tools", "skills", "schedules", "triggers",
                        "safeguards", "sandbox", "user_model"],
     "Apps on this PC": ["anime_site", "image_gen", "market_wall", "media", "messenger_dock", "parity_watch",
                         "stream_wall", "thread_tracker", "usage_watch", "discord_relays"],
@@ -69,8 +69,10 @@ GROUPS = {
 
 def group_of(source):
     """The group a tool's plugin file belongs to. The only built-ins not offered
-    directly are the anime list tools."""
+    directly are the anime list tools; the season picks join them."""
     if not source or source == "built in":
+        return "Anime list (NewsMap)"
+    if source.rsplit("/", 1)[-1].removesuffix(".py") == "anime_season":
         return "Anime list (NewsMap)"
     if source == "families":
         return None

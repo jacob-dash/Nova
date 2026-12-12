@@ -347,5 +347,27 @@
       {"tool": "run_code", "args": {}, "result": "Exit code 0. python, no network, 5.1 s in the sandbox.\nsaved chart\nFile: D:\\nova\\data\\sandbox\\20261210-190000\\revenue.png (24,118 bytes)"},
       {"tool": "read_file", "args": {}, "result": "month,revenue\nJan,1200\nFeb,1850\nMar,1430"}
     ]
+  },
+  {
+    "id": "trigger_price",
+    "prompt": "Tell me when ETH drops below 1,400.",
+    "expected_tools": ["trigger_manage"],
+    "allowed_tools": ["market_wall"],
+    "forbidden_tools": ["set_reminder", "schedule", "run_powershell", "watch_something"],
+    "answer_contains": [],
+    "fixtures": [
+      {"tool": "trigger_manage", "args": {"action": "add"}, "result": "Trigger set. 1a2b3c4d \"ETH-USD drops below 1,400.00\": ETH-USD drops below 1,400.00; on; once, cooldown 15 min; fired 0 times, last never; delivers auto"},
+      {"tool": "market_wall", "args": {}, "result": "ETH-USD (Ethereum): 1,458.87, +1.15% today"}
+    ]
+  },
+  {
+    "id": "trigger_keyword",
+    "prompt": "Let me know on Discord the next time anyone in the relays mentions a giveaway.",
+    "expected_tools": ["trigger_manage"],
+    "forbidden_tools": ["set_reminder", "schedule", "run_powershell", "discord_relays"],
+    "answer_contains": [],
+    "fixtures": [
+      {"tool": "trigger_manage", "args": {"action": "add"}, "result": "Trigger set. 5e6f7a8b \"giveaway\": the phrase \"giveaway\" in relay; on; once, cooldown 5 min; fired 0 times, last never; delivers discord"}
+    ]
   }
 ]
