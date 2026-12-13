@@ -206,12 +206,13 @@ FAMILIES = [
             "hytale:command": "hytale_command",
             "hytale:guide": "hytale_module_guide",
             "hytale:hotwire": "hytale_hotwire",
+            "hytale:signin": "hytale_signin",
         },
         selectors=("game", "action"),
         selector_help={"game": "minecraft or hytale",
                        "action": "modules, command, guide or hotwire; for minecraft also ask, stash (read the stash), "
-                                 "withdraw, cancel_order or return (stash orders)"},
-        keywords=("minecraft", "hytale", "zenith", "stash"),
+                                 "withdraw, cancel_order or return (stash orders); hytale also signin"},
+        keywords=("minecraft", "hytale", "zenith", "stash", "renew"),
     ),
 ]
 

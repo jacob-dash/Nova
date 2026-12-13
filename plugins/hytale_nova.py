@@ -330,3 +330,80 @@ async def hytale_hotwire(args, ctx):
                 file.write_text(before, encoding="utf-8", newline="\n")
         return "It did not load:\n" + _lines(answer)[-3200:] + ("\nThe module loaded before is still running." if before is not None else "")
     return _lines(answer) + f"\nSource: {file}"
+
+
+# --------------------------------------------------------------- sign-ins ----
+# Orbi's bots that lost their Hytale session: a DM when it happens, and this tool to fix it
+# from the reply (app/hytale_signin.py, Orbi's src/signin.rs).
+SIGNIN_LOOK_SECONDS = 30
+SIGNIN_LINK_NOTE = ("Sign in there. On this PC it finishes by itself. On a phone the last page will not load: "
+                    "copy that page's address and send it to me. The link works for 10 minutes.")
+
+
+def _signin_dir(ctx):
+    return _orbi_data(ctx) / "signin"
+
+
+@toolkit.background
+async def watch_hytale_signins(ctx):
+    if ctx.cfg.get("hytale_signin_alerts") is False:
+        return
+    from app import discord_outbox, hytale_signin
+    while True:
+        try:
+            status = hytale_signin.read_status(_signin_dir(ctx))
+            if status is not None:
+                notes = hytale_signin.load_notes(ctx.data_dir)
+                messages, kept = hytale_signin.changes(status, notes)
+                for text in messages:
+                    discord_outbox.post(text, kind="hytale-signin", data_dir=ctx.data_dir)
+                if kept != notes:
+                    hytale_signin.save_notes(ctx.data_dir, kept)
+        except Exception as e:   # a bad file now is not a reason to stop watching
+            print(f"[hytale] sign-in watch: {type(e).__name__}: {e}")
+        await asyncio.sleep(SIGNIN_LOOK_SECONDS)
+
+
+@toolkit.tool(
+    "hytale_signin",
+    "The Hytale accounts Orbi's bots play as, when their session is lost. step 'status' (default) "
+    "shows each account. 'renew' gives the account's bots a new session (when it was refused; ends "
+    "the account's session anywhere else). 'signin' starts a sign-in and returns the link to send "
+    "the user. 'finish' takes the address the sign-in's last page landed on, pasted by the user.",
+    params={
+        "step": ("string", "status, renew, signin or finish."),
+        "account": ("string", "The account's name (the bots' Hytale username)."),
+        "url": ("string", "finish: the whole address the user pasted."),
+    },
+    approval="ask",
+    keywords=["hytale", "sign in", "signin", "renew", "session", "orbi", "account"],
+)
+async def hytale_signin(args, ctx):
+    from app import hytale_signin as signin
+    step = str(args.get("step") or "status").strip().lower().replace(" ", "")
+    account = str(args.get("account") or "").strip()
+    folder = _signin_dir(ctx)
+    status = signin.read_status(folder)
+    if step == "status":
+        return signin.describe(status)
+    if step not in ("renew", "signin", "finish"):
+        return "step is status, renew, signin or finish."
+    if status is None:
+        return signin.describe(None)
+    if step != "finish" and not account:
+        names = [a.get("username") for a in status.get("accounts") or [] if a.get("state") != "ok"]
+        if len(names) != 1:
+            return "Which account? " + signin.describe(status)
+        account = str(names[0])
+    url = str(args.get("url") or "").strip()
+    if step == "finish" and not url.lower().startswith("http"):
+        return "finish needs the whole address the sign-in's last page landed on (it starts with http)."
+    try:
+        answer = await signin.request(folder, step, account, url)
+    except TimeoutError:
+        return "Orbi did not answer. It may not be running."
+    text = str(answer.get("text") or "")
+    login = answer.get("login") or {}
+    if login.get("url"):
+        text += f"\nSign-in link for the user: {login['url']}\n{SIGNIN_LINK_NOTE}"
+    return ("Done: " if answer.get("ok") else "Not done: ") + text
