@@ -56,7 +56,7 @@ GROUPS = {
                         "stream_wall", "thread_tracker", "usage_watch", "discord_relays"],
     "Coding agents and T3": ["agent_skills", "agent_watch", "background_tasks", "bot_teams", "clipy", "t3_actions",
                              "verified_work"],
-    "Sphere sites and Cloudflare": ["cloudflare_sites", "service_repair"],
+    "Sphere sites and Cloudflare": ["cloudflare_sites", "ops_watch", "service_repair"],
     "Web reading, research and knowledge": ["knowledge", "mcp_client", "research", "research_safety",
                                             "site_reader", "source_research"],
     "OSINT, people and domains": ["domain_tools", "github_contacts", "operations", "osint_discovery",
