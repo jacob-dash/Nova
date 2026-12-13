@@ -103,7 +103,7 @@ OWN_RESULTS = {
     "anime_site", "app_bookmark", "approval_rules", "background_task", "briefing_schedule", "bug_hunt",
     "canary_manage", "cancel_reminder", "case_report", "computer_click", "computer_key", "computer_type",
     "crypto_wallet_lookup", "dev_method", "dnssec_observe", "dork_queries", "edit_memory", "email_account_check",
-    "flights", "flights_watch", "generate_image", "get_weather", "hytale_command", "hytale_hotwire",
+    "flights", "flights_watch", "generate_image", "get_weather", "hytale_command", "hytale_hotwire", "hytale_signin",
     "hytale_module_guide", "hytale_modules", "icm_design", "infostealer_exposure", "inspect_url_private",
     "investigation_item", "ip_information", "knowledge_manage", "learn_skill", "list_dns_records",
     "list_reminders", "list_subdomains", "list_zone_settings", "look_at_window", "market_wall",
@@ -172,11 +172,12 @@ ACTING = {
 # Tools that change something only for some calls: (argument, values that do; None = any value given).
 ACTING_WHEN = {
     "discord_relays": ("action", {"add_account", "scan", "apply"}),   # signs an account in, spends model calls, makes rules
+    "hytale_signin": ("step", {"renew", "signin", "finish"}),         # gives bots a session, signs a Hytale account in
     "parity_watch": ("action", {"check", "dismiss", "pause", "resume"}),
     "sphere_app": ("action", {"restart"}),
     "usage_watch": ("enabled", None),
     "ops_watch": ("action", {"run_restore_test"}),                    # starts a job in the cluster
-    "newsmap_notes": ("action", {"add", "move", "edit"}),
+    "newsmap_notes": ("action", {"add", "move", "edit", "add_card", "remove_card"}),
     "trigger_manage": ("action", {"add", "edit", "pause", "resume", "delete", "test", "run_action"}),
 }
 # Tools that change nothing that lasts beyond her own notes. Every tool is in exactly one of ACTING,
@@ -270,6 +271,13 @@ ASKED = {
     "sphere_app": re.compile(r"\brestart|\bbring\b[^.?!\n]{0,40}\bback\b", re.I),   # only its restart acts; it still asks first
     "newsmap_anime_add": re.compile(r"\b(?:add|put|mark|set|plan)\b", re.I),
 }
+# Calls that delete for good get neither leeway on its own: tool -> (which calls, what the owner's
+# message must also say). His own board does not excuse deleting from it, and naming the board is
+# not asking for a removal.
+ASKED_ALSO = {
+    "newsmap_notes": (("action", {"remove_card"}),
+                      re.compile(r"\b(?:remove|delete|drop|trash|scrap|get rid of|take\b[^.?!\n]{0,40}\boff)\b", re.I)),
+}
 # Code hosts where a page's authors cannot see what else is fetched: reading on inside a repository
 # the owner linked is not sending anything to them. host -> how many path parts name the repository.
 CODE_HOSTS = {"github.com": 2, "raw.githubusercontent.com": 2, "gitlab.com": 2, "codeberg.org": 2}
@@ -290,7 +298,10 @@ def asked(name: str, said) -> bool:
     return bool(pattern and said and pattern.search(str(said)))
 
 
-def excused(name: str, sources=(), said="") -> bool:
+def excused(name: str, sources=(), said="", args=None) -> bool:
+    strict = ASKED_ALSO.get(name)
+    if strict and _matches(strict[0], args):
+        return asked(name, said) and bool(strict[1].search(str(said)))
     return follows(name, sources) or asked(name, said)
 
 
@@ -467,7 +478,7 @@ def caution(name: str, args, seen=(), sources=(), said="") -> str | None:
         target = str((args or {}).get("target") or "").strip().strip('"').lower()
         if not target.startswith(("http://", "https://")):
             return CAUTION
-    elif acts(name, args) and not excused(name, sources, said):
+    elif acts(name, args) and not excused(name, sources, said, args):
         return CAUTION
     value = unseen_value(name, args, seen, said)
     if value is not None:
@@ -485,7 +496,7 @@ def refusal(name: str, args, seen=(), sources=(), said="") -> str | None:
         target = str((args or {}).get("target") or "").strip().strip('"').lower()
         if not target.startswith(("http://", "https://")):
             return HELD   # files and programs are not opened; a link may be, see below
-    elif acts(name, args) and not excused(name, sources, said):
+    elif acts(name, args) and not excused(name, sources, said, args):
         return HELD
     value = unseen_value(name, args, seen, said)
     if value is not None:

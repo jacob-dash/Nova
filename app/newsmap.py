@@ -523,8 +523,13 @@ async def notes(cfg: dict, action: str = "list", title: str = "", body: str = ""
         return await board(cfg, query)
     if action in ("move", "edit"):
         return await board_change(cfg, action, query, column=column, title=title, body=body, due=due)
+    if action == "add_card":
+        return await board_add(cfg, title, body=body, column=column, due=due)
+    if action == "remove_card":
+        return await board_remove(cfg, query)
     if action != "list":
-        return f"Unknown action '{action}'. Use 'list', 'board', 'add', 'move' or 'edit'."
+        return (f"Unknown action '{action}'. Use 'list', 'board', 'add', 'add_card', 'move', 'edit' "
+                "or 'remove_card'.")
 
     found = (await _request(cfg, "GET", "/api/notes", private=True, what="notes"))["notes"]
     if not found:
@@ -554,9 +559,11 @@ async def notes(cfg: dict, action: str = "list", title: str = "", body: str = ""
 # ---- Work board ----
 # NewsMap keeps the board sealed with the notes key, which never leaves its
 # process: GET /api/board opens it there and answers Nova's notes key from this
-# PC only. Nova reads it (board), and moves a card or changes its title, details
-# or due date (board_change, POST /api/board/tasks/<id>/edit). She never deletes
-# a card or reorders one: NewsMap's key route takes only those four fields.
+# PC only. Nova reads it (board), adds a card (board_add, POST /api/board/tasks),
+# moves a card or changes its title, details or due date (board_change, POST
+# /api/board/tasks/<id>/edit), and removes one (board_remove, POST
+# /api/board/tasks/<id>/remove, which NewsMap takes only with the card's current
+# title). She never reorders cards and never uses the page's PUT or DELETE.
 BOARD_ORDER = ("todo", "inprogress", "backlog", "done")   # what is on hand first
 
 
@@ -634,7 +641,7 @@ async def board_change(cfg: dict, action: str, which: str, column: str = "", tit
                        body: str = "", due: str = "") -> str:
     """Move one work-board card to another column (action 'move'), or change its
     title, details or due date ('edit'). The card is named by 'which'. Nothing is
-    sent unless exactly one card matches. There is no delete."""
+    sent unless exactly one card matches. Removing is board_remove."""
     found = await _request(cfg, "GET", "/api/board", private=True, what="work board") or {}
     columns = {c.get("id"): c.get("name") or c.get("id") for c in found.get("columns") or [] if c.get("id")}
     cards = [c for c in found.get("tasks") or [] if isinstance(c, dict)]
@@ -685,3 +692,66 @@ async def board_change(cfg: dict, action: str, which: str, column: str = "", tit
     if "due" in change:
         what.append(f"due {done['due']}" if done.get("due") else "due date cleared")
     return f"Work board card '{' '.join(str(card.get('title') or '').split())}': {'; '.join(what)}."
+
+
+async def _board(cfg: dict) -> tuple[dict, list]:
+    """The board as it is now: (column id -> name, cards)."""
+    found = await _request(cfg, "GET", "/api/board", private=True, what="work board") or {}
+    columns = {c.get("id"): c.get("name") or c.get("id") for c in found.get("columns") or [] if c.get("id")}
+    return columns, [c for c in found.get("tasks") or [] if isinstance(c, dict)]
+
+
+async def board_add(cfg: dict, title: str, body: str = "", column: str = "", due: str = "") -> str:
+    """Put a new card on the work board. Only the title is needed; without a
+    column NewsMap puts it in To Do."""
+    title, body, due = " ".join(str(title or "").split()), str(body or "").strip(), str(due or "").strip()
+    if not title:
+        return "A card needs a title. Nothing was added."
+    columns, _ = await _board(cfg)
+    card = {"title": title}
+    if body:
+        card["body"] = body
+    if str(column or "").strip():
+        target = _board_column(column, columns)
+        if not target:
+            return f"Which column? Use one of: {', '.join(columns.values())}. Nothing was added."
+        card["column"] = target
+    if due and due.lower() not in ("none", "clear", "no", "-"):
+        card["due"] = due
+    made = await _request(cfg, "POST", "/api/board/tasks", body=card, private=True, what="work board") or {}
+    where = columns.get(made.get("column"), made.get("column") or "?")
+    return (f"Added the card '{' '.join(str(made.get('title') or '').split())}' to the work board in {where}"
+            f"{', due ' + made['due'] if made.get('due') else ''} (id {made.get('id')}).")
+
+
+async def board_remove(cfg: dict, which: str) -> str:
+    """Delete one card from the work board, for good. 'which' is the card's id
+    or its exact title (case and spacing aside); words from a title are not
+    enough here, and a title two cards share removes neither."""
+    which = " ".join(str(which or "").split())
+    if not which:
+        return "Say which card to remove: its id or its exact title in query. Nothing was removed."
+    columns, cards = await _board(cfg)
+    line = lambda c: f"- {_card_head(c, columns)} (id {c.get('id')})"
+    hits = [c for c in cards if c.get("id") == which]
+    if not hits:
+        hits = [c for c in cards if " ".join(str(c.get("title") or "").split()).lower() == which.lower()]
+    if len(hits) > 1:
+        return _fit(f"{len(hits)} cards have the title '{which}', so nothing was removed. Ask the user which one, "
+                    "then call again with its id:", [line(c) for c in hits[:15]], len(hits))
+    if not hits:
+        terms = which.lower().split()
+        near = [c for c in cards if all(t in str(c.get("title") or "").lower() for t in terms)]
+        if not near:
+            return f"No card on the work board has the id or exact title '{which}'. Nothing was removed."
+        return _fit(f"No card on the work board has the id or exact title '{which}'. Nothing was removed. A removal "
+                    "needs the full title or the id. Cards with those words:", [line(c) for c in near[:15]], len(near))
+    card = hits[0]
+    gone = await _request(cfg, "POST", f"/api/board/tasks/{quote(str(card.get('id')), safe='')}/remove",
+                          body={"title": card.get("title") or ""}, private=True, what="work board") or card
+    details = len(str(gone.get("body") or ""))
+    name = " ".join(str(gone.get("title") or "").split()) or "(untitled)"
+    where = columns.get(gone.get("column"), gone.get("column") or "?") + (f", due {gone['due']}" if gone.get("due") else "")
+    return (f"Removed the card '{name}' [{where}] from the work board"
+            f"{f', with its {details} characters of details' if details else ''}. It cannot be brought back."
+            f"{' The note it was made from is kept.' if gone.get('noteId') else ''}")

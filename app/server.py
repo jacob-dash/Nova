@@ -220,7 +220,8 @@ def system_prompt(spoken=""):
         "write it into NewsMap's files, and never restart NewsMap for one. If the "
         "tool says NewsMap is not running, tell them so and that the note was not "
         "saved. For the NewsMap work board use newsmap_notes, not the screen: "
-        "'board' reads, 'move'/'edit' change a card.",
+        "'board' reads, 'add_card' adds, 'move'/'edit' change and 'remove_card' "
+        "deletes a card.",
         "## The internet\n"
         "You can read the internet yourself. When the user asks you to look "
         "something up, find something online, or tell them about a link, a page, a "
