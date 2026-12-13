@@ -4,6 +4,7 @@
 // and gone again afterwards), which is told what the owner writes meanwhile.
 use crate::discord::{run_gateway, Account, Event, Fatal};
 use crate::nova::{Notice, Nova, Reply};
+use crate::polls::{self, Poll};
 use crate::text::{self, pieces, u16len, MESSAGE_ROOM};
 use crate::{fail, Cfg};
 use anyhow::{anyhow, Result};
@@ -160,6 +161,8 @@ struct State {
     ringing: bool,
     unsent: bool,
     handing: bool,
+    polling: bool,
+    passing: HashSet<String>, // polls whose choice is on its way to its thread right now
     // Sherlock results and reminders already posted while this bridge runs,
     // so one whose file cannot be deleted or saved afterwards is not posted
     // again every few seconds. Also what was complained about in the log
@@ -206,6 +209,10 @@ impl Drop for Typing {
     fn drop(&mut self) {
         self.0.abort();
     }
+}
+
+fn now_secs() -> u64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs())
 }
 
 fn now_ms() -> f64 {
@@ -719,6 +726,215 @@ impl App {
             if let Err(e) = std::fs::remove_file(&file) {
                 // It is not posted twice (see State.sent), and the ones behind it still go out.
                 once(format!("could not clear {what} that is dealt with ({e}): {name}"));
+            }
+        }
+    }
+
+    // --------------------------------------------------------------- polls ----
+    // A decision the owner makes by tapping a number under a post in the DM:
+    // see polls.rs, which decides everything. Here is only what talks to
+    // Discord and to T3 Code.
+    fn polls_dir(&self) -> PathBuf {
+        self.cfg.root.join("data").join("discord").join("polls")
+    }
+
+    /// How long a poll waits when its request does not say (DISCORD_POLL_MINUTES, else 30).
+    fn poll_minutes(&self) -> u64 {
+        self.cfg.get("DISCORD_POLL_MINUTES").trim().parse::<u64>().ok().filter(|m| *m > 0).unwrap_or(30).min(1440)
+    }
+
+    /// The owner's DM a poll was posted in, with the account that posted it;
+    /// None while that account is not connected.
+    async fn poll_place(&self, poll: &Poll) -> Option<(Rc<Account>, String)> {
+        for via in ["bot", "user"] {
+            if let Some(Channel::Discord { account, id, .. }) = self.owner_channel(via).await {
+                if id == poll.channel {
+                    return Some((account, id));
+                }
+            }
+        }
+        None
+    }
+
+    /// Every few seconds: post the polls that were asked for, finish their
+    /// number buttons, give the default to the ones nobody answered in time,
+    /// and pass on the choices that have not reached their thread yet.
+    /// DISCORD_POLLS=0 switches all of it off.
+    async fn look_at_polls(self: &Rc<Self>) {
+        if !self.on("DISCORD_POLLS", true) || std::mem::replace(&mut self.st.borrow_mut().polling, true) {
+            return;
+        }
+        let _busy = Busy::new(self, |st| &mut st.polling);
+        let folder = self.polls_dir();
+        let (waiting, bad) = polls::waiting(&folder, self.poll_minutes());
+        for (file, why) in bad {
+            let name = file.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+            match set_aside(&file) {
+                Ok(()) => {
+                    polls::record_refused(&folder, &file, &why, now_secs());
+                    log!("a poll request cannot be posted ({why}); moved to the polls' failed folder: {name}");
+                }
+                Err(e) => {
+                    if self.st.borrow_mut().sent.insert(format!("noted/poll/{name}")) {
+                        log!("a poll request cannot be posted ({why}), and could not be moved out of the way ({e}): {name}");
+                    }
+                }
+            }
+        }
+        for poll in waiting {
+            if poll.chosen != 0 {
+                self.pass_on(poll).await;
+            } else if poll.posted == 0 {
+                // Only ever in the owner's own DM.
+                let Some(Channel::Discord { account, id: channel, .. }) = self.owner_channel("bot").await else { return };
+                match account.send_for_id(&channel, &poll.text()).await {
+                    Ok(message) => {
+                        let now = now_secs();
+                        if !polls::set(&poll.file, &[("message", json!(message)), ("channel", json!(channel)), ("posted", json!(now)), ("buttons", json!(0))]) {
+                            log!("poll {} is posted, but its file could not be written: its reactions will not count", poll.id);
+                            continue;
+                        }
+                        polls::record(&folder, "asked", &poll, now);
+                        log!("poll {} posted: {} options, {} minutes", poll.id, poll.options.len(), poll.minutes);
+                        self.add_buttons(&account, &Poll { message, channel, ..poll }).await;
+                    }
+                    Err(e) if refused_for_good(&e) => {
+                        polls::record_refused(&folder, &poll.file, "Discord will not take it", now_secs());
+                        let _ = set_aside(&poll.file);
+                        log!("Discord will not take poll {} ({e}); moved to the polls' failed folder", poll.id);
+                    }
+                    Err(e) => return log!("could not post poll {} yet: {e}", poll.id),
+                }
+            } else if poll.due(now_secs()) {
+                if let Some(decided) = polls::decide(&poll.file, poll.default, "timeout", now_secs(), self.poll_minutes()) {
+                    log!("poll {}: no answer in {} minutes, the default it is ({})", decided.id, decided.minutes, decided.chosen);
+                    self.pass_on(decided).await;
+                }
+            } else if poll.buttons < poll.options.len() {
+                if let Some((account, _)) = self.poll_place(&poll).await {
+                    self.add_buttons(&account, &poll).await;
+                }
+            }
+        }
+    }
+
+    /// The number reactions under a poll, 1 to however many options it has.
+    /// One that Discord does not take now is tried again at the next look.
+    async fn add_buttons(&self, account: &Rc<Account>, poll: &Poll) {
+        for n in poll.buttons + 1..=poll.options.len() {
+            if let Err(e) = account.react(&poll.channel, &poll.message, &polls::keycap(n)).await {
+                if self.st.borrow_mut().sent.insert(format!("noted/poll-buttons/{}", poll.id)) {
+                    log!("could not put number {n} under poll {} yet: {e}", poll.id);
+                }
+                return;
+            }
+            polls::set(&poll.file, &[("buttons", json!(n))]);
+        }
+    }
+
+    /// A poll has its choice: send it to the T3 Code thread that waits for it,
+    /// say so in the DM, and clear the poll away. What cannot be done now is
+    /// done at a later look; after a day it is given up on, and the DM is told.
+    async fn pass_on(self: &Rc<Self>, mut poll: Poll) {
+        if !self.st.borrow_mut().passing.insert(poll.id.clone()) {
+            return; // already on its way
+        }
+        let folder = self.polls_dir();
+        let stale = now_secs().saturating_sub(poll.decided) > polls::GIVE_UP_SECS;
+        if !poll.delivered && !poll.thread.is_empty() {
+            match self.tell_thread(&poll.thread, &poll.thread_message()).await {
+                Ok(()) => {
+                    poll.delivered = true;
+                    polls::set(&poll.file, &[("delivered", json!(true))]);
+                    polls::record(&folder, "delivered", &poll, now_secs());
+                    log!("poll {}: option {} sent to its thread", poll.id, poll.chosen);
+                }
+                Err(e) => {
+                    if self.st.borrow_mut().sent.insert(format!("noted/poll-thread/{}", poll.id)) {
+                        log!("poll {}: its thread could not be told yet ({e})", poll.id);
+                    }
+                }
+            }
+        }
+        let reached = poll.delivered || poll.thread.is_empty();
+        let words = if reached {
+            Some(if poll.told { format!("Poll {}: the choice has reached the thread now.", poll.id) } else { poll.note((!poll.thread.is_empty()).then_some(true)) })
+        } else if stale {
+            Some(poll.note_gave_up())
+        } else if !poll.told {
+            Some(poll.note(Some(false)))
+        } else {
+            None
+        };
+        let mut said = words.is_none();
+        if let Some(words) = words {
+            let place = match self.poll_place(&poll).await {
+                Some((account, id)) => Some(Channel::Discord { account, id, name: None, dm: true }),
+                None => self.owner_channel("bot").await,
+            };
+            if let Some(place) = place {
+                match self.send(&place, &words, true).await {
+                    Ok(()) => said = true,
+                    Err(e) => log!("could not post in the DM: {e}"),
+                }
+            }
+        }
+        if (reached && said) || stale {
+            if !reached {
+                polls::record(&folder, "undelivered", &poll, now_secs());
+                log!("poll {}: its thread could not be told for a day; given up", poll.id);
+            }
+            if let Err(e) = std::fs::remove_file(&poll.file) {
+                log!("could not clear poll {} that is dealt with ({e})", poll.id);
+            }
+        } else if !reached && said && !poll.told {
+            polls::set(&poll.file, &[("told", json!(true))]);
+        }
+        self.st.borrow_mut().passing.remove(&poll.id);
+    }
+
+    /// Send a message to a T3 Code thread with T3 Code's own command-line
+    /// tool, as Nova does (app/t3.py): the program its launcher names, run
+    /// directly, the message on its stdin.
+    async fn tell_thread(&self, thread: &str, message: &str) -> Result<(), String> {
+        let home = std::env::var_os("T3CODE_HOME").map(PathBuf::from).or_else(|| std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME")).map(|h| PathBuf::from(h).join(".t3")));
+        let Some(home) = home else { return Err("T3 Code's folder is not known".into()) };
+        let launcher = home.join("bin").join("t3.cmd");
+        let Some((program, script)) = std::fs::read_to_string(&launcher).ok().and_then(|raw| polls::t3_command(&raw)) else {
+            return Err("T3 Code's command-line tool was not found".into());
+        };
+        let mut command = tokio::process::Command::new(program);
+        command
+            .arg(script)
+            .args(["thread", "send", thread, "-"])
+            .env_remove("T3CODE_THREAD_ID")
+            .env("ELECTRON_RUN_AS_NODE", "1")
+            .env("T3CODE_DESKTOP_CLI_LAUNCHER", "1")
+            .env("T3CODE_HOME", &home)
+            .env("T3CODE_CLI_PATH", &launcher)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true);
+        #[cfg(windows)]
+        command.creation_flags(NO_WINDOW);
+        let mut child = command.spawn().map_err(|e| format!("T3 Code's tool did not start ({e})"))?;
+        let stdin = child.stdin.take();
+        let run = async {
+            if let Some(mut stdin) = stdin {
+                let _ = stdin.write_all(message.as_bytes()).await;
+                let _ = stdin.shutdown().await;
+            }
+            child.wait_with_output().await
+        };
+        match tokio::time::timeout(Duration::from_secs(90), run).await {
+            Err(_) => Err("T3 Code did not answer within 90 s".into()),
+            Ok(Err(e)) => Err(e.to_string()),
+            Ok(Ok(done)) if done.status.success() => Ok(()),
+            Ok(Ok(done)) => {
+                let said = String::from_utf8_lossy(&done.stderr);
+                let said = said.trim();
+                Err(if said.is_empty() { format!("exit code {}", done.status.code().unwrap_or(-1)) } else { said.chars().rev().take(300).collect::<Vec<_>>().into_iter().rev().collect() })
             }
         }
     }
@@ -1740,6 +1956,18 @@ impl App {
                 }
             }
             // The owner rings her in their DM: pick up.
+            // A reaction: the owner's own, under a poll, is that poll's choice.
+            // Nobody else's is even looked at.
+            Event::Reaction(reaction) => {
+                if id_text(&reaction["user_id"]) != self.cfg.owner || !self.on("DISCORD_POLLS", true) {
+                    return;
+                }
+                let me = account.me.borrow().clone();
+                if let Some(poll) = polls::choose(&self.polls_dir(), &reaction, &self.cfg.owner, &me, now_secs(), self.poll_minutes()) {
+                    log!("poll {}: the owner chose option {}", poll.id, poll.chosen);
+                    self.pass_on(poll).await;
+                }
+            }
             Event::CallCreate(channel) => {
                 if account.bot || self.in_call() {
                     return;
@@ -2032,7 +2260,8 @@ pub async fn run(cfg: Cfg, test: Option<Test>) -> Result<()> {
     if !app.cfg.bot_token.is_empty() {
         let (app, events) = (app.clone(), events.clone());
         spawn_local(async move {
-            const DMS: u64 = (1 << 12) | (1 << 0) | (1 << 9);
+            // 1 << 13: reactions in a DM, which is how a poll is answered (polls.rs).
+            const DMS: u64 = (1 << 12) | (1 << 0) | (1 << 9) | (1 << 13);
             const SERVERS: u64 = DMS | (1 << 15);
             let mut why = String::new();
             for intents in [SERVERS, DMS] {
@@ -2073,7 +2302,7 @@ pub async fn run(cfg: Cfg, test: Option<Test>) -> Result<()> {
     }
     drop(events);
 
-    for (seconds, job) in [(5u64, 0u8), (5, 1), (600, 2), (600, 3)] {
+    for (seconds, job) in [(5u64, 0u8), (5, 1), (600, 2), (600, 3), (5, 4)] {
         let app = app.clone();
         spawn_local(async move {
             loop {
@@ -2082,6 +2311,7 @@ pub async fn run(cfg: Cfg, test: Option<Test>) -> Result<()> {
                     0 => app.ring().await,
                     1 => app.hand_over_sherlock().await,
                     3 => app.watch_keys().await,
+                    4 => app.look_at_polls().await,
                     _ => app.sweep_shared(),
                 }
             }

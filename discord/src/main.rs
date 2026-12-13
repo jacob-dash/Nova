@@ -47,6 +47,7 @@ mod discord;
 mod gamelink;
 mod keywatch;
 mod nova;
+mod polls;
 mod text;
 
 use std::collections::HashMap;
@@ -244,6 +245,34 @@ fn main() {
             let room = args.get(2).and_then(|r| r.parse().ok()).filter(|r| *r > 0).unwrap_or(text::MESSAGE_ROOM);
             for piece in text::pieces(&raw, room) {
                 println!("--- {} characters ---\n{piece}", text::u16len(&piece));
+            }
+            return;
+        }
+        // A dry run of the polls in a folder of request files (a copy, never
+        // the live one): nothing signs in to Discord and no thread is told.
+        //   nova-bridge --polltest <folder> <owner id> <bridge id>
+        // Each poll is printed as it would be posted and marked as posted
+        // (message = its poll id, channel 1). Every line on stdin is then
+        // taken as one MESSAGE_REACTION_ADD event, and what it leads to is
+        // printed: nothing, or the message its thread would be sent.
+        "--polltest" => {
+            let word = |n: usize| args.get(n).cloned().unwrap_or_default();
+            let (folder, owner, me) = (PathBuf::from(word(1)), word(2), word(3));
+            let now = || std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
+            let (waiting, bad) = polls::waiting(&folder, 30);
+            for (file, why) in bad {
+                println!("--- refused: {} ({why}) ---", file.file_name().unwrap_or_default().to_string_lossy());
+            }
+            for poll in waiting.iter().filter(|p| p.posted == 0) {
+                println!("--- poll {}, {} characters, reactions {} ---\n{}", poll.id, text::u16len(&poll.text()), (1..=poll.options.len()).map(|n| n.to_string()).collect::<Vec<_>>().join(" "), poll.text());
+                polls::set(&poll.file, &[("message", serde_json::json!(poll.id)), ("channel", serde_json::json!("1")), ("posted", serde_json::json!(now())), ("buttons", serde_json::json!(poll.options.len()))]);
+            }
+            for line in std::io::stdin().lines().map_while(Result::ok).filter(|l| !l.trim().is_empty()) {
+                let event = serde_json::from_str::<serde_json::Value>(&line).unwrap_or_default();
+                match polls::choose(&folder, &event, &owner, &me, now(), 30) {
+                    Some(poll) => println!("--- reaction counted: {}\n--- to thread {} ---\n{}", poll.note(Some(true)), poll.thread, poll.thread_message()),
+                    None => println!("--- reaction ignored: {line}"),
+                }
             }
             return;
         }
