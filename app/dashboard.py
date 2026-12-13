@@ -98,6 +98,10 @@ def own_health():
         db = store.status() if store is not None else None
         if isinstance(db, dict):
             body["db"] = {k: db.get(k) for k in ("state", "spooled")}
+    with suppress(Exception):   # the human-check queue's counts (never on her open /healthz)
+        from . import captcha
+        if captcha._desk is not None and captcha._desk._db is not None:
+            body["captcha"] = captcha._desk.summary()
     return body
 
 
@@ -622,9 +626,12 @@ class Monitor:
                 if app["id"] == "nova" and app["status"] == "up":
                     # her own figures, read in process after the timed looks (the first read runs git)
                     with suppress(Exception):
-                        app["health"] = pick_health(await asyncio.to_thread(own_health))
+                        body = await asyncio.to_thread(own_health)
+                        app["health"] = pick_health(body)
                         if "build" in app["health"]:
                             app["data"]["build"] = app["health"]["build"]
+                        if isinstance(body.get("captcha"), dict):
+                            app["data"]["captcha"] = body["captcha"]
             now = time.time()
             self.record(now, apps)
             if self.repair.opt["enabled"]:
