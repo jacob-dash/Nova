@@ -285,6 +285,51 @@ def claude_models(cfg):
     return chat, cfg.get("claude_tool_model") or chat
 
 
+# A model that declines a turn (stop_reason "refusal") hands it to the next one here:
+# the tool model, then this one. Small models decline rough but harmless material (the
+# 4chan threads the owner monitors) far more often than large ones. "claude_refusal_model"
+# in config.json changes it; "" stops after the tool model.
+DEFAULT_REFUSAL_MODEL = "claude-opus-5-5"
+
+
+def next_after_refusal(cfg, tried):
+    """The model to ask after the ones in tried declined, or None."""
+    _, tool = claude_models(cfg)
+    deep = cfg.get("claude_refusal_model", DEFAULT_REFUSAL_MODEL)
+    return next((m for m in (tool, deep) if m and m not in tried), None)
+
+
+def note_refusal(model, then, tools=()):
+    """One log line per declined reply: which model, what is asked next, the tools used.
+    Never what was said (it may quote the material)."""
+    used = f" (tools this turn: {', '.join(sorted(set(tools)))})" if tools else ""
+    print(f"[refusal] {model} declined; " + (f"asking {then} instead" if then else "no model left to ask") + used,
+          flush=True)
+
+
+# Monitored imageboard material: a turn with it in view opens on the tool model.
+ROUGH_WORDS = re.compile(
+    r"\b(?:4chan\w*|4chin|imageboards?|thread[ _]track\w*|tracked threads?|general thread)\b"
+    r"|(?<![\w/.:])/[a-z0-9]{1,5}/(?![\w/])", re.IGNORECASE)
+ROUGH_TOOLS = re.compile(r"\bthread_(?:tracker|track|untrack)\b")
+ROUGH_LOOKBACK = 12   # rows; older ones are about to be folded into the summary anyway
+
+
+def rough_material(rows) -> bool:
+    """Is the owner's newest message about monitored threads, or are thread-tracker
+    results among the recent rows?"""
+    recent = list(rows or [])[-ROUGH_LOOKBACK:]
+    if recent and recent[-1][1].get("role") == "user" and ROUGH_WORDS.search(str(recent[-1][1].get("content") or "")):
+        return True
+    for _, m in recent:
+        if m.get("role") == "tool" and ROUGH_TOOLS.search(str(m.get("tool_name") or "")):
+            return True
+        for call in m.get("tool_calls") or []:
+            if ROUGH_TOOLS.search(json.dumps(call.get("function") or {}, default=str)):
+                return True
+    return False
+
+
 def _looks_like_action(text) -> bool:
     text = text.strip() if isinstance(text, str) else ""
     if not text or (text.startswith("*") and text.endswith("*")):
@@ -354,7 +399,9 @@ class ClaudeTurn:
         # about it goes back to the chat model, which can still see it.
         looking = bool(asked) and bool((images or {}).get(last_id))
         # Unprompted chatter (the nudge) never uses tools, so it stays cheap.
-        self.model = self.tool_model if not nudge and (looking or _looks_like_action(asked)) else chat
+        self.model = (self.tool_model if not nudge and (looking or _looks_like_action(asked) or rough_material(rows))
+                      else chat)
+        self.used = []   # tool names called this turn, for the refusal log line
         if nudge:
             self.messages.append({"role": "user", "content": nudge})
 
@@ -387,6 +434,7 @@ class ClaudeTurn:
             spoke = spoke or bool(text.strip())
 
         response = await self._ask(self.model, _relay(on_delta, heard), allow_tools)
+        tried = []
         if self.model != self.tool_model:
             refused = response.stop_reason == "refusal"
             if refused or any(b.type == "tool_use" for b in response.content):
@@ -394,12 +442,22 @@ class ClaudeTurn:
                 # takes the rest of the turn. If nothing has been said yet it also
                 # redoes this step, so it is the one that writes the call. If she
                 # is already mid-sentence, the call as made is kept and run.
+                tried.append(self.model)
                 self.model = self.tool_model
+                if refused:
+                    note_refusal(tried[-1], self.model, self.used)
                 if refused or not spoke:
                     response = await self._ask(self.model, on_delta, allow_tools)
 
-        if response.stop_reason == "refusal":
-            raise Refused()
+        while response.stop_reason == "refusal":
+            # Declined again: the next stronger model answers instead (next_after_refusal).
+            tried.append(self.model)
+            then = next_after_refusal(self.cfg, tried)
+            note_refusal(self.model, then, self.used)
+            if then is None:
+                raise Refused()
+            self.model = then
+            response = await self._ask(self.model, on_delta, allow_tools)
         self.messages.append({"role": "assistant", "content": response.content})
         text = "".join(b.text for b in response.content if b.type == "text")
         if response.stop_reason == "max_tokens":
@@ -409,6 +467,7 @@ class ClaudeTurn:
             for b in response.content
             if b.type == "tool_use"
         ]
+        self.used += [c["name"] for c in calls]
         return text, calls
 
     def add_results(self, results, images=None):
@@ -826,7 +885,7 @@ class RoutedTurn:
         last_id, last = rows[-1] if rows else (0, {})
         asked = last.get("content", "") if last.get("role") == "user" else ""
         looking = bool(asked) and bool(self.images.get(last_id))
-        acting = not nudge and (looking or _looks_like_action(asked))
+        acting = not nudge and (looking or _looks_like_action(asked) or rough_material(rows))
         self.role = "tools" if acting else "chat"
         self.turn = self._build()
         self.moving = False   # the chat model made a call mid-sentence: hand over after it has run
@@ -863,6 +922,8 @@ class RoutedTurn:
                 text, calls = await self.turn.step(_relay(on_delta, heard), allow_tools)
                 redo = bool(calls) and not spoke
             except Refused:
+                note_refusal(f"the chat model ({models.spec(self.cfg, 'chat').get('model')})",
+                             None if spoke else "the tool model")
                 if spoke:
                     raise
                 redo = True
