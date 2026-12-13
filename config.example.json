@@ -68,11 +68,9 @@
   "status_port": 8779,
   "captcha_hostname": "",
   "captcha_port": 8783,
-  "captcha_solver": {
-    "enabled": false,
-    "provider": "2captcha",
-    "api_key_env": "TWOCAPTCHA_API_KEY",
-    "allowed_hosts": []
+  "captcha_cooldown": {
+    "checks": 3,
+    "minutes": 60
   },
   "spiderfoot_script": "",
   "spiderfoot_python": "",

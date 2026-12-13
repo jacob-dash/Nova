@@ -8,17 +8,23 @@ port of hers, like the status page), sees the queue, opens the paused tab live
 same tab) and solves it there himself, then presses Done. The pass belongs to
 that browser session, which is why it is solved in it and never from a picture.
 Done re-checks the page: clear means the job carries on, still a check means the
-item goes back into the queue.
+item goes back into the queue. While the tab is open live the desk also looks by
+itself and runs the same re-check once the check is gone, so Done is often not
+needed.
 
-An optional configured solver attempts supported widgets before manual completion.
-A site that refuses the browser outright is marked blocked and the owner
-is told; nobody tries another way in. Page text is only matched against fixed
-patterns here, never followed.
+Checks are only ever solved by the owner: there is no solver service, and a
+captcha_solver key in config.json is ignored. A site that refuses the browser
+outright is marked blocked and the owner is told; nobody tries another way in.
+Page text is only matched against fixed patterns here, never followed.
 
 The queue is a SQLite file (data/captcha.sqlite) so it outlives a restart. A
-waiting item expires after EXPIRE_MS (not while the owner has it open live),
-and the owner gets one Discord DM naming the stalled jobs. Items whose browser
-was lost (Nova restarted) are marked lost at start and named the same way.
+waiting item expires after EXPIRE_MS (not while the owner has it open live;
+"Later" puts it off, up to LATER_CAP_MS), and the owner gets one Discord DM
+naming the stalled jobs. Items whose browser was lost (Nova restarted) are
+marked lost at start and named the same way. New items are told on Discord at
+once, the ones that follow within GATHER_SECONDS in one message. A site that
+showed several checks lately, or refused the browser, is left alone for a while
+(cooldown); a job that ended can be run again from the page (retry_with).
 
 Any Playwright job can use it:
 
@@ -30,7 +36,8 @@ chat turn is not held for half an hour.
 
 config.json: captcha_hostname (blank: the page is off; the queue still works),
 captcha_port (8783), github_user_ids (who may sign in), captcha_notify (true:
-a Discord DM for each new item).
+Discord DMs for new items), captcha_cooldown ({"checks": 3, "minutes": 60};
+checks 0 turns it off).
 """
 import asyncio
 import json
@@ -41,20 +48,27 @@ import threading
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
-from urllib.parse import urlsplit
+from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
-from . import captcha_solver, discord_outbox, sphere_auth
+from . import discord_outbox, sphere_auth
 from .sphere_kit import connect_sqlite, iso, migrate, now_ms
 
 ROOT = Path(__file__).resolve().parent.parent
 WEB = ROOT / "web" / "captcha"
 EXPIRE_MS = 30 * 60 * 1000          # a waiting item stalls after this long
-HARD_EXPIRE_MS = 60 * 60 * 1000     # ... even while it is open live
+HARD_EXPIRE_MS = 60 * 60 * 1000     # ... even while it is open live (both plus any "Later")
+LATER_MS = 30 * 60 * 1000           # one "Later"
+LATER_CAP_MS = 3 * 60 * 60 * 1000   # no item waits longer than this after it was added
 SETTLE_SECONDS = 8                   # a check that clears by itself in this time (Cloudflare's quick one) is not queued
+AUTO_SECONDS = 3                     # the live view looks for a cleared check this often
+GATHER_SECONDS = 60                  # new items within this of the last DM wait for one message
+TICK_SECONDS = 5
 SWEEP_SECONDS = 20
-KEEP_FINISHED = 200                  # finished rows kept in the file
+COOL_CHECKS, COOL_MINUTES = 3, 60    # this many checks from one site within this long: leave it alone
+KEEP_FINISHED = 1000                 # finished rows kept in the file (the per-site figures read them)
 OPEN = ("waiting", "checking")
 FINISHED = ("solved", "expired", "blocked", "cancelled", "lost")
+RETRYABLE = ("expired", "lost", "cancelled")
 PORTAL_LOGIN = "/.sphere/login"
 
 # --------------------------------------------------------------- detection ----
@@ -157,7 +171,8 @@ class Live:
     viewers: int = 0
     on_result: list = field(default_factory=list)
     lock: asyncio.Lock = field(default_factory=asyncio.Lock)
-    solver_task: object = None
+    owner: bool = False        # the owner opened it live or acted on it from the page
+    auto_task: object = None   # the live view's look for a cleared check (see _watch_clear)
 
 
 MIGRATIONS = ["""
@@ -168,7 +183,26 @@ CREATE TABLE items (
   tries INTEGER NOT NULL DEFAULT 0, note TEXT NOT NULL DEFAULT '', told INTEGER NOT NULL DEFAULT 0
 );
 CREATE INDEX items_state ON items(state, added_ms);
+""", """
+ALTER TABLE items ADD COLUMN later_ms INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE items ADD COLUMN retry TEXT NOT NULL DEFAULT '';
+CREATE INDEX items_site ON items(site, added_ms);
 """]
+
+
+def deadline(row):
+    """When a waiting item expires: EXPIRE_MS after it was added, plus every "Later"."""
+    return row["added_ms"] + EXPIRE_MS + (row.get("later_ms") or 0)
+
+
+def retry_url(url):
+    """The address to open again for a retry: the page's own address without the challenge's
+    one-time query fields (Cloudflare's __cf_chl_*), which would only lead back to the check."""
+    parts = urlsplit(url or "")
+    if parts.scheme not in ("http", "https") or not parts.hostname:
+        return ""
+    query = [(k, v) for k, v in parse_qsl(parts.query, keep_blank_values=True) if not k.startswith("__cf_chl")]
+    return urlunsplit((parts.scheme, parts.netloc, parts.path, urlencode(query), parts.fragment))[:1000]
 
 
 class Desk:
@@ -184,13 +218,26 @@ class Desk:
         wanted = cfg.get("captcha_require_amr", ["hwk"])
         self.require_amr = {str(a) for a in wanted} if isinstance(wanted, list) else {"hwk"}
         self.notify = cfg.get("captcha_notify", True) is not False
-        self.solver = captcha_solver.Solver(cfg.get("captcha_solver"))
+        if cfg.get("captcha_solver"):
+            print("[captcha] captcha_solver in config.json is ignored: checks are only ever solved by the owner.")
+        cool = cfg.get("captcha_cooldown") if isinstance(cfg.get("captcha_cooldown"), dict) else {}
+        try:
+            self.cool_checks = max(0, int(cool.get("checks", COOL_CHECKS)))
+            self.cool_ms = max(1, int(cool.get("minutes", COOL_MINUTES))) * 60000
+        except (TypeError, ValueError):
+            self.cool_checks, self.cool_ms = COOL_CHECKS, COOL_MINUTES * 60000
+        self.retry_with = None      # async callable(row) -> dict, set by whoever can run a job again
         self.listening = False
         self._live: dict[int, Live] = {}
         self._db_lock = threading.Lock()
         self._db = None
         self._app = None
         self.lost_at_start = []
+        # Discord: the first new item is told at once, the ones that follow within GATHER_SECONDS in one message.
+        self._last_dm = float("-inf")
+        self._gathered: list[int] = []
+        self._announced: set[int] = set()   # told items still open
+        self._quiet: list[tuple] = []       # told items that ended without the owner: (site, state)
 
     # ---------------------------------------------------------- storage ----
     def db(self):
@@ -241,53 +288,51 @@ class Desk:
                 return item_id
         return None
 
-    def queue(self, page, finding, job, doing, on_result=None):
+    def queue(self, page, finding, job, doing, on_result=None, retry=None):
         """Put a page showing a check into the queue. Returns the item id; the page must
-        not be touched until the item's future is done."""
+        not be touched until the item's future is done. retry: the address to open again if
+        the owner asks for the job to be run again after it ended (needs retry_with)."""
         url, at = page.url, now_ms()
-        cur = self._run("INSERT INTO items(site, job, doing, url, kind, state, added_ms, updated_ms) "
-                        "VALUES (?,?,?,?,?, 'waiting', ?, ?)",
-                        (site_of(url), job[:200], doing[:300], url[:1000], finding.kind, at, at))
+        again = json.dumps({"url": retry_url(retry)}) if retry and retry_url(retry) else ""
+        cur = self._run("INSERT INTO items(site, job, doing, url, kind, state, added_ms, updated_ms, retry) "
+                        "VALUES (?,?,?,?,?, 'waiting', ?, ?, ?)",
+                        (site_of(url), job[:200], doing[:300], url[:1000], finding.kind, at, at, again))
         item_id = cur.lastrowid
         live = Live(page, asyncio.get_running_loop().create_future())
         if on_result:
             live.on_result.append(on_result)
         self._live[item_id] = live
-        if self.solver.eligible(url):
-            live.solver_task = asyncio.create_task(self._solve(item_id, live))
         page.once("close", lambda *_: self._finish(item_id, "cancelled", "The tab was closed"))
         if self.notify:
-            self._dm(f"**Human check waiting**\nSite: {site_of(url)}\nJob: {job}\nDoing: {doing}\n"
-                     f"Check: {finding.kind}\n{self.link(item_id)}")
+            self._announced.add(item_id)
+            if time.monotonic() - self._last_dm >= GATHER_SECONDS:
+                self._last_dm = time.monotonic()
+                self._dm(f"**Human check waiting**\nSite: {site_of(url)}\nJob: {job}\nDoing: {doing}\n"
+                         f"Check: {finding.kind}\n{self.link(item_id)}")
+            else:
+                self._gathered.append(item_id)
         self._trim()
         return item_id
 
-    async def _solve(self, item_id, live):
-        def available():
-            return self._live.get(item_id) is live and not live.viewers and not live.page.is_closed()
-
-        try:
-            async with live.lock:
-                note = await self.solver.attempt(live.page, available)
-                if not available():
-                    return
-                self._set(item_id, "checking", note)
-                await asyncio.sleep(1.5)
-                finding = await inspect(live.page, settle=5)
-                if not available():
-                    return
-                if finding is None:
-                    self._finish(item_id, "solved", "Passed after automatic solver")
-                elif finding.blocked:
-                    self._finish(item_id, "blocked", "Site refused the browser after solver attempt")
-                else:
-                    self._set(item_id, "waiting", note + "; manual completion needed")
-        except asyncio.CancelledError:
-            raise
-        except Exception:
-            # Never persist provider responses, credentials, or challenge tokens.
-            if available():
-                self._set(item_id, "waiting", "Automatic solver failed or timed out; manual completion needed")
+    def flush_dms(self, force=False):
+        """The checks gathered since the last DM, in one message; then, once every told check has
+        ended and some ended without the owner (a closed tab), one short "cleared" message."""
+        if self._gathered and (force or time.monotonic() - self._last_dm >= GATHER_SECONDS):
+            rows = [r for r in (self.item(i) for i in self._gathered) if r and r["state"] in OPEN]
+            self._gathered = []
+            if len(rows) == 1:
+                r = rows[0]
+                self._last_dm = time.monotonic()
+                self._dm(f"**Human check waiting**\nSite: {r['site']}\nJob: {r['job']}\nDoing: {r['doing']}\n"
+                         f"Check: {r['kind']}\n{self.link(r['id'])}")
+            elif rows:
+                self._last_dm = time.monotonic()
+                lines = [f"- {r['site']}: {r['kind']} ({r['job']})" for r in rows]
+                self._dm(f"**{len(rows)} more human checks waiting**\n" + "\n".join(lines) + f"\n{self.link()}")
+        if self._quiet and not self._announced:
+            lines = [f"- {site}: {state}" for site, state in self._quiet]
+            self._quiet = []
+            self._dm("**Human checks cleared**, nothing is waiting now.\n" + "\n".join(lines))
 
     def blocked(self, url, finding, job, doing):
         """A site refused the browser outright: recorded and the owner told. Nobody tries another way."""
@@ -298,6 +343,25 @@ class Desk:
         self._dm(f"**Job blocked by a site**\nSite: {site_of(url)}\nJob: {job}\nDoing: {doing}\n"
                  f"Seen: {finding.kind}. The job stopped there; nothing else was tried.")
         return cur.lastrowid
+
+    def cooldown(self, url, now=None):
+        """Whether jobs should leave this site alone for now: it refused the browser, or showed
+        cool_checks checks, within the last cool_ms. None, or {"site", "until_ms", "reason", "blocked"}."""
+        site = site_of(url)
+        if site == "(no site)" or not self.cool_checks:
+            return None
+        now = now or now_ms()
+        rows = self._rows("SELECT state, added_ms FROM items WHERE site=? AND added_ms>? ORDER BY added_ms",
+                          (site, now - self.cool_ms))
+        refused = [r for r in rows if r["state"] == "blocked"]
+        if refused:
+            return {"site": site, "until_ms": refused[-1]["added_ms"] + self.cool_ms, "blocked": True,
+                    "reason": "refused the browser"}
+        if len(rows) >= self.cool_checks:
+            return {"site": site, "until_ms": rows[len(rows) - self.cool_checks]["added_ms"] + self.cool_ms,
+                    "blocked": False, "reason": f"showed {len(rows)} human checks in the last "
+                                                f"{self.cool_ms // 60000} minutes"}
+        return None
 
     async def wait(self, item_id, timeout=None):
         """The item's outcome, or "waiting" when timeout seconds pass first."""
@@ -312,7 +376,8 @@ class Desk:
 
     async def guard(self, page, job, doing, status=None, wait=True):
         """For any Playwright job: "clear" when the page shows no check; else hands it to
-        the owner and (wait=True) returns how it ended: solved, blocked, expired, cancelled, lost."""
+        the owner and (wait=True) returns how it ended: solved, blocked, expired, cancelled, lost.
+        Before opening a site, ask cooldown(url) and leave the site alone while it answers."""
         finding = await inspect(page, status)
         if finding is None:
             return "clear"
@@ -324,11 +389,16 @@ class Desk:
 
     def _finish(self, item_id, state, note=None):
         live = self._live.pop(item_id, None)
-        if live and live.solver_task and live.solver_task is not asyncio.current_task():
-            live.solver_task.cancel()
+        if live and live.auto_task and live.auto_task is not asyncio.current_task():
+            live.auto_task.cancel()
         row = self.item(item_id)
         if row and row["state"] in OPEN:
             self._set(item_id, state, note)
+            if item_id in self._announced:
+                self._announced.discard(item_id)
+                # Expired and lost ones get the "Stalled jobs" DM; the rest the owner saw end himself.
+                if not (live and live.owner) and state not in ("expired", "lost"):
+                    self._quiet.append((row["site"], state))
         if live and not live.future.done():
             live.future.set_result(state)
             for callback in live.on_result:
@@ -337,29 +407,103 @@ class Desk:
                 except Exception as e:
                     print(f"[captcha] result callback failed: {e}")
 
-    async def done(self, item_id):
-        """The owner pressed Done: look again. Clear -> solved; still a check -> back in the queue."""
+    async def done(self, item_id, auto=False):
+        """Look again (the owner pressed Done, or auto: the live view saw the check gone).
+        Clear -> solved; still a check -> back in the queue."""
         live = self._live.get(item_id)
         if live is None or live.page.is_closed():
             self._finish(item_id, "lost", "The tab was gone")
             return {"state": "lost"}
+        live.owner = True
         async with live.lock:
-            self._run("UPDATE items SET state='checking', tries=tries+1, updated_ms=? WHERE id=?", (now_ms(), item_id))
+            if live.future.done():
+                return {"state": (self.item(item_id) or {}).get("state", "lost")}
+            if auto:
+                self._run("UPDATE items SET state='checking', updated_ms=? WHERE id=?", (now_ms(), item_id))
+            else:
+                self._run("UPDATE items SET state='checking', tries=tries+1, updated_ms=? WHERE id=?",
+                          (now_ms(), item_id))
             await asyncio.sleep(1.5)   # let a submit or a redirect land
             finding = await inspect(live.page, settle=5)
+            if live.future.done():
+                return {"state": (self.item(item_id) or {}).get("state", "lost")}
             if finding is None:
-                self._finish(item_id, "solved", "Passed")
+                self._finish(item_id, "solved", "Passed (seen clear in the live view)" if auto else "Passed")
                 return {"state": "solved"}
             if finding.blocked:
                 self._finish(item_id, "blocked", f"After Done: {finding.kind}")
                 self._dm(f"**Job blocked by a site**\nSite: {site_of(live.page.url)}\nSeen after Done: {finding.kind}.")
                 return {"state": "blocked"}
-            self._run("UPDATE items SET state='waiting', kind=?, note='Still there after Done', updated_ms=? WHERE id=?",
-                      (finding.kind, now_ms(), item_id))
+            if auto:
+                self._run("UPDATE items SET state='waiting', kind=?, updated_ms=? WHERE id=?",
+                          (finding.kind, now_ms(), item_id))
+            else:
+                self._run("UPDATE items SET state='waiting', kind=?, note='Still there after Done', updated_ms=? "
+                          "WHERE id=?", (finding.kind, now_ms(), item_id))
             return {"state": "waiting", "note": "The check is still there."}
 
+    async def _watch_clear(self, item_id, live):
+        """While the tab is open live: look every AUTO_SECONDS, and once the check has looked gone
+        twice running on a loaded page, run the same re-check as Done."""
+        clear = 0
+        while not live.future.done():
+            await asyncio.sleep(AUTO_SECONDS)
+            if live.future.done() or live.page.is_closed():
+                return
+            if live.lock.locked():
+                clear = 0
+                continue
+            try:
+                loaded = await live.page.evaluate("document.readyState") == "complete"
+                gone = loaded and await _look(live.page) is None
+            except Exception:
+                gone = False
+            clear = clear + 1 if gone else 0
+            if clear >= 2:
+                clear = 0
+                await asyncio.shield(self.done(item_id, auto=True))   # a viewer leaving must not cut a re-check short
+
     def cancel(self, item_id):
+        live = self._live.get(item_id)
+        if live:
+            live.owner = True
         self._finish(item_id, "cancelled", "Cancelled by the owner")
+
+    def later(self, item_id):
+        """Put a waiting item's expiry off by LATER_MS, up to LATER_CAP_MS after it was added."""
+        row = self.item(item_id)
+        if not row or row["state"] not in OPEN:
+            return {"state": row["state"] if row else "lost"}
+        live = self._live.get(item_id)
+        if live:
+            live.owner = True
+        most = LATER_CAP_MS - EXPIRE_MS
+        if row["later_ms"] >= most:
+            return {"state": row["state"], "expires_at": iso(deadline(row)),
+                    "error": "This check cannot be put off any longer."}
+        # From now when it is about to run out, so a late "Later" still buys the full time.
+        wanted = max(row["later_ms"] + LATER_MS, now_ms() + LATER_MS - row["added_ms"] - EXPIRE_MS)
+        later_ms = min(wanted, most)
+        self._run("UPDATE items SET later_ms=?, updated_ms=? WHERE id=?", (later_ms, now_ms(), item_id))
+        return {"state": row["state"], "expires_at": iso(deadline(dict(row, later_ms=later_ms)))}
+
+    async def retry(self, item_id):
+        """Run a job that ended (expired, lost, cancelled) again, when its job left an address and
+        someone (Nova's browser) can run it. Never for a site that refused the browser."""
+        row = self.item(item_id)
+        if not row or row["state"] not in RETRYABLE or not row["retry"] or self.retry_with is None:
+            return {"error": "That job cannot be run again from here."}
+        cool = self.cooldown(json.loads(row["retry"]).get("url", ""))
+        if cool and cool["blocked"]:
+            return {"error": f"{cool['site']} refused the browser recently; it is left alone until "
+                             f"{time.strftime('%H:%M', time.localtime(cool['until_ms'] / 1000))}."}
+        self._run("UPDATE items SET retry='', note=?, updated_ms=? WHERE id=?",
+                  ((row["note"] + "; run again" if row["note"] else "Run again")[:300], now_ms(), item_id))
+        try:
+            return await self.retry_with(row)
+        except Exception as e:
+            print(f"[captcha] retry of #{item_id} failed: {type(e).__name__}")
+            return {"error": f"It could not be run again: {str(e)[:200] or type(e).__name__}"}
 
     # ---------------------------------------------------------- upkeep ----
     def sweep(self):
@@ -367,12 +511,11 @@ class Desk:
         now, stalled = now_ms(), []
         for row in self._rows(f"SELECT * FROM items WHERE state IN {OPEN}"):
             live = self._live.get(row["id"])
-            age = now - row["added_ms"]
             if live is None:
                 self._finish(row["id"], "lost", "The browser tab was gone")
                 stalled.append(row)
-            elif (age > EXPIRE_MS and not live.viewers) or age > HARD_EXPIRE_MS:
-                self._finish(row["id"], "expired", "Not solved within 30 minutes")
+            elif (now > deadline(row) and not live.viewers) or now > deadline(row) - EXPIRE_MS + HARD_EXPIRE_MS:
+                self._finish(row["id"], "expired", "Not solved in time")
                 stalled.append(row)
         self.tell_stalled(stalled)
 
@@ -398,19 +541,61 @@ class Desk:
         base = f"https://{self.hostname}/" if self.hostname else "the captcha page"
         return f"{base}#{item_id}" if item_id and self.hostname else base
 
+    def summary(self):
+        """Counts for Nova's own monitor (never the open /healthz): waiting now, the oldest one's
+        age, and the last day's checks and blocks."""
+        now = now_ms()
+        open_ = self._rows(f"SELECT added_ms FROM items WHERE state IN {OPEN}")
+        day = self._rows("SELECT state FROM items WHERE added_ms>?", (now - 86400000,))
+        return {"waiting": len(open_),
+                "oldest_minutes": (now - min(r["added_ms"] for r in open_)) // 60000 if open_ else None,
+                "checks_24h": sum(1 for r in day if r["state"] != "blocked"),
+                "blocked_24h": sum(1 for r in day if r["state"] == "blocked")}
+
+    def stats(self, days=30):
+        """Per site over the last days: how many checks, how they ended, the median minutes to solve."""
+        rows = self._rows("SELECT site, state, added_ms, updated_ms FROM items WHERE added_ms>?",
+                          (now_ms() - days * 86400000,))
+        sites = {}
+        for r in rows:
+            s = sites.setdefault(r["site"], {"site": r["site"], "checks": 0, "solved": 0, "gave_up": 0,
+                                             "blocked": 0, "waiting": 0, "times": [], "last_ms": 0})
+            s["checks"] += 1
+            s["last_ms"] = max(s["last_ms"], r["added_ms"])
+            if r["state"] == "solved":
+                s["solved"] += 1
+                s["times"].append(r["updated_ms"] - r["added_ms"])
+            elif r["state"] == "blocked":
+                s["blocked"] += 1
+            elif r["state"] in OPEN:
+                s["waiting"] += 1
+            else:
+                s["gave_up"] += 1
+        out = []
+        for s in sorted(sites.values(), key=lambda s: (-s["checks"], -s["last_ms"]))[:40]:
+            times = sorted(s.pop("times"))
+            s["median_minutes"] = round(times[len(times) // 2] / 60000, 1) if times else None
+            s["last_at"] = iso(s.pop("last_ms"))
+            out.append(s)
+        return {"days": days, "sites": out}
+
     async def run(self):
         """Upkeep for as long as Nova runs (started by plugins/browser_control.py)."""
         self.db()
         if self.lost_at_start:
             self.tell_stalled(self.lost_at_start)
             self.lost_at_start = []
+        swept = time.monotonic()
         try:
             while True:
-                await asyncio.sleep(SWEEP_SECONDS)
+                await asyncio.sleep(TICK_SECONDS)
                 try:
-                    self.sweep()
+                    if time.monotonic() - swept >= SWEEP_SECONDS:
+                        swept = time.monotonic()
+                        self.sweep()
+                    self.flush_dms()
                 except Exception as e:
-                    print(f"[captcha] sweep failed: {e}")
+                    print(f"[captcha] upkeep failed: {e}")
         finally:
             for item_id in list(self._live):
                 self._finish(item_id, "lost", "Nova stopped")
@@ -486,7 +671,9 @@ def _view(row, desk):
     return {"id": row["id"], "site": row["site"], "job": row["job"], "doing": row["doing"], "url": row["url"],
             "kind": row["kind"], "state": row["state"], "tries": row["tries"], "note": row["note"],
             "added_at": iso(row["added_ms"]), "updated_at": iso(row["updated_ms"]),
-            "expires_at": iso(row["added_ms"] + EXPIRE_MS) if row["state"] in OPEN else None,
+            "expires_at": iso(deadline(row)) if row["state"] in OPEN else None,
+            "can_later": row["state"] in OPEN and (row.get("later_ms") or 0) < LATER_CAP_MS - EXPIRE_MS,
+            "can_retry": row["state"] in RETRYABLE and bool(row.get("retry")) and desk.retry_with is not None,
             "live": bool(live and not live.page.is_closed())}
 
 
@@ -534,14 +721,23 @@ def build_app(desk, verify=None):
         if not row:
             return j({"error": "That check is not in the queue."}, 404)
         what = request.path_params["what"]
-        if what not in ("done", "cancel"):
+        if what not in ("done", "cancel", "later", "retry"):
             return j({"error": "Nothing here."}, 404)
+        if what == "retry":
+            answer = await desk.retry(item_id)
+            return j(answer, 409 if "error" in answer else 200)
         if row["state"] not in OPEN:
             return j({"state": row["state"]})
         if what == "done":
             return j(await desk.done(item_id))
+        if what == "later":
+            answer = desk.later(item_id)
+            return j(answer, 409 if "error" in answer else 200)
         desk.cancel(item_id)
         return j({"state": "cancelled"})
+
+    async def stats(request):
+        return j(desk.stats())
 
     async def live_view(ws):
         try:
@@ -553,7 +749,7 @@ def build_app(desk, verify=None):
             # 4410: the check exists but is over (or its tab is gone); 4404: no such check.
             return await ws.close(4410 if desk.item(item_id) else 4404)
         await ws.accept()
-        await _stream(ws, live, WebSocketDisconnect)
+        await _stream(ws, live, WebSocketDisconnect, desk, item_id)
 
     async def health(request):
         return JSONResponse({"ok": True}, headers=headers)   # open to anyone: says nothing about the queue
@@ -568,7 +764,8 @@ def build_app(desk, verify=None):
 
     app = Starlette(exception_handlers={HTTPException: http_error, Exception: crashed}, routes=[
         Route("/healthz", health), Route("/", page), Route("/app.js", page), Route("/style.css", page),
-        Route("/api/items", listing), Route("/api/items/{id}/{what:str}", act, methods=["POST"]),
+        Route("/api/items", listing), Route("/api/stats", stats),
+        Route("/api/items/{id}/{what:str}", act, methods=["POST"]),
         WebSocketRoute("/api/items/{id}/live", live_view),
     ])
 
@@ -610,28 +807,92 @@ MOUSE = {"down": "mousePressed", "up": "mouseReleased", "move": "mouseMoved"}
 BUTTONS = {"left": 1, "right": 2, "middle": 4, "none": 0}
 
 
-async def _stream(ws, live, disconnect):
+# Picture steps for the live view: (JPEG quality, longest side). A slow link steps down, a quick one back up.
+LEVELS = [(70, 1600), (50, 1200), (35, 900)]
+SLOW_SECONDS, QUICK_SECONDS = 0.6, 0.2   # median frame round trip (sent -> shown by the page)
+ACK_WAIT_SECONDS = 2.0                   # longest a frame waits for the page to show the one before
+
+
+class Pacer:
+    """Frame pacing for one live view. A page that acks frames ({"t": "ack"} once shown) gets the
+    next one only after that, so a slow link never queues stale pictures; the round trips pick
+    the picture step. A page that never acks (an old copy of app.js) is sent frames unpaced."""
+
+    def __init__(self):
+        self.acks = False
+        self.shown = asyncio.Event()
+        self.shown.set()
+        self.sent_at = 0.0
+        self.trips = []
+        self.level = 0
+        self.changed = time.monotonic()
+
+    def sent(self):
+        self.shown.clear()
+        self.sent_at = time.monotonic()
+
+    def acked(self):
+        """The page showed the last frame. Returns a new level when the picture should change, else None."""
+        if self.shown.is_set():
+            return None
+        self.acks = True
+        self.shown.set()
+        self.trips = (self.trips + [time.monotonic() - self.sent_at])[-6:]
+        if len(self.trips) < 4:
+            return None
+        middle = sorted(self.trips)[len(self.trips) // 2]
+        if middle > SLOW_SECONDS and self.level < len(LEVELS) - 1:
+            return self._move(self.level + 1)
+        if middle < QUICK_SECONDS and self.level > 0 and time.monotonic() - self.changed > 10:
+            return self._move(self.level - 1)
+        return None
+
+    def _move(self, level):
+        self.level, self.trips, self.changed = level, [], time.monotonic()
+        return level
+
+    def params(self):
+        quality, side = LEVELS[self.level]
+        return {"format": "jpeg", "quality": quality, "maxWidth": side, "maxHeight": side, "everyNthFrame": 1}
+
+
+async def _stream(ws, live, disconnect, desk=None, item_id=None):
     """A live view of the paused tab: its frames out, the owner's mouse and keys in,
-    both through one CDP session on that very tab."""
+    both through one CDP session on that very tab. While it is open the desk also
+    looks for the check to be gone (Desk._watch_clear)."""
     page = live.page
     live.viewers += 1
-    if live.solver_task and not live.solver_task.done():
-        live.solver_task.cancel()
-    cdp, size, frames = None, {"w": 0, "h": 0}, asyncio.Queue(maxsize=2)
+    live.owner = True
+    if desk is not None and (live.auto_task is None or live.auto_task.done()):
+        live.auto_task = asyncio.create_task(desk._watch_clear(item_id, live))
+    cdp, size, frames, pacer = None, {"w": 0, "h": 0}, asyncio.Queue(maxsize=1), Pacer()
 
     def on_frame(params):
-        if frames.full():
+        if frames.full():   # only the newest picture is worth sending; the older one is acked unsent
             try:
-                frames.get_nowait()
-            except asyncio.QueueEmpty:
+                old = frames.get_nowait()
+                asyncio.ensure_future(cdp.send("Page.screencastFrameAck", {"sessionId": old["sessionId"]}))
+            except Exception:
                 pass
         frames.put_nowait(params)
 
     async def pump():
         while True:
             params = await frames.get()
+            if pacer.acks:
+                try:
+                    await asyncio.wait_for(pacer.shown.wait(), ACK_WAIT_SECONDS)
+                except asyncio.TimeoutError:
+                    pass
+                if not frames.empty():   # a newer picture came while waiting
+                    try:
+                        await cdp.send("Page.screencastFrameAck", {"sessionId": params["sessionId"]})
+                    except Exception:
+                        return
+                    continue
             meta = params.get("metadata") or {}
             size["w"], size["h"] = meta.get("deviceWidth") or size["w"], meta.get("deviceHeight") or size["h"]
+            pacer.sent()
             await ws.send_text(json.dumps({"t": "frame", "data": params["data"], "w": size["w"], "h": size["h"],
                                            "url": page.url}))
             try:
@@ -659,8 +920,7 @@ async def _stream(ws, live, disconnect):
         cdp.on("Page.screencastFrame", on_frame)
         viewport = page.viewport_size or {}
         size["w"], size["h"] = viewport.get("width", 0), viewport.get("height", 0)
-        await cdp.send("Page.startScreencast", {"format": "jpeg", "quality": 70, "maxWidth": 1600,
-                                                "maxHeight": 1600, "everyNthFrame": 1})
+        await cdp.send("Page.startScreencast", pacer.params())
         sender = asyncio.create_task(pump())
         while True:
             try:
@@ -671,6 +931,14 @@ async def _stream(ws, live, disconnect):
                 continue
             if page.is_closed() or live.future.done():
                 break
+            if isinstance(message, dict) and message.get("t") == "ack":
+                if pacer.acked() is not None:   # a new picture step: the screencast starts again with it
+                    try:
+                        await cdp.send("Page.stopScreencast")
+                        await cdp.send("Page.startScreencast", pacer.params())
+                    except Exception:
+                        pass
+                continue
             try:
                 await _input(cdp, message, size)
             except Exception:
@@ -682,6 +950,10 @@ async def _stream(ws, live, disconnect):
         for task in (sender, watcher):
             if task:
                 task.cancel()
+        if live.viewers <= 0 and live.auto_task and not live.auto_task.done() \
+                and live.auto_task is not asyncio.current_task():
+            live.auto_task.cancel()   # nobody watching: Done is his again
+            live.auto_task = None
         if cdp is not None:
             try:
                 await cdp.send("Page.stopScreencast")

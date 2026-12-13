@@ -103,7 +103,8 @@ class Page(unittest.IsolatedAsyncioTestCase):
         item = self.queue()
         await self.open_live()
         self.desk.cancel(item)
-        await self.view.wait_for_selector("#flash:has-text('This check just ended.')", timeout=10000)
+        # The outcome replaces "This check just ended." once the queue says how it ended.
+        await self.view.wait_for_selector("#flash:has-text('Cancelled. The job stops there.')", timeout=10000)
         self.assertFalse(await self.view.is_visible("#live"))
 
     async def test_a_link_to_a_finished_check_says_so(self):
@@ -121,6 +122,43 @@ class Page(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(await self.view.is_enabled("#done"))   # he can try again
         await self.shot("5-nova-away")
         self.up = True
+
+
+    async def test_later_retry_and_by_site(self):
+        item = self.queue()
+        await self.view.goto(f"http://127.0.0.1:{self.port}/")
+        await self.view.click("#open button:has-text('Later')")
+        await self.view.wait_for_selector("#flash:has-text('Put off: expires in')")
+        self.assertGreater(self.desk.item(item)["later_ms"], 0)
+        asked = []
+
+        async def again(row):
+            asked.append(row["id"])
+            return {"state": "open", "tab": "9", "item": None}
+
+        self.desk.retry_with = again
+        self.desk.cancel(item)
+        # The job page here is set_content (no address); a real job leaves the page's address.
+        self.desk._run("UPDATE items SET retry=? WHERE id=?", ('{"url": "https://shop.example.test/fares"}', item))
+        await self.view.reload()
+        await self.view.click("#recent button:has-text('Retry')")
+        await self.view.wait_for_selector("#flash:has-text('Opened again in tab 9')")
+        self.assertEqual(asked, [item])
+        await self.view.click("#by-site summary")
+        await self.view.wait_for_selector("#sites td:has-text('(no site)')")
+        await self.shot("6-by-site")
+
+    async def test_the_view_closes_by_itself_once_the_check_is_gone(self):
+        kept = captcha.AUTO_SECONDS
+        captcha.AUTO_SECONDS = 0.3
+        try:
+            item = self.queue()
+            await self.open_live()
+            await self.job.set_content(CLEAR)
+            await self.view.wait_for_selector("#flash:has-text('Passed. The job carries on.')", timeout=20000)
+            self.assertEqual(self.desk.item(item)["state"], "solved")
+        finally:
+            captcha.AUTO_SECONDS = kept
 
 
 if __name__ == "__main__":

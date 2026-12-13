@@ -27,7 +27,8 @@ button:disabled { opacity: .5; cursor: default; }
 .url { font-size: 12px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .note { margin: 8px 14px 0; padding: 8px 10px; background: #2a2212; border: 1px solid #4a3a18; }
 #stage { padding: 10px 14px; display: flex; justify-content: center; }
-#screen { max-width: 100%; max-height: calc(100vh - 240px); border: 1px solid var(--line); background: #000;
+#screen { max-width: 100%; max-height: calc(100vh - 240px); max-height: calc(100dvh - 240px);
+  border: 1px solid var(--line); background: #000;
   cursor: default; touch-action: none; user-select: none; outline: none; min-height: 200px; min-width: 300px; }
 #screen:focus { border-color: #3d5a80; }
 #typebar { display: flex; gap: 6px; padding: 0 14px 12px; }
@@ -38,10 +39,22 @@ button:disabled { opacity: .5; cursor: default; }
 .note button.inline { margin-left: 10px; padding: 2px 10px; }
 #flash { margin: 8px 14px 0; }
 .acts .muted { font-size: 12px; }
+@media (pointer: coarse) { .hint .fine { display: none; } }
+@media not (pointer: coarse) { .hint .coarse { display: none; } }
 @media (max-width: 640px) {
-  #live header { flex-wrap: wrap; }
+  #live header { flex-wrap: wrap; position: sticky; top: 0; z-index: 2; background: var(--bg); }
+  #typebar { position: sticky; bottom: 0; background: var(--bg); padding-top: 8px; }
+  #typebar button, #live header button { padding: 8px 12px; }
   #live header .what { order: 3; flex-basis: 100%; }
   #stage { padding: 8px; }
 }
 .row > div:not(.acts) { grid-column: 1; }
 #flash.good { background: #12241a; border-color: #1f4a30; }
+#by-site { margin: 18px 14px; }
+#by-site summary { color: var(--muted); font-size: 12px; font-weight: 600; text-transform: uppercase;
+  letter-spacing: .04em; cursor: pointer; }
+#sites { overflow-x: auto; margin-top: 6px; }
+#sites table { border-collapse: collapse; width: 100%; font-size: 12px; }
+#sites th, #sites td { text-align: right; padding: 4px 8px; border-bottom: 1px solid var(--line); white-space: nowrap; }
+#sites th:first-child, #sites td:first-child { text-align: left; }
+#sites th { color: var(--muted); font-weight: 600; }

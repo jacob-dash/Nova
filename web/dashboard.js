@@ -87,6 +87,14 @@ function repairLine(app) {
   return null;
 }
 
+// Nova's tile: human checks waiting in her browser (app/captcha.py summary), when there are any.
+function checksLine(app) {
+  const c = (app.data || {}).captcha;
+  if (state.failed || !c || !c.waiting) return '';
+  const oldest = num(c.oldest_minutes) ? `, oldest ${c.oldest_minutes} min` : '';
+  return `Human checks: ${c.waiting} waiting${oldest}`;
+}
+
 function renderTiles(apps, series) {
   $('app-cards').style.setProperty('--n', String(Math.min(APPS.length, 6)));
   const auto = state.data.repair;
@@ -103,6 +111,7 @@ function renderTiles(apps, series) {
         el('span', {class: 'uptime'}, el('b', {text: pct(uptime(series[id]))}), el('small', {text: ' uptime 24h'}))),
       status === 'degraded' && app.detail ? el('div', {class: 'detail', text: app.detail, title: app.detail}) : null,
       fix ? el('div', {class: `repair ${fix[1]}`, text: fix[0], title: fix[2] || fix[0]}) : null,
+      checksLine(app) ? el('div', {class: 'repair held', text: checksLine(app)}) : null,
       el('div', {class: 'stats'}, ...stats(app).map(([v, l]) => el('div', {class: 'stat'}, el('b', {text: String(v), title: String(v)}), el('span', {text: l})))));
   }));
 }

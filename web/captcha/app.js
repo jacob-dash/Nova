@@ -60,6 +60,26 @@ async function api(path, method = 'GET') {
   return { ok: true, status: r.status, data };
 }
 
+async function later(item) {
+  const say = current ? note : flash;
+  const res = await api(`/api/items/${item.id}/later`, 'POST');
+  if (!res.ok) return say(res.error);
+  say(`Put off: ${left(res.data.expires_at)}.`);
+  if (!current) refresh();
+}
+
+async function retry(item, button) {
+  button.disabled = true;
+  flash('Opening the page again...');
+  const res = await api(`/api/items/${item.id}/retry`, 'POST');
+  if (!res.ok) { flash(res.error); return refresh(); }
+  const d = res.data;
+  flash(d.state === 'waiting' ? `Opened again in tab ${d.tab}, and it shows a check again (below).`
+    : d.state === 'blocked' ? 'Opened again, but the site refused the browser. Nothing else is tried.'
+    : `Opened again in tab ${d.tab}. Nova was told to carry on there.`);
+  refresh();
+}
+
 function row(item, open) {
   const r = el('div', 'row');
   const top = el('div');
@@ -78,17 +98,54 @@ function row(item, open) {
     } else {
       acts.append(el('span', 'muted', 'Tab gone'));
     }
+    if (item.can_later) {
+      const put = el('button', 'quiet', 'Later');
+      put.title = 'Put off the expiry by 30 minutes';
+      put.onclick = () => later(item);
+      acts.append(put);
+    }
+    r.append(acts);
+  } else if (item.can_retry) {
+    const acts = el('div', 'acts');
+    const again = el('button', 'quiet', 'Retry');
+    again.title = 'Open this job\'s page again in Nova\'s browser and tell her to carry on';
+    again.onclick = () => retry(item, again);
+    acts.append(again);
     r.append(acts);
   }
   return r;
 }
 
+let statsAt = 0;
+async function loadStats(force = false) {
+  if (!$('by-site').open || (!force && Date.now() - statsAt < 30000)) return;
+  statsAt = Date.now();
+  const res = await api('/api/stats');
+  if (!res.ok) return $('sites').replaceChildren(el('div', 'empty', res.error));
+  const sites = res.data.sites;
+  if (!sites.length) return $('sites').replaceChildren(el('div', 'empty', 'No checks in that time.'));
+  const table = el('table');
+  const head = el('tr');
+  for (const h of ['Site', 'Checks', 'Solved', 'Gave up', 'Blocked', 'Median to solve', 'Last']) head.append(el('th', '', h));
+  table.append(head);
+  for (const s of sites) {
+    const tr = el('tr');
+    tr.append(el('td', '', s.site), el('td', '', String(s.checks)), el('td', '', String(s.solved)),
+      el('td', '', String(s.gave_up)), el('td', '', String(s.blocked)),
+      el('td', '', s.median_minutes === null ? '-' : `${s.median_minutes} min`), el('td', '', ago(s.last_at)));
+    table.append(tr);
+  }
+  $('sites').replaceChildren(table);
+}
+$('by-site').addEventListener('toggle', () => loadStats(true));
+
 async function refresh() {
   const res = await api('/api/items');
-  if (!res.ok) { if (current) note(res.error); else flash(res.error); return; }
+  if (!res.ok) { if (current) note(res.error); else flash(res.error); return null; }
   const data = res.data;
   document.title = data.open.length ? `(${data.open.length}) Human checks` : 'Human checks';
-  if (current) return watchCurrent(data);
+  if (current) { watchCurrent(data); return data; }
+  loadStats();
   $('open').replaceChildren(...(data.open.length ? data.open.map(i => row(i, true)) : [el('div', 'empty', 'Nothing waiting.')]));
   $('recent').replaceChildren(...(data.recent.length ? data.recent.map(i => row(i, false)) : [el('div', 'empty', 'None yet.')]));
   $('count').textContent = data.open.length ? `${data.open.length} waiting` : '';
@@ -99,6 +156,7 @@ async function refresh() {
     if (item && item.live) openLive(item);
     else if (!item) flash('That check is no longer waiting.');
   }
+  return data;
 }
 
 // While a tab is open live: follow its state, so an expiry or an outcome shows here too.
@@ -123,6 +181,7 @@ function openLive(item) {
   badge(item.state);
   note(item.note && item.tries ? item.note : '');
   $('done').disabled = false; $('cancel').disabled = false;
+  $('later').hidden = !item.can_later;
   connect();
 }
 
@@ -146,7 +205,7 @@ function connect() {
   socket.onclose = ev => {
     if (!current || current.id !== item.id) return;
     socket = null;
-    if (ev.code === 4410) return closeLive('This check just ended.');
+    if (ev.code === 4410) return closeLive('This check just ended.', item.id);
     if (ev.code === 4404) return closeLive('That check is gone.');
     if (ev.code === 4403 || (!gotFrame && ev.code === 1006)) {
       // Refused at the door: usually a sign-in that ran out. A page load goes through sign-in again.
@@ -159,7 +218,8 @@ function connect() {
   };
 }
 
-async function closeLive(message) {
+// ended: the id of a check that ended under the view; its outcome replaces the message once known.
+async function closeLive(message, ended) {
   const was = current;
   current = null;
   if (socket) { socket.onclose = null; socket.close(); socket = null; }
@@ -167,10 +227,19 @@ async function closeLive(message) {
   $('live').hidden = true; $('queue').hidden = false;
   note('');
   flash(message || '');
-  if (was) await refresh();
+  if (!was) return;
+  const data = await refresh();
+  const done = ended && data && data.recent.find(i => i.id === ended);
+  if (done && OUTCOME[done.state]) flash(OUTCOME[done.state]);
 }
 
 function send(m) { if (socket && socket.readyState === 1) socket.send(JSON.stringify(m)); }
+// Each shown frame is acked, so the desk sends the next only then and can lower the picture on a slow link.
+$('screen').addEventListener('load', () => { if ($('screen').src) send({ t: 'ack' }); });
+function tap(key, code, kc) {
+  send({ t: 'k', e: 'down', key, code, kc, mod: 0 });
+  send({ t: 'k', e: 'up', key, code, kc, mod: 0 });
+}
 function mods(e) { return (e.altKey ? 1 : 0) | (e.ctrlKey ? 2 : 0) | (e.metaKey ? 4 : 0) | (e.shiftKey ? 8 : 0); }
 // Only where on the picture, as a fraction: the tab never learns this screen's size.
 function at(e) {
@@ -229,6 +298,9 @@ $('enter').onclick = () => {
   send({ t: 'k', e: 'down', key: 'Enter', code: 'Enter', kc: 13, text: '\r', mod: 0 });
   send({ t: 'k', e: 'up', key: 'Enter', code: 'Enter', kc: 13, mod: 0 });
 };
+$('backspace').onclick = () => tap('Backspace', 'Backspace', 8);
+$('tabkey').onclick = () => tap('Tab', 'Tab', 9);
+$('later').onclick = () => { if (current) later(current); };
 $('reconnect').onclick = connect;
 $('back').onclick = () => closeLive();
 $('cancel').onclick = async () => {

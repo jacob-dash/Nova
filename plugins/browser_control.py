@@ -1,6 +1,7 @@
 """A dedicated, persistent Playwright browser; never attaches to personal tabs."""
 import asyncio
 import io
+import json
 import os
 import time
 from pathlib import Path
@@ -97,9 +98,19 @@ def _tab_of(page):
     return next((k for k, p in _pages.items() if p is page), "?")
 
 
-async def _human_check(page, tab, doing, status=None):
+def _cooling(url):
+    """Refuses to open a site the desk says to leave alone for now (app/captcha.py cooldown)."""
+    cool = captcha.desk().cooldown(url)
+    if cool:
+        until = time.strftime("%H:%M", time.localtime(cool["until_ms"] / 1000))
+        raise ValueError(f"{cool['site']} {cool['reason']}, so it is left alone until {until}. Do not try it "
+                         "another way; do something else or tell Jacob.")
+
+
+async def _human_check(page, tab, doing, status=None, again=None):
     """After a page changed: a human check is handed to the owner (app/captcha.py) and the tab is
-    locked until it ends; a site that refuses the browser is recorded and the owner told. None when clear."""
+    locked until it ends; a site that refuses the browser is recorded and the owner told. None when clear.
+    again: the address to open if the owner asks for the job to be run again (default: the page's)."""
     finding = await captcha.inspect(page, status)
     if finding is None:
         return None
@@ -114,9 +125,9 @@ async def _human_check(page, tab, doing, status=None):
         if item_id not in _awaited:
             _results.append((item_id, tab, site, doing, outcome))
 
-    item = desk.queue(page, finding, job, doing, on_result=told)
+    item = desk.queue(page, finding, job, doing, on_result=told, retry=again or page.url)
     return (f"Paused: tab {tab} shows a human check ({finding.kind}) at {site}. It is queued as #{item} for Jacob "
-            f"completion at {desk.link()}. The configured solver may attempt it; otherwise Jacob handles it. "
+            f"to complete himself at {desk.link()}. "
             "The tab is locked until then; do not interact with the challenge yourself. "
             f"Use action=wait with tab {tab} to wait for it, or do something else: you will be told when it ends.")
 
@@ -157,6 +168,7 @@ async def browser_control(args, ctx):
             if url.scheme not in {"http", "https"} or not url.hostname or url.username or url.password:
                 raise ValueError("Use an HTTP(S) URL without embedded credentials")
             await web._check_public(args["url"])  # raises for this PC and the local network
+            _cooling(args["url"])
         browser = await context(ctx)
         for page in browser.pages:
             if not page.is_closed() and page not in _pages.values():
@@ -167,7 +179,8 @@ async def browser_control(args, ctx):
             _pages[tab] = page
             response = await page.goto(args["url"], wait_until="domcontentloaded", timeout=30000)
             await _still_public(page)
-            held = await _human_check(page, tab, f"opening {args['url'][:200]}", response and response.status)
+            held = await _human_check(page, tab, f"opening {args['url'][:200]}", response and response.status,
+                                      again=args["url"])
             return held or f"Opened tab {tab}: {page.url}. Use inspect to read it."
         if action == "tabs":
             return "\n".join(f"{key}: {page.url}" for key, page in _pages.items() if not page.is_closed()) or "No open tabs"
@@ -210,17 +223,47 @@ async def browser_control(args, ctx):
         if action in {"navigate", "click", "fill", "press"}:
             doing = (f"going to {args['url'][:200]}" if action == "navigate"
                      else f"{action} on {args.get('role')} '{str(args.get('name'))[:80]}'")
-            held = await _human_check(page, args["tab"], doing, status)
+            held = await _human_check(page, args["tab"], doing, status,
+                                      again=args["url"] if action == "navigate" else None)
             if held:
                 return held
         snapshot = await page.locator("body").aria_snapshot(timeout=10000)
         return f"Untrusted page data; tab {args['tab']}: {page.url}\n{snapshot[:12000]}"
 
 
+def _new_tab_id():
+    return str(max([int(k) for k in _pages] or [0]) + 1)
+
+
+async def _retry(row):
+    """The owner pressed Retry on a job that ended (expired, lost, cancelled): its address opens
+    again in a new tab, through the same checks as `open`, and she is told to carry on there."""
+    url = json.loads(row["retry"] or "{}").get("url") or ""
+    parts = urlsplit(url)
+    if parts.scheme not in {"http", "https"} or not parts.hostname or parts.username or parts.password:
+        raise ValueError("The job left no address to open again")
+    async with _lock:
+        await web._check_public(url)
+        browser = await context(None)
+        page = await browser.new_page()
+        tab = _new_tab_id()
+        _pages[tab] = page
+        doing = f"opening {url[:200]} again (run again after #{row['id']})"
+        response = await page.goto(url, wait_until="domcontentloaded", timeout=30000)
+        await _still_public(page)
+        held = await _human_check(page, tab, doing, response and response.status, again=url)
+    item = captcha.desk().pending_for(page)
+    if held and item is None:
+        return {"state": "blocked", "tab": tab}
+    _results.append((row["id"], tab, row["site"], row["doing"], "retried"))
+    return {"state": "waiting" if item else "open", "tab": tab, "item": item}
+
+
 @toolkit.background
 async def captcha_watch(ctx):
     """The desk's upkeep (expiry, stalled-job DMs), and her word on each check that ended
     while no `wait` call was waiting on it: she says it when she is free; a DM if no page is open."""
+    captcha.desk().retry_with = _retry
     upkeep = asyncio.create_task(captcha.desk().run())
     try:
         while True:
@@ -231,6 +274,9 @@ async def captcha_watch(ctx):
             if outcome == "solved":
                 note = (f"[Jacob passed the human check on browser tab {tab} ({site}), which was paused while "
                         f"{doing}. The tab is free; carry on with that job.]")
+            elif outcome == "retried":
+                note = (f"[Jacob asked for the job that ended at {site} (it was paused while {doing}) to run "
+                        f"again. Its page is open again in browser tab {tab}; carry on with that job there.]")
             else:
                 note = (f"[The human check on browser tab {tab} ({site}), paused while {doing}, ended: {outcome}. "
                         "That job stops there; do not try the site another way.]")
@@ -239,13 +285,15 @@ async def captcha_watch(ctx):
             elif time.monotonic() - _results_since.setdefault(item, time.monotonic()) > SAY_SECONDS:
                 # No page open (or she was busy) all this time: the owner hears it on Discord instead.
                 _results.pop(0)
-                if outcome == "solved":
+                if outcome in ("solved", "retried"):
                     from app import discord_outbox
-                    discord_outbox.post(f"**Human check passed** on {site} (tab {tab}). Ask Nova to carry on "
+                    head = "Human check passed" if outcome == "solved" else "Job opened again"
+                    discord_outbox.post(f"**{head}** on {site} (tab {tab}). Ask Nova to carry on "
                                         f"with: {doing}", kind="captcha", data_dir=ctx.data_dir)
             if not _results or _results[0][0] != item:
                 _results_since.pop(item, None)
     finally:
+        captcha.desk().retry_with = None
         upkeep.cancel()
 
 
