@@ -50,6 +50,7 @@ pub struct ChannelInfo {
 pub enum Event {
     Ready,
     Message(Value),
+    Reaction(Value), // somebody put a reaction under a post
     CallCreate(String),
     CallDelete(String),
 }
@@ -257,6 +258,21 @@ impl Account {
         self.api(reqwest::Method::POST, &format!("/channels/{channel}/messages"), Some(&data), false).await.map(|_| ())
     }
 
+    /// One message, and the id Discord gave it (a poll: its reactions go under it).
+    pub async fn send_for_id(&self, channel: &str, content: &str) -> Result<String> {
+        let made = self.api(reqwest::Method::POST, &format!("/channels/{channel}/messages"), Some(&Self::message(content, true)), false).await?;
+        match id_of(&made["id"]) {
+            id if id.is_empty() => Err(anyhow!("Discord gave the post no id")),
+            id => Ok(id),
+        }
+    }
+
+    /// Put this account's own reaction under a post. Doing it twice changes nothing.
+    pub async fn react(&self, channel: &str, message: &str, emoji: &str) -> Result<()> {
+        let named: String = emoji.bytes().map(|b| format!("%{b:02X}")).collect();
+        self.api(reqwest::Method::PUT, &format!("/channels/{channel}/messages/{message}/reactions/{named}/@me"), None, false).await.map(|_| ())
+    }
+
     pub async fn typing(&self, channel: &str) {
         let _ = self.api(reqwest::Method::POST, &format!("/channels/{channel}/typing"), None, false).await;
     }
@@ -372,7 +388,7 @@ pub async fn run_gateway(account: Rc<Account>, intents: Option<u64>, status: Str
                     match head.op {
                         0 => {
                             let kind = head.t.unwrap_or("");
-                            if !matches!(kind, "READY" | "RESUMED" | "MESSAGE_CREATE" | "CALL_CREATE" | "CALL_DELETE" | "CHANNEL_CREATE") { continue; }
+                            if !matches!(kind, "READY" | "RESUMED" | "MESSAGE_CREATE" | "MESSAGE_REACTION_ADD" | "CALL_CREATE" | "CALL_DELETE" | "CHANNEL_CREATE") { continue; }
                             let Ok(mut whole) = serde_json::from_str::<Value>(text) else { continue };
                             let d = whole["d"].take();
                             match kind {
@@ -400,6 +416,7 @@ pub async fn run_gateway(account: Rc<Account>, intents: Option<u64>, status: Str
                                 "RESUMED" => { fails = 0; account.ready.set(true); }
                                 "CHANNEL_CREATE" => { account.channels.borrow_mut().insert(id_of(&d["id"]), channel_info(&d)); }
                                 "MESSAGE_CREATE" => { let _ = events.send((account.clone(), Event::Message(d))); }
+                                "MESSAGE_REACTION_ADD" => { let _ = events.send((account.clone(), Event::Reaction(d))); }
                                 "CALL_CREATE" => { let _ = events.send((account.clone(), Event::CallCreate(id_of(&d["channel_id"])))); }
                                 _ => { let _ = events.send((account.clone(), Event::CallDelete(id_of(&d["channel_id"])))); }
                             }
