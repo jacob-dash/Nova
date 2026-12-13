@@ -77,6 +77,7 @@ class SortedTest(unittest.TestCase):
         self.assertEqual(taint.refusal("usage_watch", {"enabled": False}), taint.HELD)
         self.assertEqual(taint.refusal("newsmap_notes", {"action": "add", "title": "x"}), taint.HELD)
         self.assertIsNone(taint.refusal("newsmap_notes", {"action": "list"}))
+        self.assertIsNone(taint.refusal("newsmap_notes", {"action": "board"}))
 
     def test_other_peoples_files_and_fetches_are_outside_text(self):
         outside = [

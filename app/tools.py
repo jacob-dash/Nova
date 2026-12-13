@@ -246,16 +246,16 @@ TOOLS = [
     ),
     _fn(
         "newsmap_notes",
-        "Read or add to the user's notes in NewsMap, live, with nothing restarted. "
-        "action 'list' returns every note's title and first words, or with a query "
-        "the full text of the notes that mention it. action 'add' saves a new note "
-        "from a title and a body. This is the only right way to add a note: never "
-        "edit NewsMap's files for it and never hand it to a coding agent.",
+        "Read or add to the user's notes in NewsMap, live. action 'list' returns "
+        "every note's title and first words, or with a query the full text of the "
+        "notes that mention it. 'board' reads the work board's cards (column, due, "
+        "details), read-only. 'add' saves a new note from a title and a body. Never "
+        "edit NewsMap's files for a note or hand one to a coding agent.",
         {
-            "action": ("string", "'list' to read notes, 'add' to save a new one"),
+            "action": ("string", "'list' or 'board' to read, 'add' to save a note"),
             "title": ("string", "For add: the note's title, one short line"),
             "body": ("string", "For add: the note's text, in the user's own words"),
-            "query": ("string", "For list, optional: words to find, to read the matching notes in full"),
+            "query": ("string", "For list/board, optional: words (or a board column) to read in full"),
         },
         ["action"],
     ),
