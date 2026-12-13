@@ -5,7 +5,7 @@ is added."""
 import time
 from datetime import datetime
 from pathlib import Path
-from urllib.parse import urlsplit
+from urllib.parse import quote, urlsplit
 
 import httpx
 
@@ -508,7 +508,8 @@ def _note_head(note: dict) -> str:
     return f"{_note_title(note)} (edited {_ago(note.get('updatedAt'))}{pinned})"
 
 
-async def notes(cfg: dict, action: str = "list", title: str = "", body: str = "", query: str = "") -> str:
+async def notes(cfg: dict, action: str = "list", title: str = "", body: str = "", query: str = "",
+                column: str = "", due: str = "") -> str:
     """The user's notes in NewsMap, through the running server, so its own
     copy and the file on disk stay in step. Never edit data/notes.json."""
     action = str(action or "list").strip().lower()
@@ -520,8 +521,10 @@ async def notes(cfg: dict, action: str = "list", title: str = "", body: str = ""
         return f"Saved the note '{_note_title(note)}' in NewsMap ({len(note.get('body') or '')} characters of text)."
     if action == "board":
         return await board(cfg, query)
+    if action in ("move", "edit"):
+        return await board_change(cfg, action, query, column=column, title=title, body=body, due=due)
     if action != "list":
-        return f"Unknown action '{action}'. Use 'list', 'board' or 'add'."
+        return f"Unknown action '{action}'. Use 'list', 'board', 'add', 'move' or 'edit'."
 
     found = (await _request(cfg, "GET", "/api/notes", private=True, what="notes"))["notes"]
     if not found:
@@ -548,10 +551,12 @@ async def notes(cfg: dict, action: str = "list", title: str = "", body: str = ""
     return _fit(f"Notes mentioning '{query}':", blocks, len(hits))
 
 
-# ---- Work board (read only) ----
+# ---- Work board ----
 # NewsMap keeps the board sealed with the notes key, which never leaves its
 # process: GET /api/board opens it there and answers Nova's notes key from this
-# PC only. Nova only reads it here; she never edits, moves or deletes a card.
+# PC only. Nova reads it (board), and moves a card or changes its title, details
+# or due date (board_change, POST /api/board/tasks/<id>/edit). She never deletes
+# a card or reorders one: NewsMap's key route takes only those four fields.
 BOARD_ORDER = ("todo", "inprogress", "backlog", "done")   # what is on hand first
 
 
@@ -607,3 +612,76 @@ async def board(cfg: dict, query: str = "") -> str:
             text = text[:room] + f"\n(cut here: the card is {len(text)} characters long)"
         blocks.append(f"## {_card_head(c, columns)}\n{text}")
     return _fit(f"Board cards {label}:", blocks, len(hits))
+
+
+def _find_card(cards: list, which: str) -> tuple[dict | None, list]:
+    """The one card 'which' names: its id, its exact title, or words all in its
+    title. Returns (card, []) or (None, the candidates) when it is not one card."""
+    which = " ".join(str(which or "").split())
+    if not which:
+        return None, []
+    for test in (lambda c: c.get("id") == which,
+                 lambda c: " ".join(str(c.get("title") or "").split()).lower() == which.lower()):
+        hits = [c for c in cards if test(c)]
+        if len(hits) == 1:
+            return hits[0], []
+    terms = which.lower().split()
+    hits = [c for c in cards if all(t in str(c.get("title") or "").lower() for t in terms)]
+    return (hits[0], []) if len(hits) == 1 else (None, hits)
+
+
+async def board_change(cfg: dict, action: str, which: str, column: str = "", title: str = "",
+                       body: str = "", due: str = "") -> str:
+    """Move one work-board card to another column (action 'move'), or change its
+    title, details or due date ('edit'). The card is named by 'which'. Nothing is
+    sent unless exactly one card matches. There is no delete."""
+    found = await _request(cfg, "GET", "/api/board", private=True, what="work board") or {}
+    columns = {c.get("id"): c.get("name") or c.get("id") for c in found.get("columns") or [] if c.get("id")}
+    cards = [c for c in found.get("tasks") or [] if isinstance(c, dict)]
+    if not str(which or "").strip():
+        return f"Say which card to {action}: its title (or words from it) in query. Nothing was changed."
+    card, others = _find_card(cards, which)
+    if not card:
+        if not others:
+            return f"No card on the work board matches '{which}'. Nothing was changed."
+        lines = [f"- {_card_head(c, columns)} (id {c.get('id')})" for c in others[:15]]
+        return _fit(f"{len(others)} cards match '{which}', so nothing was changed. Call again with the exact "
+                    "title or the id:", lines, len(others))
+    name = _card_head(card, columns)
+
+    if action == "move":
+        target = _board_column(column, columns)
+        if not target:
+            return (f"Which column? Use one of: {', '.join(columns.values())}. "
+                    f"'{name}' was not moved.")
+        if card.get("column") == target:
+            return f"'{name}' is already in {columns[target]}. Nothing was changed."
+        change = {"column": target}
+    else:
+        change = {}
+        if str(title or "").strip():
+            change["title"] = str(title).strip()
+        if str(body or "").strip():
+            change["body"] = str(body).strip()
+        due = str(due or "").strip()
+        if due:
+            change["due"] = "" if due.lower() in ("none", "clear", "no", "remove", "-") else due
+        if not change:
+            return (f"Nothing to change on '{name}': give a new title, body (the details) or due "
+                    "(YYYY-MM-DD, or 'none' to clear it).")
+        if column and _board_column(column, columns):
+            change["column"] = _board_column(column, columns)
+
+    done = await _request(cfg, "POST", f"/api/board/tasks/{quote(str(card.get('id')), safe='')}/edit",
+                          body=change, private=True, what="work board") or {}
+    what = []
+    if "column" in change:
+        what.append(f"moved from {columns.get(card.get('column'), card.get('column'))} to "
+                    f"{columns.get(done.get('column'), done.get('column'))}")
+    if "title" in change:
+        what.append(f"renamed to '{' '.join(str(done.get('title') or '').split())}'")
+    if "body" in change:
+        what.append(f"details replaced ({len(done.get('body') or '')} characters)")
+    if "due" in change:
+        what.append(f"due {done['due']}" if done.get("due") else "due date cleared")
+    return f"Work board card '{' '.join(str(card.get('title') or '').split())}': {'; '.join(what)}."
