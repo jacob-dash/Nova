@@ -40,6 +40,17 @@ counts as both (fail closed), so a new plugin is guarded before anyone thinks ab
 File tools and PowerShell count as outside text when they read a folder that holds other
 people's files (Downloads, Temp, attachments, package caches) or fetch from the internet.
 
+Leeway (LEEWAY below; "outside_leeway": false in config.json takes it away). Two cases are not
+held or asked about, because holding them only made the owner say everything twice:
+- text from the owner's own apps does not hold the tools that belong with it (FOLLOWS): a list of
+  his T3 threads or his own notes and board do not stop a message to T3, a board listing does not
+  stop a board edit, the thread tracker's list does not stop tracking a thread from it;
+- what the owner asked for in his own words this turn (ASKED): "send that to T3 on Opus" after a
+  page was read still starts the thread. Only a short list of tools can be asked for this way;
+  commands, files, the screen, memories, skills, schedules and publishing never can.
+Reading on inside a repository the owner linked on a code host (CODE_HOSTS) is allowed too: the
+people who write a page there never see which other pages of it are fetched.
+
 What a tool says back about its own arguments is not outside text: before a
 result is added to what the turn has seen, the call's own argument values are
 taken out of it (own_words_removed), so a tool that echoes a URL or a search
@@ -227,6 +238,79 @@ CAUTION_OUT = ("it would send '{value}' to an address that is in neither your me
                "she has read in this conversation")
 
 
+# ---- leeway: what outside text does not hold back ------------------------------------------
+# An acting tool -> the sources whose text does not hold it. All of the outside text in view must
+# come from these for the call to go ahead. Agents' reports (t3_show, t3_team_status) are not here:
+# a report can quote a page the agent read, so steering agents after one still takes the owner's word.
+_T3_LISTS = {"t3_projects", "t3_threads"}          # thread titles and states, written by his own agents
+_OWN_NOTES = {"newsmap_notes"}                      # his notes and work board
+FOLLOWS = {
+    "t3_start": _T3_LISTS | _OWN_NOTES, "t3_send": _T3_LISTS | _OWN_NOTES,
+    "t3_stop": _T3_LISTS, "t3_archive": _T3_LISTS, "t3_create_project": _T3_LISTS | _OWN_NOTES,
+    "newsmap_notes": _T3_LISTS | _OWN_NOTES,
+    "thread_track": {"thread_tracker"},             # relays a thread from the list just read; never untrack
+    "newsmap_anime_add": {"anime_season", "newsmap_anime_list"},   # only ever puts a show on his list
+}
+
+_DISPATCH = (r"(?:send|resend|sent|start|make|create|open|launch|kick|spin|put|hand|pass|give|tell|ask|have|let|use|"
+             r"queue|assign|follow[- ]?up|forward|via|through|fix|implement|build|add|polish|audit|review|run)")
+_T3 = r"(?:t3|threads?|agents?|jobs?|codex|claude code|opus|mythos|fable|astra|gpt[- ]?\d[\w.]*)"
+_NEAR = r"[^.?!\n]{0,80}"
+_ASK_T3 = re.compile(rf"\b{_DISPATCH}\b{_NEAR}\b{_T3}\b|\b{_T3}\b{_NEAR}\b{_DISPATCH}\b|\bagent it\b", re.I)
+_ASK_TRACK = re.compile(rf"\b(?:track|relay|add|watch|follow)\b{_NEAR}\bthreads?\b|\bthreads?\b{_NEAR}"
+                        r"\b(?:track|relay|add|watch|follow)\b|\b(?:add|track|relay) (?:them|these|those|all|it)\b", re.I)
+# An acting tool -> what the owner's own message this turn must say for the call to go ahead.
+ASKED = {
+    "t3_start": _ASK_T3, "t3_send": _ASK_T3, "t3_create_project": _ASK_T3,
+    "thread_track": _ASK_TRACK,
+    "newsmap_notes": re.compile(r"\b(?:notes?|board|cards?|jot|write (?:it|this|that) down)\b", re.I),
+    "set_reminder": re.compile(r"\bremind", re.I),
+    "sphere_app": re.compile(r"\brestart|\bbring\b[^.?!\n]{0,40}\bback\b", re.I),   # only its restart acts; it still asks first
+    "newsmap_anime_add": re.compile(r"\b(?:add|put|mark|set|plan)\b", re.I),
+}
+# Code hosts where a page's authors cannot see what else is fetched: reading on inside a repository
+# the owner linked is not sending anything to them. host -> how many path parts name the repository.
+CODE_HOSTS = {"github.com": 2, "raw.githubusercontent.com": 2, "gitlab.com": 2, "codeberg.org": 2}
+SAME_REPO_READERS = {"read_web_page", "scrape_page", "crawl_site"}
+_LINK = re.compile(r"https?://[^\s<>\"')\]]+", re.I)
+
+
+def follows(name: str, sources) -> bool:
+    """Whether all the outside text in view (sources: the tools it came from) is the kind that
+    does not hold this tool."""
+    allowed = FOLLOWS.get(name)
+    return bool(allowed) and bool(sources) and set(sources) <= allowed
+
+
+def asked(name: str, said) -> bool:
+    """Whether the owner's own message this turn asked for what this tool does."""
+    pattern = ASKED.get(name)
+    return bool(pattern and said and pattern.search(str(said)))
+
+
+def excused(name: str, sources=(), said="") -> bool:
+    return follows(name, sources) or asked(name, said)
+
+
+def _repo(url: str):
+    """(host, repository path) for a link on a code host, else None."""
+    match = re.match(r"https?://(?:www\.)?([^/\s?#]+)/([^\s?#]*)", str(url).strip(), re.I)
+    if not match:
+        return None
+    host, parts = match.group(1).lower(), [p for p in match.group(2).split("/") if p]
+    depth = CODE_HOSTS.get(host)
+    if not depth or len(parts) < depth:
+        return None
+    return tuple(p.lower() for p in parts[:depth])
+
+
+def _same_repo(name: str, token: str, said) -> bool:
+    if name not in SAME_REPO_READERS or not said:
+        return False
+    target = _repo(token)
+    return target is not None and any(_repo(link.rstrip(".,;:!?")) == target for link in _LINK.findall(str(said)))
+
+
 def _family(name: str) -> bool:
     # A family name (cloudflare, game_bot...) is rewritten into its member before any check here;
     # it only reaches this module when that failed, and then nothing ran.
@@ -310,8 +394,9 @@ def _values(value):
         yield str(value)
 
 
-def unseen_value(name: str, args, seen) -> str | None:
-    """The first value an outbound call would send that is not in the seen text, or None."""
+def unseen_value(name: str, args, seen, said="") -> str | None:
+    """The first value an outbound call would send that is not in the seen text, or None.
+    said: the owner's own message, for reading on inside a repository they linked (leeway)."""
     keys = OUTBOUND.get(name)
     if not keys:
         return None
@@ -319,7 +404,7 @@ def unseen_value(name: str, args, seen) -> str | None:
     for key in keys:
         for value in _values((args or {}).get(key)):
             for token in re.split(r"[\s,]+", value):
-                if not _known(token, text):
+                if not _known(token, text) and not _same_repo(name, token, said):
                     return token[:120]
     return None
 
@@ -372,33 +457,35 @@ def interacting(name: str, args) -> bool:
         return False   # refused by the tool itself before anything runs
 
 
-def caution(name: str, args, seen=()) -> str | None:
+def caution(name: str, args, seen=(), sources=(), said="") -> str | None:
     """In a wary turn (outside text from an earlier turn is still in view): why this
-    call must have the owner's OK first, or None when it may run as usual."""
+    call must have the owner's OK first, or None when it may run as usual.
+    sources, said: the leeway (see excused); left out, there is none."""
     if name == "open":
         target = str((args or {}).get("target") or "").strip().strip('"').lower()
         if not target.startswith(("http://", "https://")):
             return CAUTION
-    elif acts(name, args):
+    elif acts(name, args) and not excused(name, sources, said):
         return CAUTION
-    value = unseen_value(name, args, seen)
+    value = unseen_value(name, args, seen, said)
     if value is not None:
         return CAUTION_OUT.format(value=value)
     return None
 
 
-def refusal(name: str, args, seen=()) -> str | None:
+def refusal(name: str, args, seen=(), sources=(), said="") -> str | None:
     """Why this call is not run in a turn that has read outside text, or None.
 
     seen: the owner's message for this turn and the outside text it has read
-    (a string or a list of strings). Outbound calls may only use what is in it."""
+    (a string or a list of strings). Outbound calls may only use what is in it.
+    sources, said: the leeway (see excused); left out, there is none."""
     if name == "open":
         target = str((args or {}).get("target") or "").strip().strip('"').lower()
         if not target.startswith(("http://", "https://")):
             return HELD   # files and programs are not opened; a link may be, see below
-    elif acts(name, args):
+    elif acts(name, args) and not excused(name, sources, said):
         return HELD
-    value = unseen_value(name, args, seen)
+    value = unseen_value(name, args, seen, said)
     if value is not None:
         return HELD_OUT.format(value=value)
     return None

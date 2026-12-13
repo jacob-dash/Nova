@@ -54,6 +54,10 @@ class ModelTests(unittest.IsolatedAsyncioTestCase):
     def test_shared_models_stay_on_the_configured_provider(self):
         self.assertEqual(self.pick("fable"), ("claudeAgent", "claude-fable-5-2"))
 
+    def test_the_other_provider_with_the_same_model_is_named(self):
+        self.assertEqual(t3.pick_model("mythos", CFG)["also"], ["claudeAgent"])   # "you used the wrong Mythos"
+        self.assertEqual(t3.pick_model("opus", CFG)["also"], [])
+
     def test_a_provider_name_picks_from_that_provider(self):
         self.assertEqual(self.pick("codex"), ("codex", "gpt-6.1-sol"))
 

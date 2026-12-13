@@ -54,13 +54,13 @@ class DashboardTests(unittest.IsolatedAsyncioTestCase):
             return httpx.Response(200,json=payloads[httpx.URL(url).path],request=httpx.Request("GET",url))
         async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app),base_url="http://test") as client:
             quiet = lambda ident: AsyncMock(return_value=dict(id=ident, name=ident, status="up", latency_ms=None, metrics={}, detail="", data={}))
-            with patch.object(httpx.AsyncClient,"get",get),patch('app.newsmap._env',return_value={"PORT":"3000","PUBLIC_URL":"https://news.example.com"}),                     patch('app.cluster.cluster_check', quiet("cluster")), patch('app.cluster.hostlink_check', quiet("hostlink")):
+            with patch.object(httpx.AsyncClient,"get",get),patch('app.newsmap._env',return_value={"PORT":"3000","PUBLIC_URL":"https://news.example.com"}),                     patch('app.cluster.cluster_check', quiet("cluster")), patch('app.cluster.hostlink_check', quiet("hostlink")), patch('app.dashboard.STALL', 1e9):   # no retake of a look on a busy machine (it made this count 8 now and then)
                 first=await client.request("GET","/api/dashboard?url=http://untrusted.test")
                 second=await client.request("GET","/api/dashboard")
             page=await client.get("/dashboard")
             mutation=await client.post("/api/dashboard/action",json={"tool":"risk_register"})
         data=first.json()
-        self.assertEqual(len(calls),7)
+        self.assertEqual(len(calls),7,[u for u,_ in calls])
         self.assertTrue(all(url.startswith("http://127.0.0.1:") for url,_ in calls))
         self.assertEqual([a["id"] for a in data["apps"]],["newsmap","marketwall","nova","streamwall","hytale","cluster","hostlink"])
         self.assertEqual([a["status"] for a in data["apps"]],["up","up","up","down","down","up","up"])

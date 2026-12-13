@@ -526,7 +526,14 @@ def pick_model(spoken: str, cfg: dict | None = None) -> dict:
         if best is None or rank > best[0]:
             best = (rank, model)
     if best:
-        return best[1]
+        # The same model offered by another switched-on provider too ("the other Mythos"): named in
+        # the result, so a thread started through the wrong one is noticed at once.
+        chosen = dict(best[1])
+        # Only when the pick left the configured provider: staying on it is what is expected.
+        usual = (cfg or {}).get("t3_provider")
+        chosen["also"] = [] if chosen["provider"] == usual else list(dict.fromkeys(
+            m["label"] for m in available if m["slug"] == chosen["slug"] and m["provider"] != chosen["provider"]))
+        return chosen
     names = ", ".join(dict.fromkeys(m["name"] for m in available)) or "none could be read from T3 Code"
     raise RuntimeError(f"T3 Code has no model matching '{str(spoken).strip()[:60]}'. Available: {names}. Nothing was started.")
 
@@ -534,12 +541,21 @@ def pick_model(spoken: str, cfg: dict | None = None) -> dict:
 async def start_thread(project: str, message: str, cfg: dict, model: str = "") -> str:
     """`model` is a model's name as spoken; see pick_model. Without one the
     project's default is used."""
+    return (await start_named(project, message, cfg, model))[1]
+
+
+async def start_named(project: str, message: str, cfg: dict, model: str = "") -> tuple[dict, str]:
+    """start_thread as (the thread, what to say about it)."""
     if not str(model or "").strip():
         thread = await start_job(project, message, cfg)
-        return f"Started a thread (id {thread['threadId']}). The agent is working on it now."
+        return thread, f"Started a thread (id {thread['threadId']}). The agent is working on it now."
     chosen = await asyncio.to_thread(pick_model, model, cfg)
     thread = await start_job(project, message, cfg, provider=chosen["provider"], model=chosen["slug"])
-    return f"Started a thread on {chosen['name']} (id {thread['threadId']}). The agent is working on it now."
+    said = f"Started a thread on {chosen['name']} (id {thread['threadId']}). The agent is working on it now."
+    if chosen.get("also"):
+        said += (f" It went through {chosen['label']}; {' and '.join(chosen['also'])} offers the same model, so tell the "
+                 "user which was used in case they meant the other.")
+    return thread, said
 
 
 _NOT_FOUND = re.compile(r"(?i)\bnot (?:be )?found\b|no such thread|unknown thread")

@@ -53,7 +53,14 @@ and quick start, see the [README](../README.md).
   in T3 Code on Mythos" starts the thread on the newest Mythos that T3 Code
   offers (say "Mythos 5.1" for a particular one), and she tells you which
   it was. If T3 Code has no such model, nothing is started and she lists
-  the ones it has. She can also tidy up: "archive the finished
+  the ones it has. When the same model is offered by two providers and the
+  pick left the usual one, she says which it went through. A job can also
+  wait its turn: "once the current NewsMap changes are done, send this to T3"
+  queues it, and it starts by itself when the threads at work in that project
+  (or one named thread) have finished; jobs queued for a project run in order,
+  you are told when one starts, "what's queued" lists them, "cancel q2" drops
+  one, and one that has not started after a day is dropped with a note
+  (`app/t3_queue.py`). She can also tidy up: "archive the finished
   threads in the nova project" hides every finished thread (ones still
   working or waiting on you are left alone), and "archive the old test
   threads" hides just those. She can go by age too: "archive the threads
@@ -686,6 +693,25 @@ for a click: she tells you what she would do, and when you say "yes, do it" that
 is a new turn you wrote, which runs normally. Screenshots do not count, so
 looking at the screen and then clicking still works. The lists are in
 `app/taint.py`; refusals are logged as `[taint]` lines.
+
+Two cases are not held, so that you do not have to say everything twice (`"outside_leeway": false`
+in `config.json` takes both away):
+
+- **Text from your own apps does not hold the tools that belong with it.** A list of your T3
+  threads, or your own notes and board, do not stop a message to a thread or a new thread; a board
+  listing does not stop a board edit; the thread tracker's list does not stop tracking a thread
+  from it; the season list does not stop adding a show. An agent's report (`t3_show`) is not one
+  of these: a report can quote a page the agent read.
+- **What you asked for in your own words that turn runs.** "Read this page and send it to T3 on
+  Opus" starts the thread after the page was read. Only a short list can be asked for this way:
+  starting or messaging a T3 thread, tracking a thread, a note or board card, a reminder, adding
+  a show, restarting an app. Commands, files, computer control, memories, skills, schedules,
+  publishing and answering an agent's request never can. What the thread is told is still
+  written by her after reading that page, so read a page from a source you do not trust yourself
+  before having her pass it on.
+
+She can also read on inside a GitHub, GitLab or Codeberg repository you linked (its other files
+and folders): the page's authors cannot see which of its pages are fetched.
 
 **Files that are never read or written.** Whatever she is asked, her file
 tools (`read_file`, `write_file`, `open`) refuse key and token files: `.key`,
