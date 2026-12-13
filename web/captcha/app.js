@@ -1,7 +1,15 @@
 // Human-check desk: the queue, and a live view of one paused tab (frames in, mouse and keys out).
 'use strict';
 const $ = id => document.getElementById(id);
-let current = null, socket = null, frame = { w: 0, h: 0 }, timer = null;
+let current = null, socket = null, gotFrame = false;
+
+const OUTCOME = {
+  solved: 'Passed. The job carries on.',
+  blocked: 'The site refused the browser. The job stopped there and Nova was told.',
+  lost: 'The tab was gone, so the job could not carry on.',
+  cancelled: 'Cancelled. The job stops there.',
+  expired: 'This check waited too long and was given up.',
+};
 
 function el(tag, cls, text) {
   const node = document.createElement(tag);
@@ -15,12 +23,41 @@ function ago(iso) {
 }
 function left(iso) {
   const m = Math.round((Date.parse(iso) - Date.now()) / 60000);
-  return m > 0 ? `expires in ${m} min` : 'expiring';
+  return m > 1 ? `expires in ${m} min` : 'about to expire';
 }
+const GOOD = new Set([OUTCOME.solved]);
+function flash(text) {
+  $('flash').textContent = text || '';
+  $('flash').hidden = !text;
+  $('flash').classList.toggle('good', GOOD.has(text));
+}
+function badge(state) {
+  $('l-state').textContent = state;
+  $('l-state').className = `state ${state}`;
+}
+function note(text, reconnect = false) {
+  $('note-text').textContent = text || '';
+  $('note').hidden = !text;
+  $('reconnect').hidden = !reconnect;
+}
+
+// Every call answers {ok, status, data} and never throws: errors become words on the page.
 async function api(path, method = 'GET') {
-  const r = await fetch(path, { method, headers: { Accept: 'application/json' }, credentials: 'same-origin' });
-  if (r.status === 401) { location.href = '/login'; throw new Error('signed out'); }
-  return r.json();
+  let r;
+  try {
+    r = await fetch(path, { method, headers: { Accept: 'application/json' }, credentials: 'same-origin' });
+  } catch (e) {
+    return { ok: false, status: 0, error: 'No connection to the desk. Check your network and try again.' };
+  }
+  if (r.status === 401) { location.href = '/login'; return { ok: false, status: 401, error: 'Signed out.' }; }
+  let data = null;
+  try { data = await r.json(); } catch (e) { /* the gateway's own error pages are HTML */ }
+  if (!r.ok) {
+    const error = (data && data.error) || (r.status >= 500 ? 'Nova is not answering right now (she may be restarting).'
+      : `The desk refused that (${r.status}).`);
+    return { ok: false, status: r.status, error };
+  }
+  return { ok: true, status: r.status, data };
 }
 
 function row(item, open) {
@@ -34,65 +71,108 @@ function row(item, open) {
   r.append(el('div', 'meta', meta));
   if (open) {
     const acts = el('div', 'acts');
-    const go = el('button', 'go', 'Open');
-    go.disabled = !item.live;
-    go.onclick = () => openLive(item);
-    acts.append(go);
+    if (item.live) {
+      const go = el('button', 'go', 'Open');
+      go.onclick = () => openLive(item);
+      acts.append(go);
+    } else {
+      acts.append(el('span', 'muted', 'Tab gone'));
+    }
     r.append(acts);
   }
   return r;
 }
 
 async function refresh() {
-  if (current) return;
-  let data;
-  try { data = await api('/api/items'); } catch (e) { return; }
-  const open = $('open'), recent = $('recent');
-  open.replaceChildren(...(data.open.length ? data.open.map(i => row(i, true)) : [el('div', 'empty', 'Nothing waiting.')]));
-  recent.replaceChildren(...(data.recent.length ? data.recent.map(i => row(i, false)) : [el('div', 'empty', 'None yet.')]));
-  $('count').textContent = data.open.length ? `${data.open.length} waiting` : '';
+  const res = await api('/api/items');
+  if (!res.ok) { if (current) note(res.error); else flash(res.error); return; }
+  const data = res.data;
   document.title = data.open.length ? `(${data.open.length}) Human checks` : 'Human checks';
+  if (current) return watchCurrent(data);
+  $('open').replaceChildren(...(data.open.length ? data.open.map(i => row(i, true)) : [el('div', 'empty', 'Nothing waiting.')]));
+  $('recent').replaceChildren(...(data.recent.length ? data.recent.map(i => row(i, false)) : [el('div', 'empty', 'None yet.')]));
+  $('count').textContent = data.open.length ? `${data.open.length} waiting` : '';
   const want = Number(location.hash.slice(1));
   if (want) {
-    const item = data.open.find(i => i.id === want && i.live);
     history.replaceState(null, '', '/');
-    if (item) openLive(item);
+    const item = data.open.find(i => i.id === want);
+    if (item && item.live) openLive(item);
+    else if (!item) flash('That check is no longer waiting.');
   }
 }
 
-function note(text) { $('note').textContent = text || ''; $('note').hidden = !text; }
+// While a tab is open live: follow its state, so an expiry or an outcome shows here too.
+function watchCurrent(data) {
+  const item = data.open.find(i => i.id === current.id);
+  if (!item) {
+    const done = data.recent.find(i => i.id === current.id);
+    return closeLive(done ? (OUTCOME[done.state] || `This check ended: ${done.state}.`) : 'This check is no longer waiting.');
+  }
+  current = item;
+  badge(item.state);
+  if (item.note && $('note').hidden && item.tries) note(item.note);
+}
 
 function openLive(item) {
   current = item;
+  flash('');
   $('queue').hidden = true; $('live').hidden = false;
-  $('l-site').textContent = item.site; $('l-job').textContent = `${item.job} - ${item.doing}`;
+  $('l-site').textContent = item.site;
+  $('l-job').textContent = `${item.job} - ${item.doing}`;
   $('l-url').textContent = item.url;
+  badge(item.state);
   note(item.note && item.tries ? item.note : '');
-  $('done').disabled = false;
+  $('done').disabled = false; $('cancel').disabled = false;
+  connect();
+}
+
+function connect() {
+  if (!current) return;
+  const item = current;
+  gotFrame = false;
+  $('screen').hidden = true; $('waiting').hidden = false;
+  $('waiting').textContent = 'Connecting to the tab...';
+  note('');
   const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
   socket = new WebSocket(`${proto}//${location.host}/api/items/${item.id}/live`);
   socket.onmessage = ev => {
-    const m = JSON.parse(ev.data);
-    if (m.t === 'frame') {
-      frame = { w: m.w, h: m.h };
-      $('screen').src = `data:image/jpeg;base64,${m.data}`;
-      if (m.url) $('l-url').textContent = m.url;
-    }
+    let m;
+    try { m = JSON.parse(ev.data); } catch (e) { return; }
+    if (m.t !== 'frame') return;
+    if (!gotFrame) { gotFrame = true; $('waiting').hidden = true; $('screen').hidden = false; $('screen').focus(); }
+    $('screen').src = `data:image/jpeg;base64,${m.data}`;
+    if (m.url) $('l-url').textContent = m.url;
   };
-  socket.onclose = () => { if (current && current.id === item.id) note('The live view closed. The tab may be gone; go back to the queue.'); };
-  $('screen').focus();
+  socket.onclose = ev => {
+    if (!current || current.id !== item.id) return;
+    socket = null;
+    if (ev.code === 4410) return closeLive('This check just ended.');
+    if (ev.code === 4404) return closeLive('That check is gone.');
+    if (ev.code === 4403 || (!gotFrame && ev.code === 1006)) {
+      // Refused at the door: usually a sign-in that ran out. A page load goes through sign-in again.
+      $('waiting').textContent = 'Not signed in any more.';
+      return note('Your sign-in ran out. Reload the page to sign in again.');
+    }
+    $('waiting').hidden = false; $('screen').hidden = true;
+    $('waiting').textContent = 'The live view dropped.';
+    note('The live view dropped. The check is still waiting.', true);
+  };
 }
 
-function closeLive() {
+async function closeLive(message) {
+  const was = current;
   current = null;
   if (socket) { socket.onclose = null; socket.close(); socket = null; }
   $('screen').removeAttribute('src');
   $('live').hidden = true; $('queue').hidden = false;
-  refresh();
+  note('');
+  flash(message || '');
+  if (was) await refresh();
 }
 
 function send(m) { if (socket && socket.readyState === 1) socket.send(JSON.stringify(m)); }
 function mods(e) { return (e.altKey ? 1 : 0) | (e.ctrlKey ? 2 : 0) | (e.metaKey ? 4 : 0) | (e.shiftKey ? 8 : 0); }
+// Only where on the picture, as a fraction: the tab never learns this screen's size.
 function at(e) {
   const r = $('screen').getBoundingClientRect();
   return { x: (e.clientX - r.left) / r.width, y: (e.clientY - r.top) / r.height };
@@ -125,11 +205,15 @@ view.addEventListener('wheel', e => {
   send({ t: 'w', ...at(e), dx: e.deltaX, dy: e.deltaY, mod: mods(e) });
 }, { passive: false });
 view.addEventListener('keydown', e => {
+  if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'v') return;   // the paste event sends it
   if (e.key === 'Tab' || e.key.length === 1 || /^(Enter|Backspace|Delete|Escape|Arrow|Home|End|Page)/.test(e.key)) e.preventDefault();
   const text = e.key === 'Enter' ? '\r' : (e.key.length === 1 && !e.ctrlKey && !e.metaKey ? e.key : '');
   send({ t: 'k', e: 'down', key: e.key, code: e.code, kc: e.keyCode, text, mod: mods(e) });
 });
-view.addEventListener('keyup', e => send({ t: 'k', e: 'up', key: e.key, code: e.code, kc: e.keyCode, mod: mods(e) }));
+view.addEventListener('keyup', e => {
+  if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'v') return;
+  send({ t: 'k', e: 'up', key: e.key, code: e.code, kc: e.keyCode, mod: mods(e) });
+});
 view.addEventListener('paste', e => {
   e.preventDefault();
   send({ t: 'text', v: (e.clipboardData || window.clipboardData).getData('text') });
@@ -145,27 +229,31 @@ $('enter').onclick = () => {
   send({ t: 'k', e: 'down', key: 'Enter', code: 'Enter', kc: 13, text: '\r', mod: 0 });
   send({ t: 'k', e: 'up', key: 'Enter', code: 'Enter', kc: 13, mod: 0 });
 };
-$('back').onclick = closeLive;
+$('reconnect').onclick = connect;
+$('back').onclick = () => closeLive();
 $('cancel').onclick = async () => {
-  if (!current || !confirm('Give up on this check? The job stops.')) return;
-  await api(`/api/items/${current.id}/cancel`, 'POST');
-  closeLive();
+  if (!current || !confirm('Give up on this check? The job stops there.')) return;
+  $('cancel').disabled = true;
+  const res = await api(`/api/items/${current.id}/cancel`, 'POST');
+  if (!res.ok) { $('cancel').disabled = false; return note(res.error); }
+  closeLive(OUTCOME[res.data.state] || OUTCOME.cancelled);
 };
 $('done').onclick = async () => {
   if (!current) return;
   $('done').disabled = true;
   note('Checking the page...');
-  let r;
-  try { r = await api(`/api/items/${current.id}/done`, 'POST'); } catch (e) { $('done').disabled = false; return; }
-  if (r.state === 'waiting') {
-    note('The check is still there. Finish it, then press Done again.');
-    $('done').disabled = false;
-  } else {
-    closeLive();
+  badge('checking');
+  const res = await api(`/api/items/${current.id}/done`, 'POST');
+  $('done').disabled = false;
+  if (!res.ok) { badge(current.state); return note(res.error); }
+  if (res.data.state === 'waiting') {
+    badge('waiting');
+    return note('The check is still there. Finish it, then press Done again.');
   }
+  closeLive(OUTCOME[res.data.state] || `This check ended: ${res.data.state}.`);
 };
 
 refresh();
-timer = setInterval(refresh, 5000);
+setInterval(() => { if (!document.hidden) refresh(); }, 5000);
 window.addEventListener('hashchange', refresh);
 document.addEventListener('visibilitychange', () => { if (!document.hidden) refresh(); });
