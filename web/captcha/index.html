@@ -10,19 +10,26 @@
 <body>
 <main id="queue">
   <header><h1>Human checks</h1><span id="count" class="muted"></span></header>
-  <section id="open"></section>
+  <div id="flash" class="note" role="status" hidden></div>
+  <section id="open" aria-label="Waiting"></section>
   <h2>Recent</h2>
-  <section id="recent"></section>
+  <section id="recent" aria-label="Recent"></section>
 </main>
 <main id="live" hidden>
   <header>
-    <button id="back" title="Back to the queue">Back</button>
-    <div class="what"><b id="l-site"></b> <span id="l-job" class="muted"></span><div id="l-url" class="muted url"></div></div>
+    <button id="back" title="Back to the queue (the check stays waiting)">Back</button>
+    <div class="what"><b id="l-site"></b> <span id="l-state" class="state"></span> <span id="l-job" class="muted"></span>
+      <div id="l-url" class="muted url"></div></div>
     <button id="cancel" class="quiet" title="Give up on this check; the job stops">Cancel</button>
-    <button id="done" class="go" title="Re-check the page and resume the job">Done</button>
+    <button id="done" class="go" title="Re-check the page and let the job carry on">Done</button>
   </header>
-  <div id="note" class="note" hidden></div>
-  <div id="stage"><img id="screen" alt="Live view of the paused tab" draggable="false" tabindex="0"></div>
+  <div id="note" class="note" role="status" hidden><span id="note-text"></span>
+    <button id="reconnect" class="inline" hidden>Reconnect</button></div>
+  <div id="stage">
+    <div id="waiting" class="waiting">Connecting to the tab...</div>
+    <img id="screen" alt="Live view of the paused tab" draggable="false" tabindex="0" hidden>
+  </div>
+  <p class="hint muted">Click the page, then type. Ctrl+V pastes. Press Done once the check is passed.</p>
   <form id="typebar">
     <input id="typed" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="Type into the focused field">
     <button type="submit">Send</button>

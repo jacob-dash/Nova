@@ -494,7 +494,8 @@ def build_app(desk, verify=None):
     """The desk's own small app. verify(headers) -> bool decides who is let in (the gateway's
     assertion; tests pass their own)."""
     from starlette.applications import Starlette
-    from starlette.responses import JSONResponse, PlainTextResponse, RedirectResponse, Response
+    from starlette.exceptions import HTTPException
+    from starlette.responses import JSONResponse, RedirectResponse, Response
     from starlette.routing import Route, WebSocketRoute
     from starlette.websockets import WebSocketDisconnect
 
@@ -516,7 +517,7 @@ def build_app(desk, verify=None):
         try:
             body = (WEB / name).read_bytes()
         except OSError:
-            return PlainTextResponse("missing", status_code=500, headers=headers)
+            return j({"error": "The page's files are missing on Nova's side."}, 500)
         return Response(body, media_type=kind, headers=headers)
 
     async def listing(request):
@@ -528,13 +529,13 @@ def build_app(desk, verify=None):
         try:
             item_id = int(request.path_params["id"])
         except ValueError:
-            return j({"error": "no such item"}, 404)
+            return j({"error": "That check is not in the queue."}, 404)
         row = desk.item(item_id)
         if not row:
-            return j({"error": "no such item"}, 404)
+            return j({"error": "That check is not in the queue."}, 404)
         what = request.path_params["what"]
         if what not in ("done", "cancel"):
-            return j({"error": "not found"}, 404)
+            return j({"error": "Nothing here."}, 404)
         if row["state"] not in OPEN:
             return j({"state": row["state"]})
         if what == "done":
@@ -548,15 +549,24 @@ def build_app(desk, verify=None):
         except ValueError:
             return await ws.close(4404)
         live = desk._live.get(item_id)
-        if live is None or live.page.is_closed():
-            return await ws.close(4404)
+        if live is None or live.page.is_closed() or live.future.done():
+            # 4410: the check exists but is over (or its tab is gone); 4404: no such check.
+            return await ws.close(4410 if desk.item(item_id) else 4404)
         await ws.accept()
         await _stream(ws, live, WebSocketDisconnect)
 
     async def health(request):
         return JSONResponse({"ok": True}, headers=headers)   # open to anyone: says nothing about the queue
 
-    app = Starlette(routes=[
+    async def http_error(request, exc):
+        words = {404: "Nothing here.", 405: "That is not something this page does."}
+        return j({"error": words.get(exc.status_code, "That request was not understood.")}, exc.status_code)
+
+    async def crashed(request, exc):
+        print(f"[captcha] {request.method} {request.url.path} failed: {type(exc).__name__}")
+        return j({"error": "Something went wrong on Nova's side. Try again."}, 500)
+
+    app = Starlette(exception_handlers={HTTPException: http_error, Exception: crashed}, routes=[
         Route("/healthz", health), Route("/", page), Route("/app.js", page), Route("/style.css", page),
         Route("/api/items", listing), Route("/api/items/{id}/{what:str}", act, methods=["POST"]),
         WebSocketRoute("/api/items/{id}/live", live_view),
@@ -572,20 +582,20 @@ def build_app(desk, verify=None):
                 return await _refuse_ws(receive, send)
             return await app(scope, receive, send)
         if foreign(hdrs):
-            response = j({"error": "forbidden"}, 403)
+            response = j({"error": "Open this page at its own address."}, 403)
         elif path == "/healthz" and method in ("GET", "HEAD"):
             return await app(scope, receive, send)
         elif path == "/login" and method in ("GET", "HEAD"):
             response = RedirectResponse("/" if verify(hdrs) else PORTAL_LOGIN, status_code=303, headers=headers)
         elif verify(hdrs):
             if method not in ("GET", "HEAD") and hdrs.get("origin") != desk.origin:
-                response = j({"error": "forbidden"}, 403)   # a write must come from the page itself
+                response = j({"error": "Use the page's own buttons for that."}, 403)   # a write must come from the page itself
             else:
                 return await app(scope, receive, send)
         elif method in ("GET", "HEAD") and "text/html" in hdrs.get("accept", ""):
             response = RedirectResponse("/login", status_code=303, headers=headers)
         else:
-            response = j({"error": "sign in first", "login": "/login"}, 401)
+            response = j({"error": "Sign in first.", "login": "/login"}, 401)
         await response(scope, receive, send)
 
     return gate
@@ -629,8 +639,18 @@ async def _stream(ws, live, disconnect):
             except Exception:
                 return
 
-    sender = None
+    async def end_with_item():
+        # Once the item is finished the tab is the job's again: the view closes, and no input
+        # that was still on its way is sent on (see the check in the loop below).
+        await asyncio.shield(live.future)
+        try:
+            await ws.close(4410, "finished")
+        except Exception:
+            pass
+
+    sender = watcher = None
     try:
+        watcher = asyncio.create_task(end_with_item())
         try:
             await page.bring_to_front()
         except Exception:
@@ -649,7 +669,7 @@ async def _stream(ws, live, disconnect):
                 break
             except (ValueError, KeyError):
                 continue
-            if page.is_closed():
+            if page.is_closed() or live.future.done():
                 break
             try:
                 await _input(cdp, message, size)
@@ -659,8 +679,9 @@ async def _stream(ws, live, disconnect):
         pass
     finally:
         live.viewers -= 1
-        if sender:
-            sender.cancel()
+        for task in (sender, watcher):
+            if task:
+                task.cancel()
         if cdp is not None:
             try:
                 await cdp.send("Page.stopScreencast")

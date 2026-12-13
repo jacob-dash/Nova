@@ -27,9 +27,21 @@ button:disabled { opacity: .5; cursor: default; }
 .url { font-size: 12px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .note { margin: 8px 14px 0; padding: 8px 10px; background: #2a2212; border: 1px solid #4a3a18; }
 #stage { padding: 10px 14px; display: flex; justify-content: center; }
-#screen { max-width: 100%; max-height: calc(100vh - 150px); border: 1px solid var(--line); background: #000;
+#screen { max-width: 100%; max-height: calc(100vh - 240px); border: 1px solid var(--line); background: #000;
   cursor: default; touch-action: none; user-select: none; outline: none; min-height: 200px; min-width: 300px; }
 #screen:focus { border-color: #3d5a80; }
 #typebar { display: flex; gap: 6px; padding: 0 14px 12px; }
 #typebar input { flex: 1; min-width: 0; background: var(--panel); color: var(--text); border: 1px solid var(--line);
   border-radius: 4px; padding: 6px 8px; font: inherit; }
+.waiting { color: var(--muted); padding: 60px 0; text-align: center; width: 100%; }
+.hint { margin: 0 14px 8px; font-size: 12px; }
+.note button.inline { margin-left: 10px; padding: 2px 10px; }
+#flash { margin: 8px 14px 0; }
+.acts .muted { font-size: 12px; }
+@media (max-width: 640px) {
+  #live header { flex-wrap: wrap; }
+  #live header .what { order: 3; flex-basis: 100%; }
+  #stage { padding: 8px; }
+}
+.row > div:not(.acts) { grid-column: 1; }
+#flash.good { background: #12241a; border-color: #1f4a30; }
