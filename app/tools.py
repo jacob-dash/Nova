@@ -247,15 +247,16 @@ TOOLS = [
     _fn(
         "newsmap_notes",
         "The user's NewsMap notes and work board, live: list/add notes; 'board' "
-        "reads cards; move/edit a card (column; title, body, due). Never edit "
+        "reads cards; add_card/move/edit/remove_card change them. Never edit "
         "NewsMap's files or hand a note to a coding agent.",
         {
-            "action": ("string", "list, board, add, move or edit"),
-            "title": ("string", "Note or new card title"),
-            "body": ("string", "Note text (user's words) or card details"),
-            "query": ("string", "list/board: words or column; move/edit: the card"),
-            "column": ("string", "move: Backlog, To Do, In Progress or Done"),
-            "due": ("string", "edit: YYYY-MM-DD or none"),
+            "action": ("string", "list, board, add, add_card, move, edit, remove_card"),
+            "title": ("string", "Note or card title"),
+            "body": ("string", "Note (user's words) or card details"),
+            "query": ("string", "list/board: words or column; move/edit: the card; "
+                                "remove_card: id or exact title"),
+            "column": ("string", "Backlog, To Do, In Progress, Done"),
+            "due": ("string", "YYYY-MM-DD or none"),
         },
         ["action"],
     ),
