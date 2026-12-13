@@ -1,0 +1,470 @@
+"""The ops watcher: checks on the sphere setup that no service check covers.
+
+    backups        the nightly pg_dump folders (sphere-server k8s platform/backup.yaml): newest folder
+                   too old, a leftover .tmp (a dump that failed), a database missing or shrunk by half
+    restore test   the monthly restore test's result file (platform/restore-check.yaml, which restores
+                   the newest dumps into a scratch server inside its own pod): failed, too old, or a
+                   database whose table count fell since the last test
+    drift          code committed but not running: each k3s workload's image tag carries the commit it
+                   was built from (scripts/build.sh), compared with its repo's HEAD; Windows apps whose
+                   /healthz reports a build commit are compared the same way
+    memory         apps whose RAM keeps climbing (sphere-metrics history, private MB): a leak shows as a
+                   steady rise over days with no restart in between
+    signins        the gateway's sign-in log (read-only, from its store), summarised for the owner
+
+Everything here is plain functions over data the plugin (plugins/ops_watch.py) fetches, so the
+tests can feed them fixtures. Nothing here names a port, path or secret in what it returns."""
+from __future__ import annotations
+
+import json
+import os
+import re
+import subprocess
+import time
+from datetime import datetime, timezone
+from pathlib import Path
+from urllib.parse import urlsplit
+
+ROOT = Path(__file__).resolve().parent.parent
+INFRA = ROOT.parent
+BACKUP_DIR = INFRA / "data" / "sphere-k8s" / "backups"
+GATEWAY_ENV = INFRA / "data" / "sphere-k8s" / "secrets" / "gateway.env"
+METRICS_URL = "http://127.0.0.1:8890"
+NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+
+DEFAULTS = {
+    "check_minutes": 30,          # how often the watcher looks
+    "backup_max_age_hours": 26,   # nightly job: a day plus slack
+    "restore_max_age_days": 35,   # monthly job plus slack
+    "shrink_ratio": 0.5,          # a dump under half of the previous night's (and that one >= shrink_min_bytes)
+    "shrink_min_bytes": 65536,
+    "memory_days": 10,            # history looked at
+    "memory_min_days": 4,         # a rise must last this long since the last restart
+    "memory_min_pct": 30,
+    "memory_min_mb": 64,
+    "memory_clear_hours": 24,     # a growth alert is called over only after this long without it
+    "digest_hour": 10,            # local hour for the daily deploy-drift digest
+    "digest_repeat_days": 7,      # the same drift list is sent again only after this long
+}
+
+# k3s workload in namespace "sphere" -> (repo folder under Infrastructure, path inside it that the
+# image is built from, or ""). From sphere-server/k8s/scripts/apply-*.sh.
+CLUSTER_REPOS = {
+    "anime": ("AnimeViewer", ""),
+    "donut": ("donut.spherein.space", "hub-go"),
+    "flights": ("Flights", ""),
+    "gateway": ("auth-spherein-space", ""),
+    "homepage": ("spherein-space", ""),
+    "manga": ("manga-spherein-space", ""),
+    "music": ("music-spherein-space", ""),
+    "newsmap": ("NewsMap", ""),
+    "partychat": ("Zenith", "partychat"),
+    "relays": ("relays-spherein-space", ""),
+    "west": ("west-spherein-space", ""),
+}
+# Windows apps whose /healthz carries "build": {"commit", ...}: id -> (health URL, repo folder, path).
+# Apps answering without a build field are reported as "no build info", not as drift.
+WINDOWS_REPOS = {
+    "crm": ("http://127.0.0.1:8886/healthz", "crm.spherein.space", ""),
+    "noo": ("http://127.0.0.1:8080/healthz", "Zenith", ""),
+    "newsmap (Windows)": ("http://127.0.0.1:3000/healthz", "NewsMap", ""),
+    "vpn": ("http://127.0.0.1:8850/healthz", "vpn-spherein-space", ""),
+    "orbi": ("http://127.0.0.1:8881/healthz", "Hytale-V/meridian", "orbi"),
+    "thread tracker": ("http://127.0.0.1:8875/healthz", "4chan-thread-tracker", ""),
+    "nova": ("http://127.0.0.1:8777/healthz", "waifu", ""),
+}
+# sphere-metrics series that are not one app: the whole PC and the cluster totals.
+MEMORY_SKIP = {"_pc", "k3s", "k8s", "metrics"}
+DATE_DIR = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+TAG_COMMIT = re.compile(r":\d{8}-\d{6}-([0-9a-f]{7,40})(-dirty)?$")
+
+
+def settings(cfg) -> dict:
+    conf = cfg.get("ops_watch") if isinstance(cfg, dict) else None
+    out = dict(DEFAULTS)
+    if isinstance(conf, dict):
+        out.update({k: v for k, v in conf.items()
+                    if k in DEFAULTS or k in ("enabled", "backup_dir", "windows_apps", "cluster_repos")})
+    return out
+
+
+def _age_text(seconds) -> str:
+    seconds = max(0, int(seconds))
+    if seconds < 5400:
+        return f"{seconds // 60} min"
+    if seconds < 2 * 86400:
+        return f"{seconds / 3600:.0f} h"
+    return f"{seconds / 86400:.0f} days"
+
+
+def _mb(n) -> str:
+    return f"{n / 1048576:.1f} MB" if n >= 1048576 else f"{n / 1024:.0f} KB"
+
+
+# ---- backups --------------------------------------------------------------------------------------
+
+def _dumps(folder: Path) -> dict:
+    out = {}
+    for f in folder.glob("*.dump"):
+        try:
+            out[f.stem] = f.stat().st_size
+        except OSError:
+            continue
+    return out
+
+
+def backup_status(folder: Path, conf: dict, now: float | None = None) -> dict:
+    """{"folder", "age", "dumps", "problems": [(key, text)]} for the newest backup folder."""
+    now = now or time.time()
+    try:
+        days = sorted(p for p in Path(folder).iterdir() if p.is_dir() and DATE_DIR.match(p.name))
+    except OSError:
+        days = []
+    if not days:
+        return {"folder": None, "dumps": {}, "problems": [("backup:none", "No database backups found at all.")]}
+    newest = days[-1]
+    dumps = _dumps(newest)
+    problems = []
+    times = []
+    for f in newest.glob("*.dump"):
+        try:
+            times.append(f.stat().st_mtime)
+        except OSError:
+            pass
+    last = max(times) if times else newest.stat().st_mtime
+    age = now - last
+    if age > conf["backup_max_age_hours"] * 3600:
+        problems.append(("backup:stale", f"The newest database backup is {_age_text(age)} old (folder "
+                                         f"{newest.name}): the nightly backup job has not finished since."))
+    leftovers = sorted(f.name.split(".")[0] for f in newest.glob("*.tmp"))
+    if leftovers:
+        problems.append(("backup:failed", f"Last night's backup did not finish for: {', '.join(leftovers)}."))
+    if len(days) >= 2:
+        before = _dumps(days[-2])
+        missing = sorted(set(before) - set(dumps) - set(leftovers))
+        if missing:
+            problems.append(("backup:missing", f"Missing from the newest backup ({newest.name}) but in the one "
+                                               f"before: {', '.join(missing)}."))
+        for app, size in sorted(dumps.items()):
+            old = before.get(app, 0)
+            if old >= conf["shrink_min_bytes"] and size < old * conf["shrink_ratio"]:
+                problems.append((f"backup:shrunk:{app}", f"The {app} database backup shrank from {_mb(old)} to "
+                                                          f"{_mb(size)} in one night: data may have been lost."))
+    return {"folder": newest.name, "age": age, "dumps": dumps, "problems": problems}
+
+
+def backup_text(status: dict) -> str:
+    if not status.get("folder"):
+        return "No database backups found."
+    total = sum(status["dumps"].values())
+    lines = [f"Newest backup: {status['folder']}, {_age_text(status['age'])} old, {len(status['dumps'])} "
+             f"databases, {_mb(total)} in all. Kept 14 days, on this PC only (no off-PC copy yet)."]
+    lines += [f"Problem: {text}" for _, text in status["problems"]]
+    return "\n".join(lines)
+
+
+# ---- restore test ----------------------------------------------------------------------------------
+
+def read_restore(folder: Path):
+    try:
+        return json.loads((Path(folder) / "restore-check.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+
+
+def _iso(text):
+    try:
+        return datetime.strptime(text, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc).timestamp()
+    except (TypeError, ValueError):
+        return None
+
+
+def restore_status(result, conf: dict, previous_tables: dict | None = None, now: float | None = None) -> dict:
+    """{"problems": [(key, text)], "tables": {db: n}} from the restore test's result file."""
+    now = now or time.time()
+    if not result:
+        return {"problems": [("restore:none", "The monthly backup restore test has never run (no result file).")],
+                "tables": {}}
+    problems = []
+    at = _iso(result.get("finished") or result.get("at"))
+    if at is None or now - at > conf["restore_max_age_days"] * 86400:
+        when = f"{_age_text(now - at)} ago" if at else "at an unknown time"
+        problems.append(("restore:stale", f"The last backup restore test ran {when}: the monthly job is not running."))
+    dbs = result.get("databases") or {}
+    if result.get("error"):
+        problems.append(("restore:failed", f"The backup restore test failed: {str(result['error'])[:160]}."))
+    failed = sorted(name for name, d in dbs.items() if not d.get("ok"))
+    if failed:
+        problems.append(("restore:failed", "The backup restore test could not restore: " + ", ".join(failed) + "."))
+    tables = {name: int(d.get("tables") or 0) for name, d in dbs.items()}
+    for name, n in sorted(tables.items()):
+        was = (previous_tables or {}).get(name)
+        if was and n < was:
+            problems.append((f"restore:tables:{name}", f"The restored {name} database has {n} tables, down from "
+                                                        f"{was} at the test before."))
+    return {"problems": problems, "tables": tables, "at": at, "folder": result.get("folder")}
+
+
+def restore_text(result, status: dict, now: float | None = None) -> str:
+    now = now or time.time()
+    if not result:
+        return "The backup restore test has not run yet."
+    dbs = result.get("databases") or {}
+    rows = sum(int(d.get("rows") or 0) for d in dbs.values())
+    ok = sum(1 for d in dbs.values() if d.get("ok"))
+    at = status.get("at")
+    head = (f"Last restore test: {_age_text(now - at)} ago, backup {result.get('folder')}: {ok} of {len(dbs)} "
+            f"databases restored into a scratch server, about {rows:,} rows.") if at else "Last restore test: time unknown."
+    return "\n".join([head] + [f"Problem: {text}" for _, text in status["problems"]])
+
+
+# ---- deploy drift ----------------------------------------------------------------------------------
+
+def image_commit(image: str):
+    """(short commit, dirty) from a registry.sphere:5000/<app>:<stamp>-<commit>[-dirty] tag, else None."""
+    m = TAG_COMMIT.search(image or "")
+    return (m.group(1), bool(m.group(2))) if m else None
+
+
+def workloads(doc: dict) -> dict:
+    """{name: image} for each Deployment/StatefulSet in `kubectl get deploy,sts -o json` that has an
+    image tag carrying a commit (the first such container)."""
+    out = {}
+    for item in doc.get("items", []):
+        name = (item.get("metadata") or {}).get("name")
+        containers = (((item.get("spec") or {}).get("template") or {}).get("spec") or {}).get("containers") or []
+        for c in containers:
+            image = c.get("image") or ""
+            if "registry.sphere:5000/" in image:
+                out[name] = image
+                break
+    return out
+
+
+def git(repo: Path, *args, timeout=20) -> str | None:
+    env = dict(os.environ, GIT_OPTIONAL_LOCKS="0", GIT_TERMINAL_PROMPT="0")
+    try:
+        done = subprocess.run(["git", "-c", "core.autocrlf=true", "-c", "core.filemode=false", "-C", str(repo), *args],
+                              capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=timeout,
+                              env=env, creationflags=NO_WINDOW, stdin=subprocess.DEVNULL)
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    return done.stdout.strip() if done.returncode == 0 else None
+
+
+def drift_row(app: str, deployed: str | None, dirty_build: bool, repo: Path, sub: str, git_fn=git) -> dict:
+    """How far the running build is behind its repo's HEAD (commits touching `sub` only)."""
+    row = {"app": app, "deployed": (deployed or "")[:10], "dirty_build": dirty_build, "behind": None,
+           "subjects": [], "note": ""}
+    if not deployed:
+        row["note"] = "no build commit (built outside git)"
+        return row
+    head = git_fn(repo, "rev-parse", "HEAD")
+    if not head:
+        row["note"] = "repo not readable"
+        return row
+    row["head"] = head[:10]
+    if git_fn(repo, "cat-file", "-e", f"{deployed}^{{commit}}") is None:   # "" = found, None = not
+        row["note"] = "running commit is not in the repo (built from another clone or a rewritten history)"
+        return row
+    span = f"{deployed}..HEAD"
+    paths = ["--", sub] if sub else []
+    count = git_fn(repo, "rev-list", "--count", span, *paths)
+    row["behind"] = int(count) if count and count.isdigit() else None
+    if row["behind"]:
+        log = git_fn(repo, "log", "--format=%s", "-n", "5", span, *paths) or ""
+        row["subjects"] = [s[:90] for s in log.splitlines() if s.strip()]
+    if row["behind"] is None:
+        row["note"] = "could not compare"
+    return row
+
+
+def drift_text(rows: list[dict]) -> str:
+    behind = [r for r in rows if r.get("behind")]
+    lines = []
+    if behind:
+        lines.append("Committed but not running:")
+        for r in sorted(behind, key=lambda r: -r["behind"]):
+            subj = "; ".join(r["subjects"][:3])
+            more = f" (+{r['behind'] - 3} more)" if r["behind"] > 3 else ""
+            lines.append(f"- {r['app']}: {r['behind']} commit{'s' if r['behind'] != 1 else ''} behind: {subj}{more}")
+    else:
+        lines.append("Every app with build info runs its repo's newest commit.")
+    dirty = [r["app"] for r in rows if r.get("dirty_build")]
+    if dirty:
+        lines.append("Built from uncommitted changes: " + ", ".join(sorted(dirty)) + ".")
+    unknown = [f"{r['app']} ({r['note']})" for r in rows if r.get("note")]
+    if unknown:
+        lines.append("Unknown: " + "; ".join(sorted(unknown)) + ".")
+    return "\n".join(lines)
+
+
+def drift_digest(rows: list[dict]) -> str:
+    """The daily DM: only the apps behind, one line each."""
+    behind = sorted((r for r in rows if r.get("behind")), key=lambda r: -r["behind"])
+    if not behind:
+        return ""
+    lines = ["**Deploy drift**: committed work not running yet"]
+    for r in behind:
+        first = r["subjects"][0] if r["subjects"] else ""
+        lines.append(f"- {r['app']}: {r['behind']} behind ({first})")
+    return "\n".join(lines)
+
+
+# ---- memory growth ---------------------------------------------------------------------------------
+
+def memory_growth(doc: dict, conf: dict, now: float | None = None) -> list[dict]:
+    """Apps whose private memory has risen steadily since their last restart. `doc` is sphere-metrics'
+    /api/history answer (rows [time, cpu, cpu max, private MB, working set MB])."""
+    now = now or doc.get("time") or time.time()
+    found = []
+    for sid, rows in (doc.get("series") or {}).items():
+        if sid in MEMORY_SKIP or len(rows) < 3:
+            continue
+        rows = [r for r in rows if len(r) >= 4 and r[3] is not None]
+        if not rows or now - rows[-1][0] > 86400:
+            continue               # gone (moved or retired)
+        start = 0
+        for i in range(1, len(rows)):
+            if rows[i][3] < rows[i - 1][3] * 0.75:
+                start = i          # a drop of over a quarter: a restart or a big free; count from there
+        run = rows[start:]
+        if len(run) < 4 or run[-1][0] - run[0][0] < conf["memory_min_days"] * 86400:
+            continue
+        first, last = run[0][3], run[-1][3]
+        if first <= 0:
+            continue
+        grew = last - first
+        steps = [b[3] - a[3] for a, b in zip(run, run[1:])]
+        rising = sum(1 for s in steps if s >= -max(1.0, a_tol(run))) / len(steps)
+        if grew >= conf["memory_min_mb"] and grew / first * 100 >= conf["memory_min_pct"] and rising >= 0.7:
+            found.append({"id": sid, "from_mb": round(first), "to_mb": round(last),
+                          "days": round((run[-1][0] - run[0][0]) / 86400, 1),
+                          "pct": round(grew / first * 100)})
+    return sorted(found, key=lambda f: -(f["to_mb"] - f["from_mb"]))
+
+
+def a_tol(run) -> float:
+    """Noise allowed in one step: 2% of the run's median."""
+    values = sorted(r[3] for r in run)
+    return values[len(values) // 2] * 0.02
+
+
+def memory_text(found: list[dict]) -> str:
+    if not found:
+        return "No app's memory is climbing steadily."
+    return "Memory climbing since the last restart:\n" + "\n".join(
+        f"- {f['id']}: {f['from_mb']} MB to {f['to_mb']} MB over {f['days']} days (+{f['pct']}%)" for f in found)
+
+
+# ---- sign-ins --------------------------------------------------------------------------------------
+
+def read_url(path: Path = GATEWAY_ENV) -> str | None:
+    try:
+        for line in Path(path).read_text(encoding="utf-8-sig").splitlines():
+            if line.startswith("DATABASE_URL="):
+                return line.split("=", 1)[1].strip()
+    except OSError:
+        pass
+    return None
+
+
+def read_signins(url: str, since_ms: int) -> list[dict]:
+    """The gateway's sign-in records since a time, newest first. Read-only: a READ ONLY transaction,
+    one SELECT, nothing else (the gateway owns this table)."""
+    import psycopg
+    kw = {"connect_timeout": 5, "application_name": "nova-ops-watch",
+          "options": "-c statement_timeout=10000 -c default_transaction_read_only=on"}
+    if urlsplit(url).hostname == "localhost" and "hostaddr=" not in url:
+        kw["hostaddr"] = "127.0.0.1"
+    with psycopg.connect(url, **kw) as conn:
+        conn.read_only = True
+        rows = conn.execute("SELECT value FROM sphere_state WHERE kind = 'signins' AND (value->>'at')::bigint >= %s",
+                            (int(since_ms),)).fetchall()
+    out = [r[0] if isinstance(r[0], dict) else json.loads(r[0]) for r in rows]
+    return sorted(out, key=lambda e: -int(e.get("at") or 0))
+
+
+def _clean(value, limit=60) -> str:
+    text = re.sub(r"[\x00-\x1f\x7f]", " ", str(value or "")).strip()
+    return text[:limit]
+
+
+def signin_summary(events: list[dict], days: int, older: list[dict] | None = None) -> dict:
+    """Counts and the notable entries. `older` = records from before the window (to tell new addresses)."""
+    by_outcome, fail_ips, countries = {}, {}, {}
+    for e in events:
+        by_outcome[e.get("outcome") or "?"] = by_outcome.get(e.get("outcome") or "?", 0) + 1
+        if e.get("outcome") in ("failure", "blocked"):
+            ip = _clean(e.get("ip"), 45)
+            fail_ips[ip] = fail_ips.get(ip, 0) + 1
+            c = _clean(e.get("country"), 4) or "?"
+            countries[c] = countries.get(c, 0) + 1
+    seen = {e.get("ip") for e in older or []}
+    new_ips = []
+    for e in sorted(events, key=lambda e: int(e.get("at") or 0)):
+        if e.get("outcome") == "success" and e.get("ip") not in seen:
+            seen.add(e.get("ip"))
+            new_ips.append(e)
+    failures = [e for e in events if e.get("outcome") in ("failure", "blocked")][:8]
+    return {"days": days, "total": len(events), "by_outcome": by_outcome,
+            "fail_ips": sorted(fail_ips.items(), key=lambda kv: -kv[1])[:5],
+            "fail_countries": sorted(countries.items(), key=lambda kv: -kv[1])[:5],
+            "new_addresses": [_row(e) for e in new_ips[-5:]] if older is not None else [],
+            "recent_failures": [_row(e) for e in failures]}
+
+
+def _row(e: dict) -> str:
+    at = datetime.fromtimestamp(int(e.get("at") or 0) / 1000).strftime("%m-%d %H:%M")
+    parts = [at, _clean(e.get("outcome"), 10), _clean(e.get("method"), 20), _clean(e.get("reason"), 40),
+             "user " + _clean(e.get("user"), 40) if e.get("user") else "", _clean(e.get("ip"), 45),
+             _clean(e.get("country"), 4), _clean(e.get("device"), 40), _clean(e.get("site"), 40)]
+    flags = e.get("flags")
+    if flags:
+        parts.append("flags " + _clean(",".join(map(str, flags)) if isinstance(flags, list) else flags, 40))
+    return " | ".join(p for p in parts if p)
+
+
+def signin_text(s: dict) -> str:
+    counts = ", ".join(f"{n} {k}" for k, n in sorted(s["by_outcome"].items())) or "none"
+    lines = [f"Gateway sign-in attempts, last {s['days']} days: {s['total']} ({counts})."]
+    if s["fail_ips"]:
+        lines.append("Failed or blocked by address: " + ", ".join(f"{ip} x{n}" for ip, n in s["fail_ips"]) + ".")
+    if s["fail_countries"]:
+        lines.append("Failed by country: " + ", ".join(f"{c} x{n}" for c, n in s["fail_countries"]) + ".")
+    if s["new_addresses"]:
+        lines.append("Successful sign-ins from addresses not seen before in the log:")
+        lines += [f"- {r}" for r in s["new_addresses"]]
+    if s["recent_failures"]:
+        lines.append("Newest failures:")
+        lines += [f"- {r}" for r in s["recent_failures"]]
+    lines.append("The gateway already DMs each lockout, new address and repeated failure as it happens; full "
+                 "log under Sign-in activity in the auth portal.")
+    return "\n".join(lines)
+
+
+# ---- alert bookkeeping -----------------------------------------------------------------------------
+
+def reconcile(state: dict, problems: list[tuple[str, str]], now: float, clear_after: dict | None = None):
+    """Which problems are new (to tell) and which are over (to tell as cleared).
+    state["open"] = {key: {"text", "since", "last_seen"}}. A key whose prefix is in clear_after is called
+    over only after that many seconds without being seen (memory growth flickers near its threshold)."""
+    open_ = state.setdefault("open", {})
+    seen = {}
+    for key, text in problems:
+        seen[key] = text
+    new = []
+    for key, text in seen.items():
+        if key in open_:
+            open_[key].update(text=text, last_seen=now)
+        else:
+            open_[key] = {"text": text, "since": now, "last_seen": now}
+            new.append(text)
+    cleared = []
+    for key in list(open_):
+        if key in seen:
+            continue
+        wait = next((secs for prefix, secs in (clear_after or {}).items() if key.startswith(prefix)), 0)
+        if now - open_[key]["last_seen"] >= wait:
+            cleared.append(open_.pop(key)["text"])
+    return new, cleared

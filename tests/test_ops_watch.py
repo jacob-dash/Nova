@@ -1,0 +1,345 @@
+"""The ops watcher (app/ops_watch.py, plugins/ops_watch.py): fixtures only, no cluster, network or live data."""
+import asyncio
+import json
+import os
+import tempfile
+import time
+import unittest
+from pathlib import Path
+from types import SimpleNamespace
+from unittest import mock
+
+import tests  # noqa: F401  (throwaway schema, empty registry)
+from app import discord_outbox, ops_watch as ops
+
+CONF = dict(ops.DEFAULTS)
+DAY = 86400
+
+
+def make_backup(root: Path, day: str, sizes: dict, mtime: float, tmp=()):
+    d = root / day
+    d.mkdir(parents=True, exist_ok=True)
+    for app, size in sizes.items():
+        f = d / f"{app}.dump"
+        f.write_bytes(b"x" * size)
+        os.utime(f, (mtime, mtime))
+    for app in tmp:
+        (d / f"{app}.dump.tmp").write_bytes(b"x")
+    return d
+
+
+class Backups(unittest.TestCase):
+    def setUp(self):
+        self.dir = Path(tempfile.mkdtemp())
+        self.now = time.time()
+
+    def keys(self, status):
+        return [k for k, _ in status["problems"]]
+
+    def test_no_backups(self):
+        self.assertEqual(self.keys(ops.backup_status(self.dir, CONF, self.now)), ["backup:none"])
+
+    def test_fresh_backup_is_fine(self):
+        make_backup(self.dir, "2026-12-12", {"nova": 100000, "crm": 2000}, self.now - DAY - 600)
+        make_backup(self.dir, "2026-12-13", {"nova": 100500, "crm": 2100}, self.now - 3600)
+        status = ops.backup_status(self.dir, CONF, self.now)
+        self.assertEqual(status["problems"], [])
+        self.assertEqual(status["folder"], "2026-12-13")
+        self.assertIn("2026-12-13", ops.backup_text(status))
+
+    def test_stale_backup(self):
+        make_backup(self.dir, "2026-12-11", {"nova": 1000}, self.now - 2 * DAY)
+        self.assertIn("backup:stale", self.keys(ops.backup_status(self.dir, CONF, self.now)))
+
+    def test_leftover_tmp_missing_and_shrunk(self):
+        make_backup(self.dir, "2026-12-12", {"nova": 200000, "crm": 5000, "west": 3000}, self.now - DAY)
+        make_backup(self.dir, "2026-12-13", {"nova": 50000, "west": 3000}, self.now - 600, tmp=["crm"])
+        keys = self.keys(ops.backup_status(self.dir, CONF, self.now))
+        self.assertIn("backup:failed", keys)
+        self.assertNotIn("backup:missing", keys)      # crm is told as failed, not also as missing
+        self.assertIn("backup:shrunk:nova", keys)
+
+    def test_small_dumps_never_count_as_shrunk(self):
+        make_backup(self.dir, "2026-12-12", {"vpn": 4000}, self.now - DAY)
+        make_backup(self.dir, "2026-12-13", {"vpn": 1000}, self.now - 600)
+        self.assertEqual(self.keys(ops.backup_status(self.dir, CONF, self.now)), [])
+
+    def test_missing_database(self):
+        make_backup(self.dir, "2026-12-12", {"nova": 1000, "orbi": 1000}, self.now - DAY)
+        make_backup(self.dir, "2026-12-13", {"nova": 1000}, self.now - 600)
+        self.assertIn("backup:missing", self.keys(ops.backup_status(self.dir, CONF, self.now)))
+
+
+def iso(t):
+    return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(t))
+
+
+class Restore(unittest.TestCase):
+    now = 1_800_000_000
+
+    def result(self, age_days=1, **dbs):
+        dbs = dbs or {"nova": {"ok": True, "tables": 9, "rows": 7000}}
+        return {"at": iso(self.now - age_days * DAY), "finished": iso(self.now - age_days * DAY + 20), "ok": True,
+                "folder": "2026-12-13", "databases": dbs}
+
+    def keys(self, status):
+        return [k for k, _ in status["problems"]]
+
+    def test_never_ran(self):
+        self.assertEqual(self.keys(ops.restore_status(None, CONF, None, self.now)), ["restore:none"])
+
+    def test_recent_good_result(self):
+        status = ops.restore_status(self.result(), CONF, None, self.now)
+        self.assertEqual(status["problems"], [])
+        self.assertEqual(status["tables"], {"nova": 9})
+        self.assertIn("1 of 1 databases", ops.restore_text(self.result(), status, self.now))
+
+    def test_old_result(self):
+        self.assertIn("restore:stale", self.keys(ops.restore_status(self.result(age_days=40), CONF, None, self.now)))
+
+    def test_failed_database(self):
+        r = self.result(nova={"ok": True, "tables": 9}, crm={"ok": False, "tables": 0, "error": "x"})
+        self.assertIn("restore:failed", self.keys(ops.restore_status(r, CONF, None, self.now)))
+
+    def test_empty_database_is_not_a_failure(self):
+        r = self.result(vpn={"ok": True, "tables": 0, "rows": 0})
+        self.assertEqual(ops.restore_status(r, CONF, None, self.now)["problems"], [])
+
+    def test_table_count_drop(self):
+        r = self.result(nova={"ok": True, "tables": 5})
+        self.assertIn("restore:tables:nova", self.keys(ops.restore_status(r, CONF, {"nova": 9}, self.now)))
+
+    def test_whole_job_error(self):
+        r = {"at": iso(self.now), "ok": False, "folder": None, "error": "no backup folder", "databases": {}}
+        self.assertIn("restore:failed", self.keys(ops.restore_status(r, CONF, None, self.now)))
+
+
+class Drift(unittest.TestCase):
+    def test_image_commit(self):
+        self.assertEqual(ops.image_commit("registry.sphere:5000/west:20261211-044253-08ac3e83b6-dirty"),
+                         ("08ac3e83b6", True))
+        self.assertEqual(ops.image_commit("registry.sphere:5000/gateway:20261213-171016-8092ce542f"),
+                         ("8092ce542f", False))
+        self.assertIsNone(ops.image_commit("registry.sphere:5000/anime:20261211-044307-nogit"))
+        self.assertIsNone(ops.image_commit("ghcr.io/techarohq/anubis@sha256:abc"))
+
+    def test_workloads_take_the_first_own_image(self):
+        doc = {"items": [
+            {"metadata": {"name": "newsmap"}, "spec": {"template": {"spec": {"containers": [
+                {"image": "registry.sphere:5000/newsmap:20261212-192244-28452f332b-dirty"},
+                {"image": "ghcr.io/techarohq/anubis@sha256:5f"}]}}}},
+            {"metadata": {"name": "anubis"}, "spec": {"template": {"spec": {"containers": [
+                {"image": "ghcr.io/techarohq/anubis@sha256:5f"}]}}}}]}
+        self.assertEqual(ops.workloads(doc), {"newsmap": "registry.sphere:5000/newsmap:20261212-192244-28452f332b-dirty"})
+
+    def fake_git(self, behind, known=True):
+        def run(repo, *args, timeout=20):
+            if args[0] == "rev-parse":
+                return "f" * 40
+            if args[0] == "cat-file":
+                return "" if known else None
+            if args[0] == "rev-list":
+                return str(behind)
+            if args[0] == "log":
+                return "\n".join(f"change {i}" for i in range(min(behind, 5)))
+            return None
+        return run
+
+    def test_behind(self):
+        row = ops.drift_row("west", "08ac3e83b6", True, Path("."), "", git_fn=self.fake_git(4))
+        self.assertEqual(row["behind"], 4)
+        self.assertEqual(len(row["subjects"]), 4)
+        text = ops.drift_text([row])
+        self.assertIn("west: 4 commits behind", text)
+        self.assertIn("uncommitted changes: west", text)
+        self.assertIn("**Deploy drift**", ops.drift_digest([row]))
+
+    def test_up_to_date(self):
+        row = ops.drift_row("gateway", "8092ce542f", False, Path("."), "", git_fn=self.fake_git(0))
+        self.assertEqual(row["behind"], 0)
+        self.assertEqual(ops.drift_digest([row]), "")
+        self.assertIn("newest commit", ops.drift_text([row]))
+
+    def test_unknown_commit(self):
+        row = ops.drift_row("donut", "aa86ddbc18", True, Path("."), "hub-go", git_fn=self.fake_git(0, known=False))
+        self.assertIsNone(row["behind"])
+        self.assertIn("not in the repo", row["note"])
+
+    def test_no_commit(self):
+        row = ops.drift_row("anime", None, False, Path("."), "")
+        self.assertIn("no build commit", row["note"])
+
+    def test_real_git_on_this_repo(self):
+        head = ops.git(Path(__file__).resolve().parent.parent, "rev-parse", "HEAD")
+        self.assertTrue(head and len(head) == 40)
+        row = ops.drift_row("nova", head, False, Path(__file__).resolve().parent.parent, "")
+        self.assertEqual(row["behind"], 0)
+
+
+class Memory(unittest.TestCase):
+    now = 1_800_000_000
+
+    def series(self, values, step=6 * 3600):
+        start = self.now - step * (len(values) - 1)
+        return [[start + i * step, 0.1, 1.0, v, v] for i, v in enumerate(values)]
+
+    def test_steady_rise_is_found(self):
+        doc = {"time": self.now, "series": {"leaky": self.series([100 + 6 * i for i in range(24)])}}
+        found = ops.memory_growth(doc, CONF, self.now)
+        self.assertEqual([f["id"] for f in found], ["leaky"])
+        self.assertIn("leaky", ops.memory_text(found))
+
+    def test_restart_resets_the_count(self):
+        values = [100 + 10 * i for i in range(20)] + [90, 92, 91, 93]
+        doc = {"time": self.now, "series": {"app": self.series(values)}}
+        self.assertEqual(ops.memory_growth(doc, CONF, self.now), [])
+
+    def test_flat_and_noisy_are_not_leaks(self):
+        noisy = [200 + (30 if i % 2 else -30) for i in range(24)]
+        doc = {"time": self.now, "series": {"flat": self.series([150] * 24), "noisy": self.series(noisy)}}
+        self.assertEqual(ops.memory_growth(doc, CONF, self.now), [])
+
+    def test_small_growth_and_totals_skipped(self):
+        doc = {"time": self.now, "series": {"tiny": self.series([10 + i for i in range(24)]),
+                                            "_pc": self.series([1000 + 100 * i for i in range(24)]),
+                                            "k8s": self.series([1000 + 100 * i for i in range(24)])}}
+        self.assertEqual(ops.memory_growth(doc, CONF, self.now), [])
+
+    def test_gone_series_skipped(self):
+        rows = self.series([100 + 10 * i for i in range(24)])
+        rows = [[t - 3 * DAY, *rest] for t, *rest in rows]
+        self.assertEqual(ops.memory_growth({"series": {"old": rows}}, CONF, self.now), [])
+
+
+class Signins(unittest.TestCase):
+    def ev(self, at, outcome, ip, **kw):
+        return {"at": at, "outcome": outcome, "ip": ip, "method": "passkey", **kw}
+
+    def test_summary(self):
+        now = int(time.time() * 1000)
+        older = [self.ev(now - 30 * DAY * 1000, "success", "1.1.1.1")]
+        recent = [self.ev(now - 1000, "failure", "6.6.6.6", country="XX", user="evil\x1b[31m", reason="bad key"),
+                  self.ev(now - 2000, "success", "1.1.1.1"),
+                  self.ev(now - 3000, "success", "2.2.2.2", device="Firefox on Linux")]
+        s = ops.signin_summary(recent, 7, older)
+        self.assertEqual(s["by_outcome"], {"failure": 1, "success": 2})
+        self.assertEqual(s["fail_ips"], [("6.6.6.6", 1)])
+        self.assertEqual(len(s["new_addresses"]), 1)
+        self.assertIn("2.2.2.2", s["new_addresses"][0])
+        text = ops.signin_text(s)
+        self.assertNotIn("\x1b", text)
+        self.assertIn("6.6.6.6 x1", text)
+
+    def test_read_url(self):
+        f = Path(tempfile.mkdtemp()) / "gateway.env"
+        f.write_text("DATABASE_URL=postgresql://u:p@localhost:5432/gateway?sslmode=verify-full\nDATABASE_POOL_URL=x\n")
+        self.assertTrue(ops.read_url(f).startswith("postgresql://"))
+        self.assertIsNone(ops.read_url(f.parent / "none.env"))
+
+
+class Reconcile(unittest.TestCase):
+    def test_new_then_cleared(self):
+        state = {}
+        new, cleared = ops.reconcile(state, [("a", "A broke")], 100)
+        self.assertEqual((new, cleared), (["A broke"], []))
+        new, cleared = ops.reconcile(state, [("a", "A broke")], 200)
+        self.assertEqual((new, cleared), ([], []))
+        new, cleared = ops.reconcile(state, [], 300)
+        self.assertEqual((new, cleared), ([], ["A broke"]))
+
+    def test_clear_delay(self):
+        state = {}
+        ops.reconcile(state, [("memory:x", "x grows")], 0, {"memory:": 3600})
+        self.assertEqual(ops.reconcile(state, [], 1800, {"memory:": 3600}), ([], []))
+        self.assertEqual(ops.reconcile(state, [], 4000, {"memory:": 3600}), ([], ["x grows"]))
+
+
+class Plugin(unittest.TestCase):
+    """The watcher round: problems in, one DM out, and nothing more on the next round."""
+
+    @classmethod
+    def setUpClass(cls):
+        import importlib
+        cls.plugin = importlib.import_module("plugins.ops_watch")
+
+    def test_round_posts_once_and_clears(self):
+        data = Path(tempfile.mkdtemp())
+        backups = Path(tempfile.mkdtemp())
+        now = time.time()
+        make_backup(backups, "2026-12-10", {"nova": 1000}, now - 3 * DAY)
+        ctx = SimpleNamespace(data_dir=data, cfg={"ops_watch": {"backup_dir": str(backups)}})
+        conf = ops.settings(ctx.cfg)
+
+        async def no_metrics(ctx, conf):
+            return {"series": {}}
+
+        with mock.patch.object(self.plugin, "memory_doc", no_metrics), \
+                mock.patch.object(self.plugin, "_quiet", lambda ctx: False):
+            problems = asyncio.run(self.plugin.look(ctx, conf, now))
+            keys = [k for k, _ in problems]
+            self.assertIn("backup:stale", keys)
+            self.assertIn("restore:none", keys)
+            sent = discord_outbox.waiting(data)
+            self.assertEqual(len(sent), 1)
+            self.assertIn("**Ops watch**", sent[0]["text"])
+            self.assertNotIn(str(backups), sent[0]["text"])
+            asyncio.run(self.plugin.look(ctx, conf, now + 60))
+            self.assertEqual(len(discord_outbox.waiting(data)), 1)
+            # Fixed: a fresh backup and a good restore test.
+            make_backup(backups, "2026-12-13", {"nova": 1000}, now)
+            (backups / "restore-check.json").write_text(json.dumps(
+                {"at": iso(now), "finished": iso(now), "ok": True, "folder": "2026-12-13",
+                 "databases": {"nova": {"ok": True, "tables": 9, "rows": 10}}}))
+            asyncio.run(self.plugin.look(ctx, conf, now + 120))
+            sent = discord_outbox.waiting(data)
+            self.assertEqual(len(sent), 2)
+            self.assertIn("back to normal", sent[1]["text"])
+
+    def test_quiet_hours_hold_then_send(self):
+        data = Path(tempfile.mkdtemp())
+        backups = Path(tempfile.mkdtemp())
+        ctx = SimpleNamespace(data_dir=data, cfg={"ops_watch": {"backup_dir": str(backups)}})
+        conf = ops.settings(ctx.cfg)
+
+        async def no_metrics(ctx, conf):
+            return {"series": {}}
+
+        with mock.patch.object(self.plugin, "memory_doc", no_metrics):
+            with mock.patch.object(self.plugin, "_quiet", lambda ctx: True):
+                asyncio.run(self.plugin.look(ctx, conf))
+            self.assertEqual(discord_outbox.waiting(data), [])
+            with mock.patch.object(self.plugin, "_quiet", lambda ctx: False):
+                asyncio.run(self.plugin.look(ctx, conf))
+            sent = discord_outbox.waiting(data)
+            self.assertEqual(len(sent), 1)
+            self.assertIn("held over quiet hours", sent[0]["text"])
+
+    def test_digest_once_a_day(self):
+        data = Path(tempfile.mkdtemp())
+        ctx = SimpleNamespace(data_dir=data, cfg={})
+        conf = dict(ops.DEFAULTS, digest_hour=0)
+        rows = [{"app": "west", "behind": 2, "subjects": ["fix"], "dirty_build": False, "note": ""}]
+
+        async def fake_rows(ctx, conf):
+            return rows
+
+        with mock.patch.object(self.plugin, "drift_rows", fake_rows), \
+                mock.patch.object(self.plugin, "_quiet", lambda ctx: False):
+            now = time.time()
+            self.assertIn("west", asyncio.run(self.plugin.maybe_digest(ctx, conf, now)))
+            self.assertIsNone(asyncio.run(self.plugin.maybe_digest(ctx, conf, now + 60)))
+            self.assertEqual(len(discord_outbox.waiting(data)), 1)
+            # Next day, same list: not sent again within the repeat window.
+            asyncio.run(self.plugin.maybe_digest(ctx, conf, now + DAY))
+            self.assertEqual(len(discord_outbox.waiting(data)), 1)
+
+    def test_tool_unknown_action_and_signins_without_settings(self):
+        ctx = SimpleNamespace(data_dir=Path(tempfile.mkdtemp()), cfg={})
+        out = asyncio.run(self.plugin.ops_watch_tool({"action": "bogus"}, ctx))
+        self.assertIn("Unknown action", out)
+        with mock.patch.object(ops, "read_url", lambda: None):
+            self.assertIn("not readable", asyncio.run(self.plugin.ops_watch_tool({"action": "signins"}, ctx)))
+
+
+if __name__ == "__main__":
+    unittest.main()

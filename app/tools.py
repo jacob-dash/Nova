@@ -383,7 +383,7 @@ def _deferred_note():
     # to know that a hotels tool exists before she reaches for web_search.
     listing = "\n".join(f"- {g}: {', '.join(sorted(n))}" for g, n in groups.items())
     return ("## Tools you call through use_tool\n"
-            "These are not shown to you directly. When a request fits one, get its arguments "
+            "These are not shown to you. When a request fits one, get its arguments "
             "from find_tools (a few words or its name), then run it with use_tool. "
             "Prefer them to web_search for prices, travel, lookups and the user's own apps, "
             "and to run_powershell for anything one of them does. Never say you cannot do something "

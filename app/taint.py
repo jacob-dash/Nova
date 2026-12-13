@@ -93,6 +93,7 @@ SOURCES = {
 SOURCE_WHEN = {
     "sphere_app": ("action", {"logs"}),                           # status is her own monitor's view
     "windows_accessibility": ("action", {"windows", "inspect"}),  # window titles and control text (web pages, chats)
+    "ops_watch": ("action", {"signins"}),                         # sign-in records carry what strangers typed (user names)
 }
 # Tools whose results are the owner's own data or Nova's own, never a stranger's words. Every tool
 # is in exactly one of SOURCES, SOURCE_WHEN, OWN_RESULTS and PATH_SOURCES (tests/test_taint.py), and a
@@ -174,6 +175,7 @@ ACTING_WHEN = {
     "parity_watch": ("action", {"check", "dismiss", "pause", "resume"}),
     "sphere_app": ("action", {"restart"}),
     "usage_watch": ("enabled", None),
+    "ops_watch": ("action", {"run_restore_test"}),                    # starts a job in the cluster
     "newsmap_notes": ("action", {"add", "move", "edit"}),
     "trigger_manage": ("action", {"add", "edit", "pause", "resume", "delete", "test", "run_action"}),
 }
