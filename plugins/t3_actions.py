@@ -14,7 +14,9 @@ and she is told what it waits on now.
 
 Both are in taint.ACTING: a turn that has read an agent's own words cannot
 approve that agent's request; the user's next message can."""
-from app import t3_live, toolkit
+import asyncio
+
+from app import t3_live, t3_queue, toolkit
 
 GUIDE = ("When a T3 Code agent waits on the user (you were told, coding_agents shows it, or the user replies to a "
          "'Needs you' Discord post), and the user says to approve, allow, go ahead, decline or deny it, or answers "
@@ -82,7 +84,21 @@ async def t3_answer(args, ctx):
     keywords=["stop", "cancel", "kill", "agent", "t3"],
 )
 async def t3_stop(args, ctx):
+    if t3_queue.ID.fullmatch(str(args["thread"]).strip().lower()):   # a job that waits its turn (app/t3_queue.py)
+        return t3_queue.shared(ctx).cancel(args["thread"])
     try:
         return await t3_live.stop(args["thread"], str(args.get("reason") or "Stopped from Nova"))
     except (t3_live.Refused, ValueError) as e:
         return f"Not stopped: {e}"
+
+
+@toolkit.background
+async def t3_queue_loop(ctx):
+    """Start the jobs that wait their turn (t3_start with after). Looks only while something waits."""
+    queue = t3_queue.shared(ctx)
+    while not queue.store.db.ready:
+        await asyncio.sleep(5)
+    while True:
+        await asyncio.sleep(t3_queue.LOOK_EVERY)
+        if queue.waiting():
+            await queue.tick()

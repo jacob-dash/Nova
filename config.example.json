@@ -37,8 +37,14 @@
   },
   "avatar_model": "model/hiyori/Hiyori.model3.json",
   "sleep_after_minutes": 3,
-  "max_context_messages": 50,
-  "max_context_chars": 14000,
+  "max_context_messages": 80,
+  "max_context_chars": 30000,
+  "summary_words": 400,
+  "memory": {
+    "recall": true,
+    "harvest": true
+  },
+  "outside_leeway": true,
   "command_timeout_seconds": 120,
   "virustotal_key_file": "",
   "urlscan_key_file": "",

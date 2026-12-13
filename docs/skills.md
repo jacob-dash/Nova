@@ -154,6 +154,21 @@ evidence replaces a line it contradicts. Ask her "what's your model of me" to se
 her a line is wrong to have it corrected, and "put it back" undoes the last change (tool
 `user_model`). `"user_model": {"on": false}` stops it and takes it out of her instructions.
 
+Two more things happen without her being asked (`app/recall.py`):
+
+- **Older conversation is looked up for every message.** Before she answers, the conversation
+  already folded into the summary is searched for the words of your message, and up to four
+  matching lines (yours and hers, with dates, never tool results) are put in that turn's context.
+  One indexed query of a few milliseconds, no model call. `"memory": {"recall": false}` stops it.
+- **Lasting facts are saved when the summary is written.** One more call of the chat model reads
+  only what you said in that stretch and saves up to three facts, as `remember` would: who you
+  are, people and pets, standing preferences, projects, dated plans. Nothing that is already
+  remembered, a one-off request, a secret, or a line that would loosen her rules. She stops
+  adding at 60; edit or delete them like any memory. `"memory": {"harvest": false}` stops it.
+
+The summary itself is 400 words unless `"summary_words"` says otherwise, and drops a topic once
+it was finished.
+
 ## Undo for file writes
 
 Each time `write_file` is about to replace a file, the old content (or the fact that there was no
