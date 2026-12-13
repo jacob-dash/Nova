@@ -518,8 +518,10 @@ async def notes(cfg: dict, action: str = "list", title: str = "", body: str = ""
             return "Nothing to save: a note needs a title or a body."
         note = await _request(cfg, "POST", "/api/notes", body={"title": title, "body": body}, private=True, what="notes")
         return f"Saved the note '{_note_title(note)}' in NewsMap ({len(note.get('body') or '')} characters of text)."
+    if action == "board":
+        return await board(cfg, query)
     if action != "list":
-        return f"Unknown action '{action}'. Use 'list' or 'add'."
+        return f"Unknown action '{action}'. Use 'list', 'board' or 'add'."
 
     found = (await _request(cfg, "GET", "/api/notes", private=True, what="notes"))["notes"]
     if not found:
@@ -544,3 +546,64 @@ async def notes(cfg: dict, action: str = "list", title: str = "", body: str = ""
             text = text[:room] + f"\n(cut here: the note is {len(text)} characters long)"
         blocks.append(f"## {_note_head(n)}\n{text}")
     return _fit(f"Notes mentioning '{query}':", blocks, len(hits))
+
+
+# ---- Work board (read only) ----
+# NewsMap keeps the board sealed with the notes key, which never leaves its
+# process: GET /api/board opens it there and answers Nova's notes key from this
+# PC only. Nova only reads it here; she never edits, moves or deletes a card.
+BOARD_ORDER = ("todo", "inprogress", "backlog", "done")   # what is on hand first
+
+
+def _board_column(word: str, columns: dict) -> str | None:
+    """A column the query names ('to do', 'In Progress', 'doing'), or None."""
+    k = "".join(c for c in str(word or "").lower() if c.isalpha())
+    k = {"doing": "inprogress", "progress": "inprogress", "wip": "inprogress",
+         "complete": "done", "completed": "done", "finished": "done"}.get(k, k)
+    return k if k in columns else None
+
+
+def _card_head(card: dict, columns: dict) -> str:
+    title = " ".join(str(card.get("title") or "").split()) or "(untitled)"
+    due = f", due {card['due']}" if card.get("due") else ""
+    return f"{title} [{columns.get(card.get('column'), card.get('column') or '?')}{due}]"
+
+
+async def board(cfg: dict, query: str = "") -> str:
+    """The NewsMap work board's cards: title, column, due date and details."""
+    found = await _request(cfg, "GET", "/api/board", private=True, what="work board") or {}
+    columns = {c.get("id"): c.get("name") or c.get("id") for c in found.get("columns") or [] if c.get("id")}
+    cards = [c for c in found.get("tasks") or [] if isinstance(c, dict)]
+    if not cards:
+        return "The NewsMap work board has no cards."
+    order = {cid: i for i, cid in enumerate(dict.fromkeys([*BOARD_ORDER, *columns]))}
+    cards.sort(key=lambda c: (order.get(c.get("column"), 99), c.get("rank") or 0))
+    counts = ", ".join(f"{name} {sum(1 for c in cards if c.get('column') == cid)}" for cid, name in columns.items())
+
+    query = str(query or "").strip()
+    column = _board_column(query, columns)
+    if not query:
+        lines = []
+        for c in cards:
+            detail = " ".join(str(c.get("body") or "").split())
+            lines.append(f"- {_card_head(c, columns)}{': ' + detail[:120] + ('...' if len(detail) > 120 else '') if detail else ''}")
+        header = (f"NewsMap work board, {len(cards)} cards ({counts}). Give a query (words or a column) "
+                  "to read cards in full:")
+        return _fit(header, lines, len(cards))
+
+    if column:
+        hits, label = [c for c in cards if c.get("column") == column], f"in {columns[column]}"
+    else:
+        terms = query.lower().split()
+        hits = [c for c in cards if all(t in f"{c.get('title', '')} {c.get('body', '')}".lower() for t in terms)]
+        label = f"mentioning '{query}'"
+    if not hits:
+        return f"No card {label}. The board has {len(cards)} cards ({counts})."
+    room = max(400, (MAX_CHARS - 200) // min(len(hits), 5))
+    blocks = []
+    for c in hits:
+        text = str(c.get("body") or "").strip() or "(no details)"
+        if len(text) > room:
+            text = text[:room] + f"\n(cut here: the card is {len(text)} characters long)"
+        blocks.append(f"## {_card_head(c, columns)}\n{text}")
+    return _fit(f"Board cards {label}:", blocks, len(hits))
