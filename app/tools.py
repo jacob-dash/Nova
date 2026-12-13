@@ -246,16 +246,16 @@ TOOLS = [
     ),
     _fn(
         "newsmap_notes",
-        "Read or add to the user's notes in NewsMap, live. action 'list' returns "
-        "every note's title and first words, or with a query the full text of the "
-        "notes that mention it. 'board' reads the work board's cards (column, due, "
-        "details), read-only. 'add' saves a new note from a title and a body. Never "
-        "edit NewsMap's files for a note or hand one to a coding agent.",
+        "The user's NewsMap notes and work board, live: list/add notes; 'board' "
+        "reads cards; move/edit a card (column; title, body, due). Never edit "
+        "NewsMap's files or hand a note to a coding agent.",
         {
-            "action": ("string", "'list' or 'board' to read, 'add' to save a note"),
-            "title": ("string", "For add: the note's title, one short line"),
-            "body": ("string", "For add: the note's text, in the user's own words"),
-            "query": ("string", "For list/board, optional: words (or a board column) to read in full"),
+            "action": ("string", "list, board, add, move or edit"),
+            "title": ("string", "Note or new card title"),
+            "body": ("string", "Note text (user's words) or card details"),
+            "query": ("string", "list/board: words or column; move/edit: the card"),
+            "column": ("string", "move: Backlog, To Do, In Progress or Done"),
+            "due": ("string", "edit: YYYY-MM-DD or none"),
         },
         ["action"],
     ),
@@ -1009,7 +1009,8 @@ async def run_tool(name: str, args: dict, memory, cfg) -> str:
             return _clip(await newsmap.anime_remove(cfg, args.get("title") or "", args.get("media_id")))
         if name == "newsmap_notes":
             return _clip(await newsmap.notes(
-                cfg, args["action"], args.get("title") or "", args.get("body") or "", args.get("query") or ""
+                cfg, args["action"], args.get("title") or "", args.get("body") or "", args.get("query") or "",
+                column=args.get("column") or "", due=args.get("due") or "",
             ))
         if name == "web_search":
             return await web.search(args["query"])

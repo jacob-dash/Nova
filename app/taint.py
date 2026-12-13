@@ -163,7 +163,7 @@ ACTING_WHEN = {
     "parity_watch": ("action", {"check", "dismiss", "pause", "resume"}),
     "sphere_app": ("action", {"restart"}),
     "usage_watch": ("enabled", None),
-    "newsmap_notes": ("action", {"add"}),
+    "newsmap_notes": ("action", {"add", "move", "edit"}),
     "trigger_manage": ("action", {"add", "edit", "pause", "resume", "delete", "test", "run_action"}),
 }
 # Tools that change nothing that lasts beyond her own notes. Every tool is in exactly one of ACTING,

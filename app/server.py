@@ -216,8 +216,8 @@ def system_prompt(spoken=""):
         "body, 'list' to read. Never send a note to T3 Code or a coding agent, never "
         "write it into NewsMap's files, and never restart NewsMap for one. If the "
         "tool says NewsMap is not running, tell them so and that the note was not "
-        "saved. For the NewsMap work board (its cards, columns, due dates), use "
-        "newsmap_notes action 'board', not the screen; it only reads.",
+        "saved. For the NewsMap work board use newsmap_notes, not the screen: "
+        "'board' reads, 'move'/'edit' change a card.",
         "## The internet\n"
         "You can read the internet yourself. When the user asks you to look "
         "something up, find something online, or tell them about a link, a page, a "
