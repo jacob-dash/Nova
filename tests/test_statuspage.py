@@ -207,6 +207,19 @@ class StatusPortTest(unittest.TestCase):
         self.assertEqual(moved.names["west"], "Films")
         self.assertNotIn("vpn", LAYOUT.public)
 
+    def test_tools_row_has_a_title_and_colour_and_a_mode_override_hides_a_public_site(self):
+        cfg = dict(REGISTRY, services=REGISTRY["services"] + [
+            {"id": "vpn", "public": True, "status_group": "tools", "status_order": 1, "status_name": "VPN"},
+            {"id": "partychat", "mode": "enforce"}])
+        moved = statuspage.layout(cfg)
+        self.assertIn(("tools", "Tools", ("vpn",)), moved.groups)
+        self.assertEqual(moved.groups[-1][0], "tools")   # after games, in GROUP_NAMES order
+        self.assertIn("tools", statuspage.GROUP_COLORS)
+        # a site the gateway serves publicly (mode public) can still be kept to the owner's view
+        self.assertIn("partychat", moved.public)
+        self.assertNotIn("partychat", moved.signed_out)
+        self.assertNotIn("vpn", moved.signed_out)
+
     def test_headers_keep_files_fresh_and_out_of_search(self):
         for path in ("/", "/dashboard.js", "/api/dashboard"):
             r = self.public.get(path)

@@ -106,11 +106,11 @@ OPEN_MODES = ("public", "sso")
 # The rows, in page order, and their titles. A group named by a service but not here comes after,
 # titled with its id. A group is as well as its worst member.
 GROUP_NAMES = (("home", "spherein.space"), ("newsmap", "NewsMap"), ("nova", "Nova"), ("flights", "Flights"),
-               ("media", "Media"), ("games", "Games"), ("relays", "Relays"))
+               ("media", "Media"), ("games", "Games"), ("relays", "Relays"), ("tools", "Tools"))
 # Each row's colour in the charts. Sent with the groups a visitor is shown, not listed in status.js,
 # so the page's files name no group a signed-out visitor cannot see.
 GROUP_COLORS = {"home": "#c26b3d", "newsmap": "#3987e5", "nova": "#199e70", "flights": "#2aa7d6",
-                "media": "#d9518f", "games": "#a66bd6", "relays": "#7280e0"}
+                "media": "#d9518f", "games": "#a66bd6", "relays": "#7280e0", "tools": "#c9a227"}
 
 
 class Layout(NamedTuple):
