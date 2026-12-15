@@ -430,7 +430,133 @@ const Avatar = (() => {
   }
 
   const RETRY_MS = [2000, 5000, 10000, 30000];   // waits between attempts; the last one repeats
-  const CONTEXT_WAIT_MS = 6000, LOAD_WAIT_MS = 45000;
+  const WATCH_MS = 1000;                         // how often keep() looks at her (see there)
+  // contextWaitMs: how long a lost graphics context may stay lost before she is built again.
+  // calmMs: how long without trouble before she goes back up a level (below).
+  const timing = { contextWaitMs: 6000, loadWaitMs: 45000, calmMs: 10 * 60000, calmMostMs: 60 * 60000 };
+
+  // -------------------------------------------------------- graphics ----
+  // How hard she is on the graphics card. Level 0 is her full look. Every time the card takes her
+  // drawing surface away, or has none to give, she comes back one level lighter; frames that keep
+  // arriving late take the first step too. Left in peace for a while she goes back up.
+  //   fps         frames a second she is drawn at, at most (never the 144 of a fast monitor)
+  //   resolution  drawing pixels per screen pixel, at most
+  //   antialias   smoothed edges: several times the drawing surface in graphics memory
+  //   texture     longest edge of her pictures in pixels; 0 = as painted (2048: about 21 MB each
+  //               on the card, 5 MB at 1024)
+  const LOAD = [
+    { fps: 60, resolution: 2, antialias: true, texture: 0 },
+    { fps: 30, resolution: 1.5, antialias: true, texture: 0 },
+    { fps: 20, resolution: 1, antialias: false, texture: 1024 },
+  ];
+  // Pixi skips a frame that comes sooner than 1000 / maxFPS ms after the last, with the time cut
+  // to whole milliseconds: a cap of exactly 60 on a 60 Hz screen drops every other frame.
+  const FPS_SLACK = 1.15;
+  const SLOW_SECONDS = 15;           // this long under half her frame rate counts as the card struggling
+  let load = 0;                      // her level now
+  let built = null;                  // the LOAD entry the body on stage was built with
+  let calm = null, calmMs = 0, raisedAt = 0;
+  let frames = 0, rate = 0;          // frames drawn since the keeper last looked; frames a second then
+  let onLevel = () => {};            // told (level, why) at each change
+
+  const resolutionAt = (level) => Math.min(window.devicePixelRatio || 1, LOAD[level].resolution);
+
+  // What can change without building her again: the frame rate and the size of the drawing surface.
+  function applyLoad() {
+    if (!pixi) return;
+    pixi.ticker.maxFPS = LOAD[load].fps * FPS_SLACK;
+    const resolution = resolutionAt(load);
+    if (pixi.renderer.resolution !== resolution) {
+      pixi.renderer.resolution = resolution;
+      if (pixi.renderer.plugins.interaction) pixi.renderer.plugins.interaction.resolution = resolution;
+      resize();
+    }
+  }
+
+  function resize() {
+    if (!pixi || !stage) return;
+    pixi.renderer.resize(Math.max(1, stage.clientWidth), Math.max(1, stage.clientHeight));
+    warm();                          // a resized surface is empty until it is drawn on
+  }
+
+  // One level lighter, and the calm spell before she goes back up starts over. Trouble soon after
+  // going up doubles the next wait, so she does not swing between two levels all day.
+  function lighten(why) {
+    const soon = raisedAt && performance.now() - raisedAt < timing.calmMs;
+    if (soon) calmMs = Math.min((calmMs || timing.calmMs) * 2, timing.calmMostMs);
+    else if (!load || !calmMs) calmMs = timing.calmMs;
+    if (load < LOAD.length - 1) { load++; onLevel(load, why); applyLoad(); }
+    settleLater();
+  }
+
+  function settleLater() {
+    clearTimeout(calm);
+    calm = load ? setTimeout(() => {
+      load--;
+      raisedAt = performance.now();
+      onLevel(load, 'calm again');
+      applyLoad();
+      // Smoothing and texture size are fixed when she is built: build her again for those.
+      if (built && (built.antialias !== LOAD[load].antialias || built.texture !== LOAD[load].texture)) api.rebuild();
+      settleLater();
+    }, calmMs || timing.calmMs) : null;
+  }
+
+  // Her pictures, made smaller before they are sent to the card. Only at the lightest level.
+  function shrinkTextures(edge) {
+    model.textures = model.textures.map((texture) => {
+      const picture = texture.baseTexture.resource?.source;
+      const longest = Math.max(texture.width, texture.height);
+      if (!edge || !picture || longest <= edge) return texture;
+      const small = document.createElement('canvas');
+      small.width = Math.round(texture.width * edge / longest);
+      small.height = Math.round(texture.height * edge / longest);
+      small.getContext('2d').drawImage(picture, 0, 0, small.width, small.height);
+      texture.destroy(true);
+      return PIXI.Texture.from(small);
+    });
+  }
+
+  // What PIXI.Application would set up, by hand. Application first asks Pixi whether WebGL works,
+  // and Pixi keeps the first answer for the life of the page: a "no" while the graphics card had
+  // no context to give made every later attempt fail without trying. A renderer made directly
+  // asks the browser each time.
+  function makeStage(view, want) {
+    const renderer = new PIXI.Renderer({
+      view, width: Math.max(1, stage.clientWidth), height: Math.max(1, stage.clientHeight),
+      backgroundAlpha: 0, antialias: want.antialias, autoDensity: true, resolution: resolutionAt(load),
+    });
+    const root = new PIXI.Container(), ticker = new PIXI.Ticker();
+    ticker.add(() => { renderer.render(root); frames++; }, null, PIXI.UPDATE_PRIORITY.LOW);
+    return {
+      renderer, ticker, stage: root,
+      destroy() {
+        ticker.destroy();
+        root.destroy({ children: true, texture: true, baseTexture: true });
+        renderer.destroy(false);
+      },
+    };
+  }
+
+  // The libraries she is drawn with. One that did not arrive with the page (the server was
+  // restarting) is asked for again; before, every attempt failed on the same missing script.
+  const LIBRARIES = [
+    ['vendor/live2dcubismcore.min.js', () => window.Live2DCubismCore],
+    ['vendor/pixi.min.js', () => window.PIXI],
+    ['vendor/cubism4.min.js', () => window.PIXI?.live2d],
+  ];
+  async function libraries() {
+    for (const [src, there] of LIBRARIES) {
+      if (there()) continue;
+      await new Promise((ok, no) => {
+        const script = Object.assign(document.createElement('script'), { src: `${src}?again=${Date.now()}` });
+        script.onload = ok;
+        script.onerror = () => { script.remove(); no(new Error(`${src} did not arrive`)); };
+        document.head.append(script);
+      });
+      if (!there()) throw new Error(`${src} did not load`);
+    }
+  }
 
   function run() {
     for (const ticker of [pixi.ticker, PIXI.Ticker.shared]) { if (drawing) ticker.start(); else ticker.stop(); }
@@ -448,9 +574,9 @@ const Avatar = (() => {
   function discard() {
     fitter?.disconnect();
     try { model?.destroy(); } catch { /* half built */ }
-    try { pixi?.destroy(false, { children: true, texture: true, baseTexture: true }); } catch { /* half built */ }
-    PIXI.utils.clearTextureCache();         // a picture that failed is remembered as failed otherwise
-    model = pixi = fitter = zones = press = null;
+    try { pixi?.destroy(); } catch { /* half built */ }
+    try { PIXI.utils.clearTextureCache(); } catch { /* Pixi itself never arrived */ }   // a picture that failed is remembered as failed otherwise
+    model = pixi = fitter = zones = press = built = null;
     doing = 'idle';
     const old = document.getElementById('avatar');
     const fresh = old.cloneNode(false);
@@ -493,47 +619,93 @@ const Avatar = (() => {
     // Keeps her on stage. One file that did not arrive (the server restarting, say) or a graphics
     // context the browser took away used to leave the room empty until the page was reloaded by
     // hand. Now she is built again, on a fresh canvas, until she is there. onProblem(text, tries)
-    // hears of each failure and onBack(tries) of her return.
-    async keep(url, onProblem = () => {}, onBack = () => {}) {
-      let tries = 0;
-      const again = (why) => {
+    // hears of each failure, onBack(tries) of her return, and onLoad(level, why) of each change in
+    // how hard she is on the graphics card (LOAD above).
+    //
+    // She is looked at once a second rather than waited on for a 'webglcontextlost' event: a
+    // context that went while she was still loading (the card struggling on) fired it before
+    // anything listened, and she stayed gone. A context the browser gives back within
+    // contextWaitMs needs nothing: Pixi and the Live2D renderer set themselves up on it again.
+    async keep(url, onProblem = () => {}, onBack = () => {}, onLoad = () => {}) {
+      let tries = 0, turn = 0, up = false, lostSince = 0, slowFor = 0, looked = performance.now();
+      onLevel = onLoad;
+      const again = (why, card = false) => {
         if (healing) return;
+        turn++;                             // an attempt still under way is given up on
+        up = false;
+        if (card) lighten(why);             // the graphics card's doing: come back lighter
         onProblem(why, ++tries);
         healing = setTimeout(attempt, RETRY_MS[Math.min(tries, RETRY_MS.length) - 1]);
       };
       const attempt = async () => {
+        clearTimeout(healing);
         healing = null;
+        const mine = ++turn;
         try {
-          if (tries) discard();
+          if (pixi || tries) discard();
+          await libraries();
           let late;
           const loading = api.load(url);
           loading.catch(() => {});          // if it fails after the wait below, that has been dealt with
-          await Promise.race([loading, new Promise((_, no) => { late = setTimeout(() => no(new Error('no answer')), LOAD_WAIT_MS); })])
+          await Promise.race([loading, new Promise((_, no) => { late = setTimeout(() => no(new Error('no answer')), timing.loadWaitMs); })])
             .finally(() => clearTimeout(late));
-        } catch (e) { return again(`could not be loaded: ${e?.message || e}`); }
-        if (tries) onBack(tries);
-        tries = 0;
-        const mine = canvas;
-        // The browser usually gives a lost context back by itself, and then she simply carries on.
-        mine.addEventListener('webglcontextlost', () => setTimeout(() => {
-          if (mine === canvas && pixi?.renderer.gl.isContextLost()) again('lost the graphics context');
-        }, CONTEXT_WAIT_MS));
+        } catch (e) {
+          if (mine !== turn) return;        // started over meanwhile
+          const text = String(e?.message || e);
+          return again(`could not be loaded: ${text}`, /webgl|context/i.test(text));
+        }
+        if (mine === turn) up = true;       // built; look() says she is back once her context is seen alive
       };
+      // Her full look again after a calm spell (settleLater): built anew, with nothing to report.
+      api.rebuild = () => { if (!healing && up) { up = false; attempt(); } };
+      const look = () => {
+        const now = performance.now(), seconds = (now - looked) / 1000;
+        looked = now;
+        rate = frames / Math.max(seconds, 0.001);
+        frames = 0;
+        if (!up || healing || !pixi) return;
+        if (pixi.renderer.gl.isContextLost()) {
+          lostSince ||= now;
+          if (now - lostSince >= timing.contextWaitMs) { lostSince = 0; again('lost the graphics context', true); }
+          return;
+        }
+        lostSince = 0;
+        if (tries) { onBack(tries); tries = 0; }
+        // Frames that keep coming late while she is on show: the first step down, no further.
+        // Next to none at all means the browser is not showing the page, which is not the card.
+        const late = drawing && !document.hidden && rate >= 5 && rate < LOAD[load].fps / 2;
+        slowFor = late ? slowFor + seconds : 0;
+        if (slowFor >= SLOW_SECONDS && load === 0) { slowFor = 0; lighten('frames kept arriving late'); }
+      };
+      setInterval(look, WATCH_MS);
       await attempt();
+    },
+    rebuild: () => {},              // replaced by keep()
+    timing,
+
+    // How she is being drawn now: { level, fps, resolution, antialias, texture, drawing }. texture
+    // is the longest edge of her pictures as sent to the card, drawing the frames a second just now.
+    quality() {
+      const edge = model ? Math.max(...model.textures.map((t) => Math.max(t.width, t.height))) : 0;
+      return {
+        level: load, fps: LOAD[load].fps, resolution: pixi?.renderer.resolution ?? 0,
+        antialias: built ? built.antialias : LOAD[load].antialias, texture: edge, drawing: Math.round(rate),
+      };
     },
 
     async load(url) {
       stage = document.getElementById('stage');
       canvas = document.getElementById('avatar');
-      pixi = new PIXI.Application({
-        view: canvas, resizeTo: stage, backgroundAlpha: 0, antialias: true,
-        autoDensity: true, resolution: Math.min(window.devicePixelRatio || 1, 2),
-      });
+      const want = LOAD[load];
+      pixi = makeStage(canvas, want);
+      pixi.ticker.maxFPS = want.fps * FPS_SLACK;
       const source = url || DEFAULT_MODEL;
       const mine = pixi;
       const loaded = await PIXI.live2d.Live2DModel.from(source);
       if (mine !== pixi) { loaded.destroy(); throw new Error('given up on'); }   // keep() has started over
       model = loaded;
+      built = want;
+      shrinkTextures(want.texture);
       const parameters = model.internalModel.coreModel.getModel().parameters.ids;
       foxRig = ['ParamEarL', 'ParamEarR', 'ParamTailCurl', 'ParamTailSway'].every((id) => parameters.includes(id));
       pixi.stage.addChild(model);
@@ -550,7 +722,7 @@ const Avatar = (() => {
         };
       };
       fit();
-      fitter = new ResizeObserver(fit);
+      fitter = new ResizeObserver(() => { resize(); fit(); });
       fitter.observe(stage);
       model.internalModel.on('beforeModelUpdate', update);
       warm();
