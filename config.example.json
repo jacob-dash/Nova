@@ -46,6 +46,8 @@
     "harvest": true
   },
   "outside_leeway": true,
+  "carry_outside_caution": true,
+  "free_page_reads": true,
   "command_timeout_seconds": 120,
   "virustotal_key_file": "",
   "urlscan_key_file": "",

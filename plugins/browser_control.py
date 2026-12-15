@@ -10,8 +10,6 @@ from urllib.parse import urlsplit
 from app import captcha, public_proxy, toolkit, web
 
 _driver = _context = None
-_verdicts = {}          # host -> (monotonic time, public?): the route check's memory (see _public_only)
-VERDICT_SECONDS = 30
 _pages = {}
 _lock = asyncio.Lock()
 _results = []           # (item id, tab, site, doing, outcome) for her to be told (see captcha_watch)
@@ -42,8 +40,8 @@ async def context(ctx):
             _context = await _driver.chromium.launch_persistent_context(
                 str(profile), headless=False, accept_downloads=False, **await public_proxy.launch_options(),
             )
+            # No request routing: Playwright's interception is what bot checks (reddit's) notice.
             _context.set_default_timeout(10000)
-            await _context.route("**/*", _public_only)
         except BaseException:
             await _driver.stop()
             _driver = None
@@ -51,36 +49,10 @@ async def context(ctx):
     return _context
 
 
-async def _public_only(route):
-    """Pages in this browser are read back to her, so no page (and no redirect)
-    may take a tab to this PC or the local network: her own server, routers.
-    Every request is checked, not only navigations: a page's own fetch, script or
-    frame too. The verdict per host is kept a short while to spare a lookup per
-    request; the proxy the browser goes through checks each connection again at
-    the moment it dials, so a name that changes its answer gains nothing."""
-    request = route.request
-    if request.url.startswith(("http:", "https:")):
-        host = (urlsplit(request.url).hostname or "").lower()
-        kept = _verdicts.get(host)
-        if kept is None or time.monotonic() - kept[0] > VERDICT_SECONDS:
-            try:
-                await web._check_public(request.url)
-                kept = (time.monotonic(), True)
-            except web.WebError:
-                kept = (time.monotonic(), False)
-            if len(_verdicts) > 2000:
-                _verdicts.clear()
-            _verdicts[host] = kept
-        if not kept[1]:
-            await route.abort("blockedbyclient")
-            return
-    await route.continue_()
-
-
 async def _still_public(page):
-    """The route check above sees only the first address of a navigation, not
-    where a redirect ends up, so before anything is read back the tab and its
-    frames are checked again. A tab that landed on this PC or the local
+    """The proxy refuses this PC and the local network as each connection is
+    dialled; before anything is read back the tab and its frames are checked
+    again as well. A tab that landed on this PC or the local
     network is emptied and nothing from it is returned."""
     for frame in page.frames:
         if frame.url.startswith(("http:", "https:")):

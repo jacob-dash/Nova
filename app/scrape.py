@@ -185,8 +185,11 @@ async def _fetch(url, seconds, wait_ms, steps, mobile, shot, main, include, excl
         status, kind, body, charset, final = await web.get_bytes(url, web.MAX_BYTES, text_only=True)
         if status in (404, 410):
             return {"gone": status}
-        if status >= 400:
+        if web.browser_check(status, body):
+            browser, url = True, final   # a JS check page: the browser runs it like any browser would
+        elif status >= 400:
             raise web.WebError(f"The site answered with error {status}, so there is nothing to read at {final}.")
+    if not browser:
         doc = site_reader.document_kind(kind, final)
         if doc:
             title, text, final = await site_reader.read_document(final, doc)

@@ -730,6 +730,13 @@ in `config.json` takes both away):
 She can also read on inside a GitHub, GitLab or Codeberg repository you linked (its other files
 and folders): the page's authors cannot see which of its pages are fetched.
 
+**In later turns, actions ask while that text is still in the conversation.** As long as outside
+text from an earlier turn has not been folded into the summary, a tool that changes things shows
+an approval card with the reason "text from outside ... is still in this conversation", whatever
+*Auto-approve actions* says. `"carry_outside_caution": false` in `config.json` turns this off:
+those tools then follow auto-approve as usual. The refusal inside the turn that read the text
+(above) stays either way.
+
 **Files that are never read or written.** Whatever she is asked, her file
 tools (`read_file`, `write_file`, `open`) refuse key and token files: `.key`,
 `.env`, `.pem` and similar names and their backups (`x.env.bak`), `config.json`,

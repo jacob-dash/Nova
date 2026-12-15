@@ -26,6 +26,9 @@ from .trends import pick_health
 # Seconds between looks at every service. 15 since 2026-12-08 (was 5): phone alerts wait 60 s of
 # trouble anyway (now four looks), and the repairer's check counts are set for this pace (app/repair.py).
 INTERVAL = CHECK_SECONDS
+# How old the loop's last sample may be before a page asks for a new one itself (see snapshot). A slow
+# sample (process scan ~17 s) plus the next gap keeps it under ~35 s while the loop runs.
+STALE_OK = 90
 _TLS = ssl.create_default_context()   # one for every client made here: building one costs ~18 ms of processor
 BUCKET = 300          # 5-minute buckets
 WINDOW = 24 * 3600    # kept and shown: 24 hours
@@ -696,6 +699,11 @@ def make_router(cfg=None):
 
 
 async def snapshot():
-    """What /api/dashboard answers; also served, cleaned, on the status port (app/statuspage.py)."""
-    latest = await monitor.collect()
+    """What /api/dashboard answers; also served, cleaned, on the status port (app/statuspage.py).
+    The loop's last sample, without waiting: a sample under way holds the lock for as long as it takes
+    (with a service down, the repairer's process scan made that 15-17 s, and status.spherein.space
+    hung that long on load). Only when no sample is recent (STALE_OK) does the page take one itself."""
+    latest = monitor.latest
+    if latest is None or time.time() - latest["time"] >= STALE_OK:
+        latest = await monitor.collect()
     return {**latest, "series": monitor.series(), "interval": INTERVAL, "bucket_seconds": BUCKET, "window_seconds": WINDOW}

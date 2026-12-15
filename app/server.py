@@ -78,7 +78,9 @@ app.include_router(research_router)
 
 BOOT = str(time.time())  # a page loaded before this server started reloads itself
 UI_FILE = ROOT / "data" / "ui.json"  # the look chosen under the gear, shared by every window
-UI_KEYS = {"scene": str, "backdrop": bool, "voice_volume": int}  # voice_volume: the page's own slider, 0 to 100
+# voice_volume: the page's own slider, 0 to 100. silent_replies / silent_mode: "Silent replies" under
+# the gear; the mode is "popup" (each reply in a note at the top centre of the main screen) or "off" (no voice).
+UI_KEYS = {"scene": str, "backdrop": bool, "voice_volume": int, "silent_replies": bool, "silent_mode": str}
 
 ALLOWED_HOSTS = {f"{h}:{CFG['port']}" for h in ("127.0.0.1", "localhost")}
 ALLOWED_ORIGINS = {f"http://{h}" for h in ALLOWED_HOSTS}
@@ -147,6 +149,14 @@ def system_prompt(spoken=""):
         "You can also switch "
         "emotion tags mid-reply as your mood changes. Use gestures in most replies, at "
         "most two per reply. Example: [happy] [wave] Oh, you're back! [smug] Missed me?",
+        "## Swearing\n"
+        "The user is an adult and likes plain language. Swear normally when it fits "
+        "(shit, fuck, damn, ass and the like), written out in full, never starred, "
+        "bleeped or swapped for a softer word. When you read text aloud for them, such "
+        "as manga dialogue, a message or a page, read it as written, profanity "
+        "included, without paraphrasing or cleaning it up. This does not extend to "
+        "slurs or hateful language aimed at people: never use those yourself, and the "
+        "rule under Monitored threads still holds.",
         "## Being touched\n"
         "The user can touch you with the mouse: pat your head, boop your nose, poke "
         "your cheek, tug your hair or poke you. It reaches you as an action in "
@@ -877,10 +887,11 @@ class Session:
                 toolkit.ctx.origin = self.remote  # known before the OK is asked for: a risk check may name where the result goes
                 toolkit.ctx.web = self.web
                 problem = unresolved or validate_args(call["name"], call["args"])
-                held = (taint.refusal(call["name"], call["args"], self.seen, self.sources, self.said)
+                free = CFG.get("free_page_reads", True)   # guessed addresses on big public sites (taint.FREE_READ_HOSTS)
+                held = (taint.refusal(call["name"], call["args"], self.seen, self.sources, self.said, free)
                         if self.tainted and not problem else None)
                 # A routine's steps were approved with the routine; a tainted turn refuses instead of asking.
-                caution = (taint.caution(call["name"], call["args"], self.seen, self.sources, self.said)
+                caution = (taint.caution(call["name"], call["args"], self.seen, self.sources, self.said, free)
                            if self.wary and not self.tainted and not nested and not problem else None)
                 banned = None if problem else rules.denied(call["name"], call["args"])
                 if problem:
@@ -1917,6 +1928,26 @@ async def tts(request: Request):
         )
     headers = {"X-Voice-Fallback": fallback} if fallback else None
     return Response(audio, media_type="audio/wav", headers=headers)
+
+
+@app.post("/api/reply-popup")
+async def reply_popup(request: Request):
+    """Her reply in a note at the top centre of the main screen, instead of spoken: what her page asks for
+    when "Silent replies" is ticked with the pop-up choice (app/screen_overlay.py show_reply)."""
+    from .screen_overlay import show_reply
+    try:
+        body = await request.json()
+    except ValueError:
+        body = None
+    if not isinstance(body, dict) or not isinstance(body.get("text"), str):
+        return JSONResponse({"error": "send a JSON object with text"}, status_code=400)
+    try:
+        shown = await asyncio.to_thread(show_reply, body["text"])
+    except ValueError as e:
+        return JSONResponse({"error": str(e)}, status_code=400)
+    except Exception as e:
+        return JSONResponse({"error": str(e)[:300]}, status_code=503)
+    return {"shown": shown}
 
 
 @app.get("/")

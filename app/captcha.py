@@ -86,14 +86,17 @@ HUMAN_TEXT = re.compile(
     r"|your browser)|confirm you are human|human verification|prove you('| a)re (a )?human", re.I)
 BLOCK_TEXT = re.compile(r"you have been blocked|access (is )?denied|you don'?t have permission to access"
                         r"|request (was )?blocked|your ip .{0,40}(blocked|banned)", re.I)
+# A block that says so in words even when the page answered 200 (reddit's "network security" page).
+NAMED_BLOCK = re.compile(r"you('ve| have) been blocked by (network security|the site|our security)", re.I)
 
 PAGE_PROBE = """() => {
   const has = s => { try { return !!document.querySelector(s) } catch (e) { return false } };
   const text = document.body ? document.body.innerText.slice(0, 4000) : '';
   return {
     title: (document.title || '').slice(0, 200), text, len: text.length,
+    // _cf_chl_opt stays on a page that passed the check in place, so alone it counts only on a short page
     cf: has('#challenge-form, #challenge-stage, #cf-challenge-running, #challenge-running')
-        || typeof window._cf_chl_opt !== 'undefined',
+        || (typeof window._cf_chl_opt !== 'undefined' && text.length < 1500),
     cfBlock: has('#cf-error-details, .cf-error-details'),
     px: has('#px-captcha'),
     aws: has('awswaf-captcha, #captcha-container[data-awswaf], #aws-waf-token'),
@@ -141,7 +144,8 @@ async def _look(page, status=None):
     short = probe.get("len", 0) < 1500
     if short and HUMAN_TEXT.search(title + "\n" + text):
         return Finding("human check")
-    if short and (re.match(r"\s*access denied", title, re.I) or (status in (401, 403, 451) and BLOCK_TEXT.search(title + "\n" + text))):
+    if short and (re.match(r"\s*access denied", title, re.I) or NAMED_BLOCK.search(text)
+                  or (status in (401, 403, 451) and BLOCK_TEXT.search(title + "\n" + text))):
         return Finding("site refused the browser", blocked=True)
     return None
 

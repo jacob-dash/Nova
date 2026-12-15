@@ -35,7 +35,7 @@ UNTRUSTED = (
 HEADERS = {
     "User-Agent": (
         "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
-        "(KHTML, like Gecko) Chrome/130.0.0.0 Safari/537.36"
+        "(KHTML, like Gecko) Chrome/158.0.0.0 Safari/537.36"
     ),
     "Accept": "text/html,application/xhtml+xml,text/plain;q=0.9,*/*;q=0.5",
     "Accept-Language": "en-US,en;q=0.9",
@@ -49,6 +49,20 @@ TEXT_TYPES = ("text/", "application/json", "application/xml", "application/xhtml
 
 class WebError(Exception):
     """Something she can simply tell the user."""
+
+
+# Cloudflare's JS check ("Just a moment..."): a plain fetch can never pass it, a browser usually
+# passes it by itself. Such an answer goes to the browser, which stops at any check that wants a
+# person (app/captcha.py) and never tries to get past it.
+_JS_CHECK = re.compile(rb"<title>\s*Just a moment\.\.\.\s*</title>|window\._cf_chl_opt|/cdn-cgi/challenge-platform/", re.I)
+
+
+def browser_check(status: int, body) -> bool:
+    """Whether an error answer is a JS check page that a browser should load instead."""
+    if status not in (403, 429, 503) or not body:
+        return False
+    head = (body if isinstance(body, bytes) else body.encode("utf-8", "replace"))[:20_000]
+    return bool(_JS_CHECK.search(head))
 
 
 # ------------------------------------------------------------- fetching ----
@@ -433,10 +447,15 @@ async def _read(url: str, start: int, links: bool = False) -> str:
         title, text, final = found
     else:
         status, kind, body, final = await _get(url)
-        if status >= 400:
+        checked = browser_check(status, body)
+        if status >= 400 and not checked:
             raise WebError(f"The site answered with error {status}, so there is nothing to read at {final}.")
-        document = site_reader.document_kind(kind, final)
-        if document:
+        document = None if checked else site_reader.document_kind(kind, final)
+        if checked:
+            body, final = await site_reader.render(final)
+            title, text = (await asyncio.to_thread(site_reader.to_markdown, body, final))[:2] if links else html_to_text(body)
+            how = "rendered in a browser, which passed the site's automatic check"
+        elif document:
             title, text, final = await site_reader.read_document(final, document)
             how = f"a {document.upper()} file, read as text"
         elif kind and not kind.startswith(TEXT_TYPES):
