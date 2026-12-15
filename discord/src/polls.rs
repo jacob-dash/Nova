@@ -60,6 +60,14 @@ pub struct Poll {
     pub decided: u64,
     pub delivered: bool, // the thread has it
     pub told: bool,      // the DM was told the thread cannot be reached yet
+    // A poll for something a T3 Code thread waits on (app/t3_polls.py): the
+    // choice is handed to Nova, who answers that request, and no message goes
+    // to the thread. Such a poll may have no default (0): it then waits until
+    // it is answered or withdrawn.
+    pub request: String, // the request's ref; "" for an ordinary poll
+    pub key: String,     // which of the request's questions this is; handed back as it came
+    pub multi: bool,     // several options may be chosen: numbers first, then the check mark
+    pub picks: Vec<usize>, // multi: the numbers ticked so far; once decided, every option chosen
 }
 
 /// What a request file turned out to be.
@@ -96,6 +104,23 @@ pub fn plain(text: &str, most: usize, one_line: bool) -> String {
     }
 }
 
+/// The reaction that sends a poll where several options may be chosen.
+pub const DONE: &str = "\u{2705}";
+
+/// What the owner tapped under a poll.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Tap {
+    Number(usize),
+    Done,
+}
+
+pub fn tap_of(emoji: &str) -> Option<Tap> {
+    if emoji.chars().filter(|c| *c != '\u{fe0f}').eq(DONE.chars()) {
+        return Some(Tap::Done);
+    }
+    number_of(emoji).map(Tap::Number)
+}
+
 /// The reaction for option n: the plain keycap number.
 pub fn keycap(n: usize) -> String {
     format!("{n}\u{fe0f}\u{20e3}")
@@ -117,12 +142,12 @@ fn id_of(v: &Value) -> String {
     }
 }
 
-/// A reaction that may be a choice: where it was put and the number it
-/// stands for. Only the owner's own count: `owner` is the one account ID the
+/// A reaction that may be a choice: where it was put and what it stands for
+/// (a number, or the check mark that sends several). Only the owner's own count: `owner` is the one account ID the
 /// bridge answers to, and `me` the account the bridge itself is signed in as,
 /// whose reactions are the buttons. Other people, other bots and custom emoji
 /// are nothing.
-pub fn vote(event: &Value, owner: &str, me: &str) -> Option<(String, String, usize)> {
+pub fn vote(event: &Value, owner: &str, me: &str) -> Option<(String, String, Tap)> {
     let who = id_of(&event["user_id"]);
     if owner.is_empty() || who != owner || who == me || event["member"]["user"]["bot"] == true {
         return None;
@@ -130,9 +155,9 @@ pub fn vote(event: &Value, owner: &str, me: &str) -> Option<(String, String, usi
     if !event["emoji"]["id"].is_null() {
         return None;
     }
-    let number = number_of(event["emoji"]["name"].as_str()?)?;
+    let tap = tap_of(event["emoji"]["name"].as_str()?)?;
     let (channel, message) = (id_of(&event["channel_id"]), id_of(&event["message_id"]));
-    (!channel.is_empty() && !message.is_empty()).then_some((channel, message, number))
+    (!channel.is_empty() && !message.is_empty()).then_some((channel, message, tap))
 }
 
 fn words(raw: &Value, key: &str, most: usize) -> String {
@@ -157,10 +182,20 @@ impl Poll {
         if options.iter().any(|o| plain(o, OPTION_MOST, true).is_empty()) {
             return Request::Refused("one of its options is empty".into());
         }
+        let request = words(&raw, "ref", 40);
+        if !request.is_empty() && !POLL_ID.is_match(&request) {
+            return Request::Refused("its request ref is not one".into());
+        }
         let default = raw["default"].as_u64().unwrap_or(0) as usize;
-        if !(1..=options.len()).contains(&default) {
+        // Only a poll for a waiting request may go without a default: nothing is answered for the owner there.
+        let open = !request.is_empty() && default == 0 && (raw["default"].is_null() || raw["default"] == 0);
+        if !open && !(1..=options.len()).contains(&default) {
             return Request::Refused("its default is not one of its options".into());
         }
+        let multi = raw["multi"] == true;
+        let mut picks: Vec<usize> = raw["picks"].as_array().into_iter().flatten().filter_map(|n| n.as_u64()).map(|n| n as usize).filter(|n| (1..=options.len()).contains(n)).collect();
+        picks.sort_unstable();
+        picks.dedup();
         let thread = words(&raw, "thread", 200);
         if !thread.is_empty() && !THREAD_ID.is_match(&thread) {
             return Request::Refused("its thread is not a T3 Code thread id".into());
@@ -182,19 +217,52 @@ impl Poll {
             message: id_of(&raw["message"]),
             channel: id_of(&raw["channel"]),
             posted: count("posted"),
-            buttons: (count("buttons") as usize).min(options.len()),
+            buttons: (count("buttons") as usize).min(options.len() + usize::from(multi)),
             chosen: (count("chosen") as usize).min(options.len()),
             how: words(&raw, "how", 20),
             decided: count("decided"),
             delivered: raw["delivered"] == true,
             told: raw["told"] == true,
+            request,
+            key: words(&raw, "key", 200),
+            multi,
+            picks,
             options,
         }))
     }
 
-    /// Past its time limit with no choice made.
+    /// Past its time limit with no choice made. A poll without a default has no time limit.
     pub fn due(&self, now: u64) -> bool {
-        self.posted > 0 && self.chosen == 0 && now >= self.posted + self.minutes * 60
+        self.default != 0 && self.posted > 0 && self.chosen == 0 && now >= self.posted + self.minutes * 60
+    }
+
+    /// How many reactions go under it: one per option, and the check mark when several may be chosen.
+    pub fn buttons_wanted(&self) -> usize {
+        self.options.len() + usize::from(self.multi)
+    }
+
+    /// The nth reaction under it.
+    pub fn button(&self, n: usize) -> String {
+        if n > self.options.len() {
+            DONE.to_string()
+        } else {
+            keycap(n)
+        }
+    }
+
+    /// Every option chosen, in order: one, or several where the poll allows it.
+    pub fn chosen_all(&self) -> Vec<usize> {
+        if self.chosen == 0 {
+            Vec::new()
+        } else if self.picks.is_empty() {
+            vec![self.chosen]
+        } else {
+            self.picks.clone()
+        }
+    }
+
+    fn chosen_shown(&self) -> String {
+        self.chosen_all().into_iter().map(|n| self.shown(n)).collect::<Vec<_>>().join("; ")
     }
 
     fn option(&self, n: usize) -> String {
@@ -219,7 +287,10 @@ impl Poll {
     pub fn text(&self) -> String {
         let head = format!("**Decision needed** (poll {})\n{}", self.id, plain(&self.question, QUESTION_MOST, false));
         let list: Vec<String> = (1..=self.options.len()).map(|n| if n == self.default { format!("{} (default)", self.shown(n)) } else { self.shown(n) }).collect();
-        let foot = format!("React with a number to choose. No answer in {} means option {}.", self.wait(), self.default);
+        let mut foot = if self.multi { "React with every number that applies, then with the check mark to send.".to_string() } else { "React with a number to choose.".to_string() };
+        if self.default != 0 {
+            foot += &format!(" No answer in {} means option {}.", self.wait(), self.default);
+        }
         let rest = format!("{}\n\n{foot}", list.join("\n"));
         let mut context = plain(&self.context, CONTEXT_MOST, false);
         let room = MESSAGE_ROOM.saturating_sub(u16len(&head) + u16len(&rest) + 8);
@@ -238,6 +309,8 @@ impl Poll {
     pub fn thread_message(&self) -> String {
         let mut out = if self.how == "timeout" {
             format!("Discord poll {}: the owner did not react within {}, so the default option applies.\n", self.id, self.wait())
+        } else if self.chosen_all().len() > 1 {
+            format!("Discord poll {}: the owner chose options {} by reacting in Discord.\n", self.id, self.chosen_all().iter().map(|n| n.to_string()).collect::<Vec<_>>().join(", "))
         } else {
             format!("Discord poll {}: the owner chose option {} by reacting in Discord.\n", self.id, self.chosen)
         };
@@ -249,7 +322,7 @@ impl Poll {
         for n in 1..=self.options.len() {
             out += &format!("{}{}\n", self.option(n), if n == self.default { " (default)" } else { "" });
         }
-        out += &format!("Chosen: {}\n\nCarry on with this choice. There is no need to ask again.", self.option(self.chosen));
+        out += &format!("Chosen: {}\n\nCarry on with this choice. There is no need to ask again.", self.chosen_all().into_iter().map(|n| self.option(n)).collect::<Vec<_>>().join("; "));
         out
     }
 
@@ -257,9 +330,9 @@ impl Poll {
     /// thread has it, Some(false) it could not be reached yet, None nobody waits.
     pub fn note(&self, passed: Option<bool>) -> String {
         let choice = if self.how == "timeout" {
-            format!("Poll {}: no answer in {}, so I went with the default, {}", self.id, self.wait(), self.shown(self.chosen))
+            format!("Poll {}: no answer in {}, so I went with the default, {}", self.id, self.wait(), self.chosen_shown())
         } else {
-            format!("Poll {}: you chose {}", self.id, self.shown(self.chosen))
+            format!("Poll {}: you chose {}", self.id, self.chosen_shown())
         };
         let end = if choice.ends_with(['.', '?', '!']) { "" } else { "." };
         match passed {
@@ -270,7 +343,7 @@ impl Poll {
     }
 
     pub fn note_gave_up(&self) -> String {
-        format!("Poll {}: I could not reach the T3 Code thread for a day and gave up. The choice was {}", self.id, self.shown(self.chosen))
+        format!("Poll {}: I could not reach the T3 Code thread for a day and gave up. The choice was {}", self.id, self.chosen_shown())
     }
 }
 
@@ -290,14 +363,22 @@ pub fn set(file: &Path, changes: &[(&str, Value)]) -> bool {
 /// Make option n the poll's choice, unless it has one already: the first
 /// choice stands, whatever comes after. The poll as decided, or None.
 pub fn decide(file: &Path, n: usize, how: &str, now: u64, usual_minutes: u64) -> Option<Poll> {
+    decide_all(file, &[n], how, now, usual_minutes)
+}
+
+/// The same for a poll where several options may be chosen: these are its choice.
+pub fn decide_all(file: &Path, picks: &[usize], how: &str, now: u64, usual_minutes: u64) -> Option<Poll> {
     let Request::Poll(poll) = Poll::read(file, usual_minutes) else { return None };
-    if poll.chosen != 0 || poll.posted == 0 || !(1..=poll.options.len()).contains(&n) {
+    let mut picks = picks.to_vec();
+    picks.sort_unstable();
+    picks.dedup();
+    if poll.chosen != 0 || poll.posted == 0 || picks.is_empty() || picks.iter().any(|n| !(1..=poll.options.len()).contains(n)) || (picks.len() > 1 && !poll.multi) {
         return None;
     }
-    if !set(file, &[("chosen", json!(n)), ("how", json!(how)), ("decided", json!(now))]) {
+    if !set(file, &[("chosen", json!(picks[0])), ("picks", json!(picks)), ("how", json!(how)), ("decided", json!(now))]) {
         return None;
     }
-    let decided = Poll { chosen: n, how: how.to_string(), decided: now, ..*poll };
+    let decided = Poll { chosen: picks[0], picks, how: how.to_string(), decided: now, ..*poll };
     record(file.parent().unwrap_or(Path::new(".")), if how == "timeout" { "timeout" } else { "chosen" }, &decided, now);
     Some(decided)
 }
@@ -332,10 +413,86 @@ pub fn waiting(folder: &Path, usual_minutes: u64) -> (Vec<Poll>, Vec<(PathBuf, S
 /// choice, and one of that poll's numbers, it is the choice. The poll as
 /// decided, or None for every reaction that changes nothing.
 pub fn choose(folder: &Path, event: &Value, owner: &str, me: &str, now: u64, usual_minutes: u64) -> Option<Poll> {
-    let (channel, message, number) = vote(event, owner, me)?;
+    let (channel, message, tap) = vote(event, owner, me)?;
     let (polls, _) = waiting(folder, usual_minutes);
     let poll = polls.into_iter().find(|p| !p.message.is_empty() && p.message == message && p.channel == channel)?;
-    decide(&poll.file, number, "reaction", now, usual_minutes)
+    if poll.chosen != 0 || withdrawn(&poll) {
+        return None;
+    }
+    match (tap, poll.multi) {
+        (Tap::Number(n), false) => decide(&poll.file, n, "reaction", now, usual_minutes),
+        (Tap::Done, false) => None,
+        // Several may be chosen: a number is ticked, and the check mark sends what is ticked.
+        (Tap::Number(n), true) => {
+            if (1..=poll.options.len()).contains(&n) && !poll.picks.contains(&n) {
+                let mut picks = poll.picks.clone();
+                picks.push(n);
+                picks.sort_unstable();
+                set(&poll.file, &[("picks", json!(picks))]);
+            }
+            None
+        }
+        (Tap::Done, true) => decide_all(&poll.file, &poll.picks, "reaction", now, usual_minutes),
+    }
+}
+
+/// A reaction was taken away again: under a poll where several may be chosen
+/// and nothing is sent yet, the owner's number is unticked. True when it was.
+pub fn unchoose(folder: &Path, event: &Value, owner: &str, me: &str, usual_minutes: u64) -> bool {
+    let Some((channel, message, Tap::Number(n))) = vote(event, owner, me) else { return false };
+    let (polls, _) = waiting(folder, usual_minutes);
+    let Some(poll) = polls.into_iter().find(|p| !p.message.is_empty() && p.message == message && p.channel == channel) else { return false };
+    if !poll.multi || poll.chosen != 0 || !poll.picks.contains(&n) {
+        return false;
+    }
+    let picks: Vec<usize> = poll.picks.iter().copied().filter(|p| *p != n).collect();
+    set(&poll.file, &[("picks", json!(picks))])
+}
+
+fn number_in_name(file: &Path) -> String {
+    let name = file.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    POLL_NAME.captures(&name).map(|m| m[1].to_string()).unwrap_or_default()
+}
+
+/// The choice of a poll for a waiting T3 Code request, left for Nova as
+/// answers/answer-<the poll's number>.json. She answers the request with it
+/// (app/t3_polls.py). Written whole or not at all; writing it twice changes
+/// nothing. False when it could not be written.
+pub fn hand_over(poll: &Poll, now: u64) -> bool {
+    let folder = poll.file.parent().unwrap_or(Path::new(".")).join("answers");
+    if std::fs::create_dir_all(&folder).is_err() {
+        return false;
+    }
+    let picks = poll.chosen_all();
+    let answer = json!({
+        "poll": poll.id, "ref": poll.request, "key": poll.key, "thread": poll.thread, "picks": picks,
+        "options": picks.iter().map(|n| poll.options[n - 1].clone()).collect::<Vec<_>>(), "how": poll.how, "at": now,
+    });
+    let number = number_in_name(&poll.file);
+    let scratch = folder.join(format!("answer-{number}.tmp"));
+    std::fs::write(&scratch, answer.to_string()).and_then(|()| std::fs::rename(&scratch, folder.join(format!("answer-{number}.json")))).is_ok()
+}
+
+/// Nova took the poll back (its request was answered elsewhere, or is gone):
+/// she leaves poll-<number>.withdrawn beside it.
+pub fn withdrawn(poll: &Poll) -> bool {
+    poll.file.with_extension("withdrawn").exists()
+}
+
+/// Clear a poll away, with its withdrawal note when it has one.
+pub fn clear(poll: &Poll) -> std::io::Result<()> {
+    let _ = std::fs::remove_file(poll.file.with_extension("withdrawn"));
+    std::fs::remove_file(&poll.file)
+}
+
+/// Withdrawal notes whose poll is gone already.
+pub fn sweep_withdrawn(folder: &Path) {
+    for entry in std::fs::read_dir(folder).into_iter().flatten().flatten() {
+        let file = entry.path();
+        if file.extension().is_some_and(|e| e == "withdrawn") && !file.with_extension("json").exists() {
+            let _ = std::fs::remove_file(&file);
+        }
+    }
 }
 
 /// One line in the polls' log. The log is kept to its newest lines.
@@ -348,6 +505,12 @@ pub fn record(folder: &Path, event: &str, poll: &Poll, now: u64) {
         line["chosen"] = json!(poll.chosen);
         line["option"] = json!(plain(&poll.options[poll.chosen - 1], OPTION_MOST, true));
         line["how"] = json!(poll.how);
+        if poll.multi {
+            line["picks"] = json!(poll.chosen_all());
+        }
+    }
+    if !poll.request.is_empty() {
+        line["ref"] = json!(poll.request);
     }
     write_log(folder, line);
 }
@@ -554,6 +717,119 @@ mod tests {
         assert!(choose(&dir, &reaction(OWNER, &keycap(1), "900"), OWNER, BOT, 2801, 30).is_none());
         let log = std::fs::read_to_string(dir.join("log.jsonl")).unwrap();
         assert!(log.contains("\"event\":\"timeout\"") && log.contains("\"chosen\":3") && log.lines().count() == 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A poll for something a T3 Code thread waits on, as app/t3_polls.py queues it, once posted.
+    fn request_poll(dir: &Path, number: u64, multi: bool) -> Poll {
+        let file = request(dir, number, json!({
+            "id": "ab12cd", "question": "Which checks should the card show?", "context": "\"Status card\" in NewsMap asks (question 1 of 3)",
+            "options": ["Uptime", "Latency", "Certificates"], "default": 0, "thread": "mcp:98565df4", "ref": "dd390e", "key": "q-checks", "multi": multi,
+        }));
+        assert!(set(&file, &[("message", json!("900")), ("channel", json!("500")), ("posted", json!(1000)), ("buttons", json!(3))]));
+        let Request::Poll(poll) = Poll::read(&file, 30) else { panic!("not a poll") };
+        *poll
+    }
+
+    fn answer_left(dir: &Path, number: u64) -> Value {
+        serde_json::from_str(&std::fs::read_to_string(dir.join("answers").join(format!("answer-{number}.json"))).unwrap()).unwrap()
+    }
+
+    #[test]
+    fn a_poll_for_a_waiting_request_has_no_default_and_never_times_out() {
+        let dir = folder("request");
+        let poll = request_poll(&dir, 1, false);
+        assert_eq!((poll.request.as_str(), poll.key.as_str(), poll.default, poll.multi), ("dd390e", "q-checks", 0, false));
+        assert!(!poll.due(u64::MAX / 2), "nothing is ever answered for the owner");
+        assert_eq!(
+            poll.text(),
+            "**Decision needed** (poll ab12cd)\nWhich checks should the card show?\n\n\"Status card\" in NewsMap asks (question 1 of 3)\n\n1. Uptime\n2. Latency\n3. Certificates\n\nReact with a number to choose."
+        );
+        assert_eq!(poll.buttons_wanted(), 3);
+        // Only such a poll may go without a default, and its ref must look like one.
+        let mut plain_one = deploy_poll();
+        plain_one["default"] = json!(0);
+        assert!(matches!(Poll::read(&request(&dir, 2, plain_one), 30), Request::Refused(_)));
+        let mut odd = deploy_poll();
+        odd["ref"] = json!("../../x");
+        assert!(matches!(Poll::read(&request(&dir, 3, odd), 30), Request::Refused(_)));
+        let mut wrong = deploy_poll();
+        wrong["ref"] = json!("dd390e");
+        wrong["default"] = json!(7);
+        assert!(matches!(Poll::read(&request(&dir, 4, wrong), 30), Request::Refused(_)), "a default that is no option is still refused");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_choice_of_a_request_poll_is_left_for_nova() {
+        let dir = folder("handed");
+        request_poll(&dir, 41, false);
+        let chosen = choose(&dir, &reaction(OWNER, &keycap(2), "900"), OWNER, BOT, 1010, 30).expect("the owner's reaction is the choice");
+        assert_eq!((chosen.chosen, chosen.chosen_all()), (2, vec![2]));
+        assert!(hand_over(&chosen, 1011));
+        assert_eq!(
+            answer_left(&dir, 41),
+            json!({ "poll": "ab12cd", "ref": "dd390e", "key": "q-checks", "thread": "mcp:98565df4", "picks": [2], "options": ["Latency"], "how": "reaction", "at": 1011 })
+        );
+        assert!(hand_over(&chosen, 1011), "leaving it twice changes nothing");
+        assert_eq!(std::fs::read_dir(dir.join("answers")).unwrap().count(), 1);
+        let log = std::fs::read_to_string(dir.join("log.jsonl")).unwrap();
+        assert!(log.contains("\"ref\":\"dd390e\"") && log.lines().count() == 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn several_options_are_ticked_and_the_check_mark_sends_them() {
+        let dir = folder("multi");
+        let poll = request_poll(&dir, 5, true);
+        assert_eq!(poll.buttons_wanted(), 4);
+        assert_eq!((poll.button(3), poll.button(4)), (keycap(3), DONE.to_string()));
+        assert!(poll.text().ends_with("\n\nReact with every number that applies, then with the check mark to send."));
+        let tap = |emoji: &str, at: u64| choose(&dir, &reaction(OWNER, emoji, "900"), OWNER, BOT, at, 30);
+        assert!(tap(DONE, 1001).is_none(), "nothing ticked, nothing to send");
+        assert!(tap(&keycap(3), 1002).is_none(), "a number only ticks");
+        assert!(tap(&keycap(1), 1003).is_none());
+        assert!(tap(&keycap(1), 1004).is_none(), "twice is once");
+        assert!(tap(&keycap(2), 1005).is_none());
+        assert!(tap(&keycap(7), 1006).is_none(), "a number it does not have");
+        assert!(choose(&dir, &reaction(STRANGER, DONE, "900"), OWNER, BOT, 1007, 30).is_none(), "nobody else sends it");
+        // A change of mind before sending: the reaction is taken away again.
+        assert!(!unchoose(&dir, &reaction(STRANGER, &keycap(2), "900"), OWNER, BOT, 30));
+        assert!(!unchoose(&dir, &reaction(OWNER, DONE, "900"), OWNER, BOT, 30));
+        assert!(unchoose(&dir, &reaction(OWNER, &keycap(2), "900"), OWNER, BOT, 30));
+        assert!(!unchoose(&dir, &reaction(OWNER, &keycap(2), "900"), OWNER, BOT, 30), "it was unticked already");
+        let Request::Poll(ticked) = Poll::read(&poll.file, 30) else { panic!("gone") };
+        assert_eq!((ticked.chosen, ticked.picks.clone()), (0, vec![1, 3]));
+        let sent = tap("\u{2705}\u{fe0f}", 1010).expect("the check mark sends what is ticked");
+        assert_eq!((sent.chosen, sent.chosen_all(), sent.how.as_str()), (1, vec![1, 3], "reaction"));
+        assert!(tap(&keycap(2), 1011).is_none() && tap(DONE, 1012).is_none(), "sent is sent");
+        assert!(!unchoose(&dir, &reaction(OWNER, &keycap(1), "900"), OWNER, BOT, 30), "and cannot be unticked after");
+        assert!(hand_over(&sent, 1013));
+        let answer = answer_left(&dir, 5);
+        assert_eq!((answer["picks"].clone(), answer["options"].clone()), (json!([1, 3]), json!(["Uptime", "Certificates"])));
+        assert_eq!(sent.note(None), "Poll ab12cd: you chose 1. Uptime; 3. Certificates. Noted.");
+        // A poll with one choice takes no check mark and no second number.
+        let single = request_poll(&dir, 6, false);
+        assert!(set(&single.file, &[("message", json!("901"))]));
+        assert!(choose(&dir, &reaction(OWNER, DONE, "901"), OWNER, BOT, 1020, 30).is_none());
+        assert!(decide_all(&single.file, &[1, 2], "reaction", 1021, 30).is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_withdrawn_poll_takes_no_choice_and_is_cleared_with_its_note() {
+        let dir = folder("withdrawn");
+        let poll = request_poll(&dir, 9, false);
+        assert!(!withdrawn(&poll));
+        std::fs::write(dir.join("poll-9.withdrawn"), "").unwrap();
+        std::fs::write(dir.join("poll-77.withdrawn"), "").unwrap();
+        assert!(withdrawn(&poll));
+        assert!(choose(&dir, &reaction(OWNER, &keycap(1), "900"), OWNER, BOT, 1010, 30).is_none(), "its request is gone");
+        assert_eq!(waiting(&dir, 30).0.len(), 1, "the note is not taken for a request");
+        sweep_withdrawn(&dir);
+        assert!(!dir.join("poll-77.withdrawn").exists() && dir.join("poll-9.withdrawn").exists(), "only a note without its poll is swept");
+        clear(&poll).unwrap();
+        assert!(!poll.file.exists() && !dir.join("poll-9.withdrawn").exists());
         let _ = std::fs::remove_dir_all(&dir);
     }
 

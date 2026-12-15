@@ -51,6 +51,7 @@ pub enum Event {
     Ready,
     Message(Value),
     Reaction(Value), // somebody put a reaction under a post
+    ReactionRemoved(Value), // or took one away again
     CallCreate(String),
     CallDelete(String),
 }
@@ -273,6 +274,11 @@ impl Account {
         self.api(reqwest::Method::PUT, &format!("/channels/{channel}/messages/{message}/reactions/{named}/@me"), None, false).await.map(|_| ())
     }
 
+    /// Take back one of this account's own posts (a poll nobody needs to answer any more).
+    pub async fn delete_message(&self, channel: &str, message: &str) -> Result<()> {
+        self.api(reqwest::Method::DELETE, &format!("/channels/{channel}/messages/{message}"), None, false).await.map(|_| ())
+    }
+
     pub async fn typing(&self, channel: &str) {
         let _ = self.api(reqwest::Method::POST, &format!("/channels/{channel}/typing"), None, false).await;
     }
@@ -388,7 +394,7 @@ pub async fn run_gateway(account: Rc<Account>, intents: Option<u64>, status: Str
                     match head.op {
                         0 => {
                             let kind = head.t.unwrap_or("");
-                            if !matches!(kind, "READY" | "RESUMED" | "MESSAGE_CREATE" | "MESSAGE_REACTION_ADD" | "CALL_CREATE" | "CALL_DELETE" | "CHANNEL_CREATE") { continue; }
+                            if !matches!(kind, "READY" | "RESUMED" | "MESSAGE_CREATE" | "MESSAGE_REACTION_ADD" | "MESSAGE_REACTION_REMOVE" | "CALL_CREATE" | "CALL_DELETE" | "CHANNEL_CREATE") { continue; }
                             let Ok(mut whole) = serde_json::from_str::<Value>(text) else { continue };
                             let d = whole["d"].take();
                             match kind {
@@ -417,6 +423,7 @@ pub async fn run_gateway(account: Rc<Account>, intents: Option<u64>, status: Str
                                 "CHANNEL_CREATE" => { account.channels.borrow_mut().insert(id_of(&d["id"]), channel_info(&d)); }
                                 "MESSAGE_CREATE" => { let _ = events.send((account.clone(), Event::Message(d))); }
                                 "MESSAGE_REACTION_ADD" => { let _ = events.send((account.clone(), Event::Reaction(d))); }
+                                "MESSAGE_REACTION_REMOVE" => { let _ = events.send((account.clone(), Event::ReactionRemoved(d))); }
                                 "CALL_CREATE" => { let _ = events.send((account.clone(), Event::CallCreate(id_of(&d["channel_id"])))); }
                                 _ => { let _ = events.send((account.clone(), Event::CallDelete(id_of(&d["channel_id"])))); }
                             }

@@ -766,6 +766,7 @@ impl App {
         }
         let _busy = Busy::new(self, |st| &mut st.polling);
         let folder = self.polls_dir();
+        polls::sweep_withdrawn(&folder);
         let (waiting, bad) = polls::waiting(&folder, self.poll_minutes());
         for (file, why) in bad {
             let name = file.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
@@ -784,6 +785,26 @@ impl App {
         for poll in waiting {
             if poll.chosen != 0 {
                 self.pass_on(poll).await;
+            } else if polls::withdrawn(&poll) {
+                // Nova took it back (answered elsewhere, or its request is gone): the post goes too,
+                // so nothing is left in the DM to tap that would do nothing.
+                if poll.posted != 0 {
+                    let Some((account, channel)) = self.poll_place(&poll).await else { continue };
+                    if let Err(e) = account.delete_message(&channel, &poll.message).await {
+                        let gone = e.downcast_ref::<crate::discord::Refused>().is_some_and(|r| r.status == 404);
+                        if !gone && !refused_for_good(&e) {
+                            if self.st.borrow_mut().sent.insert(format!("noted/poll-withdrawn/{}", poll.id)) {
+                                log!("could not take back poll {} yet: {e}", poll.id);
+                            }
+                            continue;
+                        }
+                    }
+                }
+                polls::record(&folder, "withdrawn", &poll, now_secs());
+                log!("poll {} withdrawn", poll.id);
+                if let Err(e) = polls::clear(&poll) {
+                    log!("could not clear poll {} that was withdrawn ({e})", poll.id);
+                }
             } else if poll.posted == 0 {
                 // Only ever in the owner's own DM.
                 let Some(Channel::Discord { account, id: channel, .. }) = self.owner_channel("bot").await else { return };
@@ -795,7 +816,11 @@ impl App {
                             continue;
                         }
                         polls::record(&folder, "asked", &poll, now);
-                        log!("poll {} posted: {} options, {} minutes", poll.id, poll.options.len(), poll.minutes);
+                        if poll.default == 0 {
+                            log!("poll {} posted: {} options, waits for its answer", poll.id, poll.options.len());
+                        } else {
+                            log!("poll {} posted: {} options, {} minutes", poll.id, poll.options.len(), poll.minutes);
+                        }
                         self.add_buttons(&account, &Poll { message, channel, ..poll }).await;
                     }
                     Err(e) if refused_for_good(&e) => {
@@ -810,7 +835,7 @@ impl App {
                     log!("poll {}: no answer in {} minutes, the default it is ({})", decided.id, decided.minutes, decided.chosen);
                     self.pass_on(decided).await;
                 }
-            } else if poll.buttons < poll.options.len() {
+            } else if poll.buttons < poll.buttons_wanted() {
                 if let Some((account, _)) = self.poll_place(&poll).await {
                     self.add_buttons(&account, &poll).await;
                 }
@@ -818,11 +843,12 @@ impl App {
         }
     }
 
-    /// The number reactions under a poll, 1 to however many options it has.
+    /// The number reactions under a poll, 1 to however many options it has,
+    /// and the check mark where several may be chosen.
     /// One that Discord does not take now is tried again at the next look.
     async fn add_buttons(&self, account: &Rc<Account>, poll: &Poll) {
-        for n in poll.buttons + 1..=poll.options.len() {
-            if let Err(e) = account.react(&poll.channel, &poll.message, &polls::keycap(n)).await {
+        for n in poll.buttons + 1..=poll.buttons_wanted() {
+            if let Err(e) = account.react(&poll.channel, &poll.message, &poll.button(n)).await {
                 if self.st.borrow_mut().sent.insert(format!("noted/poll-buttons/{}", poll.id)) {
                     log!("could not put number {n} under poll {} yet: {e}", poll.id);
                 }
@@ -840,6 +866,21 @@ impl App {
             return; // already on its way
         }
         let folder = self.polls_dir();
+        if !poll.request.is_empty() {
+            // What a T3 Code thread waits on: Nova answers that request with the choice
+            // (app/t3_polls.py) and says in the DM how it went. No message to the thread.
+            if polls::hand_over(&poll, now_secs()) {
+                polls::record(&folder, "handed", &poll, now_secs());
+                log!("poll {}: the choice is left for Nova to answer request {}", poll.id, poll.request);
+                if let Err(e) = polls::clear(&poll) {
+                    log!("could not clear poll {} that is dealt with ({e})", poll.id);
+                }
+            } else if self.st.borrow_mut().sent.insert(format!("noted/poll-handed/{}", poll.id)) {
+                log!("poll {}: its choice could not be left for Nova yet", poll.id);
+            }
+            self.st.borrow_mut().passing.remove(&poll.id);
+            return;
+        }
         let stale = now_secs().saturating_sub(poll.decided) > polls::GIVE_UP_SECS;
         if !poll.delivered && !poll.thread.is_empty() {
             match self.tell_thread(&poll.thread, &poll.thread_message()).await {
@@ -1964,8 +2005,15 @@ impl App {
                 }
                 let me = account.me.borrow().clone();
                 if let Some(poll) = polls::choose(&self.polls_dir(), &reaction, &self.cfg.owner, &me, now_secs(), self.poll_minutes()) {
-                    log!("poll {}: the owner chose option {}", poll.id, poll.chosen);
+                    log!("poll {}: the owner chose option {}", poll.id, poll.chosen_all().iter().map(|n| n.to_string()).collect::<Vec<_>>().join(", "));
                     self.pass_on(poll).await;
+                }
+            }
+            // A reaction taken away: where several options may be chosen, that number is unticked.
+            Event::ReactionRemoved(reaction) => {
+                if id_text(&reaction["user_id"]) == self.cfg.owner && self.on("DISCORD_POLLS", true) {
+                    let me = account.me.borrow().clone();
+                    polls::unchoose(&self.polls_dir(), &reaction, &self.cfg.owner, &me, self.poll_minutes());
                 }
             }
             Event::CallCreate(channel) => {

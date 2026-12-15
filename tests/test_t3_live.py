@@ -66,7 +66,7 @@ class DescribeTests(unittest.TestCase):
 
         q = t3_live.describe_request(shell_thread("t2", QUESTION_ID, "user_input"), {"turnItems": [QUESTION_ITEM]})
         self.assertEqual(q["kind"], "question")
-        self.assertIn("Which database should it use? (choices: SQLite, Postgres)", t3_live.describe(q))
+        self.assertIn("Which database should it use? (choices: 1. SQLite, 2. Postgres)", t3_live.describe(q))
 
     def test_no_projection_still_describes(self):
         a = t3_live.describe_request(shell_thread("t1", APPROVAL_ID, "command"), None)

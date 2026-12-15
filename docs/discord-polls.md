@@ -56,6 +56,32 @@ message, with the question and context repeated, so the agent does not have to a
   copy), so keep a `nova-bridge.before-polls.exe` first. Nova herself needs no restart.
 - The Node fallback (`bridge.mjs`, used only where the Rust bridge is not built) has no polls.
 
+## Polls for what a thread waits on in T3 Code (added 2026-12-14)
+An approval card or a question card in T3 Code is asked as a poll too, without the agent doing
+anything: `app/t3_polls.py`, run by a loop in `plugins/t3_actions.py`.
+- Every 30 s (only while a thread waits, or a poll is open) Nova compares `t3_live.waiting()` with
+  what she asked already (`data/t3_polls.json`, by request ref). A request not asked yet gets its
+  polls, so one that waited before she started is covered and none is asked twice. A request that
+  is gone (answered in T3 Code, or its thread moved on) has its open polls withdrawn.
+- An approval is one poll of the choices offered. A question is one poll; several questions are one
+  poll each, and the request is answered when the last has its choice. Where several choices are
+  allowed (`multi`), numbers are ticked (taking a reaction away unticks) and the check mark sends.
+- Such a request file carries `ref` (the request's ref), `key` (which question) and `default: 0`:
+  no default and no time limit, nothing is ever answered for the owner. The bridge leaves the
+  choice in `answers/answer-<number>.json` instead of messaging the thread; Nova passes it to
+  `t3_live.respond()` with the ref (the path `t3_answer` takes), so a choice cannot land on a newer
+  request, and says in the DM how it went (**Answered** / **Not answered**).
+- Withdrawing: Nova leaves `poll-<number>.withdrawn` beside the request; the bridge deletes the post
+  and clears both.
+- No poll: a question with no choices, with more than 9, or a request where any one question is
+  like that. It goes out as a post to reply to, choices numbered (the agent watcher's "Needs you"
+  post, or this module's own when that one was not sent); the reply reaches Nova, and `t3_answer`
+  takes a choice's number. Requests only the user can answer in T3 Code get neither.
+- `"discord_request_polls"` in config.json: `"always"` (default), `"away"`, or `false`.
+- Deploy the bridge before Nova: an older bridge refuses these request files. If that happens
+  anyway, Nova sees the poll in `failed/` and asks by a post instead.
+- Tests: `python -m unittest tests.test_t3_polls`; `cargo test polls`; `--polltest` also takes
+  `"removed": true` events and prints the answer left for Nova.
+
 ## Not in this change
 - A Nova tool for asking a poll herself (the tool-catalog budget is nearly used up).
-- Polls for T3 Code's own approval and question cards (`app/t3_live.py` answers those).
