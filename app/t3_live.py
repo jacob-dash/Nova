@@ -207,6 +207,7 @@ def describe_request(shell_thread: dict, projection: dict | None, project: str =
         "blocking": pending.get("blocking", True) is not False, "user_only": bool(pending.get("userOnly")),
         "since": pending.get("createdAt") or "", "run": shell_thread.get("activeRunId") or shell_thread.get("latestRunId"),
         "prompt": "", "reason": "", "options": [], "questions": [],
+        "read": item is not None,   # False: only the thread list was read, not what it asks
         "last_message": _clip(((shell_thread.get("latestVisibleMessage") or {}).get("text")), 600),
     }
     if item and item.get("type") == "approval_request":
@@ -235,7 +236,9 @@ def describe(w: dict, *, refs: bool = True) -> str:
         for q in w["questions"] or [{"question": "(its question could not be read)", "options": []}]:
             line = f"- {q.get('question')}"
             if q.get("options"):
-                line += f" (choices: {', '.join(q['options'])}{'; several allowed' if q.get('multi') else ''})"
+                # Numbered: an answer may name a choice by its number (see _answers).
+                listed = ", ".join(f"{n}. {label}" for n, label in enumerate(q["options"], 1))
+                line += f" (choices: {listed}{'; several allowed' if q.get('multi') else ''})"
             lines.append(line)
     else:
         what = KIND_WORDS.get(w["request_kind"], "do something")
@@ -311,7 +314,9 @@ def _decision(word) -> str | None:
 
 def _answers(w: dict, answer) -> dict:
     """The user's answer as {question id: value}. One question takes plain text (an option's
-    label when it names one); several take a JSON object keyed by question id or header."""
+    label when it names one, or its number as describe() lists them: "2", or "1 and 3" where
+    several are allowed); several take a JSON object keyed by question id, header or the
+    question's number."""
     questions = w["questions"]
     if not questions:
         raise Refused("Its question could not be read; answer it in T3 Code.")
@@ -320,9 +325,17 @@ def _answers(w: dict, answer) -> dict:
         if isinstance(value, list):
             return [pick(q, v) for v in value]
         text = str(value).strip()
-        for label in q.get("options") or []:
+        options = q.get("options") or []
+        for label in options:
             if label.lower() == text.lower():
                 return label
+        if options and re.fullmatch(r"\d{1,2}(?:\s*(?:,|and|&|\+)?\s*\d{1,2})*", text):
+            numbers = list(dict.fromkeys(int(n) for n in re.findall(r"\d+", text)))
+            if all(1 <= n <= len(options) for n in numbers):
+                if q.get("multi"):
+                    return [options[n - 1] for n in numbers]
+                if len(numbers) == 1:
+                    return options[numbers[0] - 1]
         return text
 
     if isinstance(answer, str) and answer.strip().startswith("{"):
@@ -333,7 +346,7 @@ def _answers(w: dict, answer) -> dict:
     if isinstance(answer, dict):
         out = {}
         for key, value in answer.items():
-            q = next((q for q in questions if key in (q["id"], q["header"])), None)
+            q = next((q for n, q in enumerate(questions, 1) if key in (q["id"], q["header"], str(n))), None)
             if q is None:
                 raise Refused(f"It has no question '{str(key)[:40]}'. Its questions: "
                               + "; ".join(f"{q['id']} ({q['header']})" for q in questions))

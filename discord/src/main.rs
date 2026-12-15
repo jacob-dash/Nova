@@ -253,8 +253,10 @@ fn main() {
         //   nova-bridge --polltest <folder> <owner id> <bridge id>
         // Each poll is printed as it would be posted and marked as posted
         // (message = its poll id, channel 1). Every line on stdin is then
-        // taken as one MESSAGE_REACTION_ADD event, and what it leads to is
-        // printed: nothing, or the message its thread would be sent.
+        // taken as one MESSAGE_REACTION_ADD event (MESSAGE_REACTION_REMOVE
+        // with "removed": true in it), and what it leads to is printed:
+        // nothing, the message its thread would be sent, or, for a poll about
+        // a waiting T3 Code request, the answer left for Nova in answers/.
         "--polltest" => {
             let word = |n: usize| args.get(n).cloned().unwrap_or_default();
             let (folder, owner, me) = (PathBuf::from(word(1)), word(2), word(3));
@@ -263,15 +265,29 @@ fn main() {
             for (file, why) in bad {
                 println!("--- refused: {} ({why}) ---", file.file_name().unwrap_or_default().to_string_lossy());
             }
-            for poll in waiting.iter().filter(|p| p.posted == 0) {
-                println!("--- poll {}, {} characters, reactions {} ---\n{}", poll.id, text::u16len(&poll.text()), (1..=poll.options.len()).map(|n| n.to_string()).collect::<Vec<_>>().join(" "), poll.text());
-                polls::set(&poll.file, &[("message", serde_json::json!(poll.id)), ("channel", serde_json::json!("1")), ("posted", serde_json::json!(now())), ("buttons", serde_json::json!(poll.options.len()))]);
+            for poll in waiting.iter().filter(|p| polls::withdrawn(p)) {
+                println!("--- poll {} is withdrawn: its post would be deleted ---", poll.id);
+                let _ = polls::clear(poll);
+            }
+            for poll in waiting.iter().filter(|p| p.posted == 0 && p.file.exists()) {
+                let buttons = (1..=poll.buttons_wanted()).map(|n| if n > poll.options.len() { "check".to_string() } else { n.to_string() }).collect::<Vec<_>>().join(" ");
+                println!("--- poll {}, {} characters, reactions {buttons} ---\n{}", poll.id, text::u16len(&poll.text()), poll.text());
+                polls::set(&poll.file, &[("message", serde_json::json!(poll.id)), ("channel", serde_json::json!("1")), ("posted", serde_json::json!(now())), ("buttons", serde_json::json!(poll.buttons_wanted()))]);
             }
             for line in std::io::stdin().lines().map_while(Result::ok).filter(|l| !l.trim().is_empty()) {
                 let event = serde_json::from_str::<serde_json::Value>(&line).unwrap_or_default();
+                if event["removed"] == true {
+                    println!("--- reaction removed: {}", if polls::unchoose(&folder, &event, &owner, &me, 30) { "unticked" } else { "ignored" });
+                    continue;
+                }
                 match polls::choose(&folder, &event, &owner, &me, now(), 30) {
+                    Some(poll) if !poll.request.is_empty() => {
+                        let left = polls::hand_over(&poll, now());
+                        let _ = polls::clear(&poll);
+                        println!("--- reaction counted: poll {} chose {:?}; answer for Nova (request {}) {} ---", poll.id, poll.chosen_all(), poll.request, if left { "left in answers" } else { "could not be written" });
+                    }
                     Some(poll) => println!("--- reaction counted: {}\n--- to thread {} ---\n{}", poll.note(Some(true)), poll.thread, poll.thread_message()),
-                    None => println!("--- reaction ignored: {line}"),
+                    None => println!("--- reaction ignored (or a number only ticked): {line}"),
                 }
             }
             return;

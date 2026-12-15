@@ -18,6 +18,12 @@ From a T3 Code thread (the thread is taken from T3CODE_THREAD_ID):
 
 Then end the turn: the answer arrives as the thread's next message.
 
+What a T3 Code thread waits on in T3 Code itself (an approval card, a question
+card) gets its polls from app/t3_polls.py: those carry the request's `ref`,
+have no default and no time limit, may let several options be chosen (`multi`),
+and their choice comes back to Nova as data/discord/polls/answers/answer-<n>.json
+instead of going to the thread as a message. withdraw() takes one back.
+
 Only the standard library is used, so this can be run from anywhere."""
 import argparse
 import itertools
@@ -34,6 +40,7 @@ ROOT = Path(__file__).resolve().parent.parent
 MOST_OPTIONS = 9           # the keycap numbers 1 to 9
 MOST_MINUTES = 1440
 _THREAD_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_:.-]{0,127}")   # as app/t3.py and the bridge test it
+_REF = re.compile(r"[A-Za-z0-9]{1,12}")
 _seq = itertools.count()
 _lock = threading.Lock()
 
@@ -43,20 +50,27 @@ def folder(data_dir=None) -> Path:
 
 
 def ask(question: str, options, default: int = 1, thread: str = "", context: str = "",
-        minutes: int | None = None, data_dir=None) -> dict:
+        minutes: int | None = None, data_dir=None, ref: str = "", key: str = "", multi: bool = False) -> dict:
     """Queue one poll for the owner's Discord DM. `default` counts from 1 and is
     what an unanswered poll comes to; `thread` is the T3 Code thread that gets
     the choice ("" for none: it is then only logged); `minutes` is how long the
     poll waits (the bridge's own setting when None). Returns {"id", "file"}.
-    Raises ValueError for a poll the bridge would refuse."""
+    Raises ValueError for a poll the bridge would refuse.
+
+    With `ref` (the ref of a request a T3 Code thread waits on) the choice is
+    left for Nova in answers/ and never sent to the thread; `key` comes back
+    with it, and `default` may be 0: no default, no time limit. `multi` lets
+    several options be chosen (numbers, then the check mark)."""
     question = str(question or "").strip()
     options = [str(o or "").strip() for o in (options or [])]
-    thread = str(thread or "").strip()
+    thread, ref = str(thread or "").strip(), str(ref or "").strip()
+    if ref and not _REF.fullmatch(ref):
+        raise ValueError(f"'{ref[:40]}' is not a request ref.")
     if not question:
         raise ValueError("A poll needs a question.")
     if not 2 <= len(options) <= MOST_OPTIONS or not all(options):
         raise ValueError(f"A poll takes 2 to {MOST_OPTIONS} options, none of them empty.")
-    if isinstance(default, bool) or not isinstance(default, int) or not 1 <= default <= len(options):
+    if isinstance(default, bool) or not isinstance(default, int) or not (0 if ref else 1) <= default <= len(options):
         raise ValueError("The default must be the number of one of the options, counted from 1.")
     if thread and not _THREAD_ID.fullmatch(thread):
         raise ValueError(f"'{thread[:40]}' is not a T3 Code thread id.")
@@ -64,6 +78,10 @@ def ask(question: str, options, default: int = 1, thread: str = "", context: str
             "options": [o[:200] for o in options], "default": default, "thread": thread, "at": time.time()}
     if minutes is not None:
         poll["minutes"] = max(1, min(MOST_MINUTES, int(minutes)))
+    if ref:
+        poll.update(ref=ref, key=str(key or "")[:200])
+    if multi:
+        poll["multi"] = True
     box = folder(data_dir)
     with _lock:
         box.mkdir(parents=True, exist_ok=True)
@@ -74,6 +92,32 @@ def ask(question: str, options, default: int = 1, thread: str = "", context: str
         final = box / f"poll-{number}.json"
         os.replace(scratch, final)
     return {"id": poll["id"], "file": final}
+
+
+def withdraw(file) -> bool:
+    """Take a queued or posted poll back: the bridge deletes its post and clears it away.
+    True when the poll was still there."""
+    file = Path(file)
+    try:
+        if not file.exists():
+            return False
+        file.with_suffix(".withdrawn").touch()
+        return True
+    except OSError:
+        return False
+
+
+def answers(data_dir=None) -> list[tuple[Path, dict]]:
+    """The choices the bridge left for Nova (polls queued with a ref), oldest first."""
+    out = []
+    for file in sorted((folder(data_dir) / "answers").glob("answer-*.json"), key=lambda f: (len(f.stem), f.stem)):
+        try:
+            found = json.loads(file.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        if isinstance(found, dict):
+            out.append((file, found))
+    return out
 
 
 def log(data_dir=None, last: int = 20) -> list[dict]:
