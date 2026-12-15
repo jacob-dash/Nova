@@ -121,6 +121,39 @@ async function setUpVolume() {
   } catch { /* an older server: the browser's own memory will do */ }
 }
 
+// "Silent replies" and its choice, kept like the volume: in the browser and on
+// the server, for the Market Wall window. Off by default, so she speaks.
+async function setUpSilent() {
+  const box = $('opt-silent'), pick = $('opt-silent-mode');
+  const modes = ['popup', 'off'];
+  const apply = (on, mode) => {
+    if (typeof on === 'boolean') box.checked = on;
+    if (modes.includes(mode)) pick.value = mode;
+    pick.disabled = !box.checked;
+  };
+  try { apply(localStorage.getItem('opt-silent') === '1', localStorage.getItem('opt-silent-mode')); }
+  catch { apply(false, 'popup'); }
+  const changed = () => {
+    pick.disabled = !box.checked;
+    try {
+      localStorage.setItem('opt-silent', box.checked ? '1' : '0');
+      localStorage.setItem('opt-silent-mode', pick.value);
+    } catch { /* the server keeps it too */ }
+    fetch('/api/ui', {
+      method: 'PUT', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ silent_replies: box.checked, silent_mode: pick.value }),
+    }).catch(() => {});
+    if (silent()) stopSpeaking();
+    showCaption('');
+  };
+  box.addEventListener('change', changed);
+  pick.addEventListener('change', changed);
+  try {
+    const kept = await (await fetch('/api/ui', { cache: 'no-store' })).json();
+    apply(kept.silent_replies, kept.silent_mode);
+  } catch { /* an older server: the browser's own memory will do */ }
+}
+
 function animate() {
   let target = 0;
   if (analyser && speaking) {
@@ -229,7 +262,15 @@ function scheduleClip(buffer, gap, onEnded) {
   refreshState();
 }
 
-const voiced = () => status.tts && $('opt-voice').checked;
+// "Silent replies" under the gear: no voice, and either each reply in a note in
+// the top centre of the main screen ('popup') or just her caption here ('off').
+// A message that asks her to talk or answer out loud (voice-ask.js) is answered
+// with her voice even so: that one reply only. One entry per message sent, in
+// order, taken off at that reply's 'done' (a talked-over or queued one included).
+let voiceAsks = [];
+const silent = () => $('opt-silent').checked && !voiceAsks[0];
+const poppingUp = () => silent() && $('opt-silent-mode').value === 'popup';
+const voiced = () => status.tts && $('opt-voice').checked && !silent();
 
 function say(text) {
   // Her body laughs when her voice does: each sound in the line is acted out about where it falls.
@@ -612,9 +653,10 @@ function transcribe(parts, spokeFor, early = null) {
 // Nothing of the conversation is written on screen: she speaks, and tasks and
 // problems appear as short-lived cards. Only when she has no voice (switched
 // off, or no key) does her current line show as a caption, so she is never mute.
+// Silent replies shown as a pop-up on the main screen need no caption as well.
 function showCaption(text) {
   const caption = $('caption');
-  if (!text || voiced()) return caption.replaceChildren();
+  if (!text || voiced() || poppingUp()) return caption.replaceChildren();
   const line = caption.firstChild || caption.appendChild(Object.assign(document.createElement('div'), { className: 'line' }));
   line.textContent = text;
 }
@@ -960,16 +1002,40 @@ async function setUpModels() {
   $('models').hidden = false;
 }
 
-// Send whatever she has said so far and not yet spoken to her voice.
+// Send whatever she has said so far and not yet spoken to her voice, or with
+// silent pop-up replies, all she has said in this part of the reply to the note
+// on the main screen (her lead-in before a tool, then the whole of it, which
+// replaces the lead-in's note).
 function speakRest() {
   if (!streaming) return;
-  const { spoken } = parse(raw);
+  const { clean, spoken } = parse(raw);
+  if (poppingUp()) return popUpReply(clean.trim());
   if (spoken.trim()) speakStreamed(spoken, true);
+}
+
+let poppedUp = '';                 // what the note on the main screen says now, so it is not sent twice
+let lastPopUpProblem = null;
+function popUpReply(text) {
+  if (!text || text === poppedUp) return;
+  poppedUp = text;
+  fetch('/api/reply-popup', {
+    method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ text }),
+  }).then(async (r) => {
+    if (!r.ok) throw new Error((await r.json().catch(() => ({}))).error || `HTTP ${r.status}`);
+    lastPopUpProblem = null;
+  }).catch((e) => {
+    // Reported once, not per reply; her line still shows here meanwhile.
+    if (e.message !== lastPopUpProblem) addNote(`Pop-up unavailable: ${e.message}`);
+    lastPopUpProblem = e.message;
+    const caption = $('caption');
+    const line = caption.firstChild || caption.appendChild(Object.assign(document.createElement('div'), { className: 'line' }));
+    line.textContent = text;
+  });
 }
 
 function endSegment() {
   speakRest();
-  streaming = false; raw = ''; spokenUpTo = 0; gesturesDone = 0;
+  streaming = false; raw = ''; spokenUpTo = 0; gesturesDone = 0; poppedUp = '';
 }
 
 function onEvent(ev) {
@@ -1047,10 +1113,12 @@ function onEvent(ev) {
     case 'done':
       if (staleDone) {               // the end of the reply you talked over, not of the one now coming
         staleDone--;
+        voiceAsks.shift();
         streaming = false; raw = ''; spokenUpTo = 0; gesturesDone = 0;
         break;
       }
-      endSegment();
+      endSegment();                  // spoken or popped up as this reply was asked for, then
+      voiceAsks.shift();             // the next one goes by the box again
       setBusy(false);
       refreshUsage();
       break;
@@ -1169,6 +1237,7 @@ function sendUser(text, screen = false, delivery = null) {
   if (screen) msg.screen = true;
   else if (images.length) { msg.images = images; attached = []; renderAttachments(); }
   ws.send(JSON.stringify(msg));
+  voiceAsks.push(!!window.NovaVoiceAsk?.asks(text));
   setEmotion('thinking');
   currentEmotion = 'neutral';
   setBusy(true);
@@ -1416,6 +1485,7 @@ function connect() {
     // an OK: close their cards, or she would look busy for good.
     for (const id of [...toolCards.keys()]) finishTool(id, false, 'The connection was lost before this finished.');
     staleDone = 0;
+    voiceAsks = [];
     busy = false;
     setState('disconnected, retrying…');
     // Over the internet a refused socket can mean the sign-in has lapsed or was
@@ -1590,6 +1660,7 @@ async function init() {
   setUpImages();
   setUpBackdrop();
   setUpVolume();
+  setUpSilent();
   setUpTools();
   setUpModels();
   animate();

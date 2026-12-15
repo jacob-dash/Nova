@@ -505,12 +505,25 @@ async def _act(page, step, n, out):
 
 
 # -------------------------------------------------- rendering in a browser ----
+def _desktop_agent(version: str) -> str:
+    """Chrome's own desktop User-Agent for the engine version that runs the page (Chrome sends
+    the major version only). Headless says "HeadlessChrome", which Cloudflare answers with a
+    Turnstile; a fixed string goes stale against the engine behind it."""
+    major = (version or "").split(".")[0]
+    if not major.isdigit():
+        return web.HEADERS["User-Agent"]
+    return ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) "
+            f"Chrome/{major}.0.0.0 Safari/537.36")
+
+
 async def browse(url: str, seconds: float = RENDER_SECONDS, *, wait_ms: int = 0, actions=(), mobile=False,
                  shot=None) -> dict:
     """The page after its scripts have run (and wait_ms, then each action), in a
     headless Chromium started for this one page and closed again. Every request
-    the page makes is checked to be public; video is never fetched, and pictures
-    and fonts only when a screenshot is wanted. shot is screenshot options for a
+    the page makes leaves through the public-only proxy (app/public_proxy.py);
+    requests are not intercepted (Playwright routing is what bot checks such as
+    reddit's notice, and they then block the page). Pictures load only when a
+    screenshot is wanted, and video does not autoplay. shot is screenshot options for a
     last picture of the page. Gives {html, final, shots: [(bytes, 'png'|'jpeg',
     label)], scrapes: [(html, address)], results: [script results as JSON]}.
     Raises WebError when there is no browser, an action fails or the page will not load."""
@@ -519,26 +532,7 @@ async def browse(url: str, seconds: float = RENDER_SECONDS, *, wait_ms: int = 0,
     except ImportError:
         raise web.WebError("No browser is installed to render the page with.") from None
     pictures = shot is not None or any(step["type"] == "screenshot" for step in actions)
-    checked = {}
-
-    async def public_only(route):
-        request = route.request
-        if request.resource_type == "media" or (request.resource_type in ("image", "font") and not pictures):
-            await route.abort("blockedbyclient")
-            return
-        if not request.url.startswith(("http://", "https://")):
-            await (route.continue_() if request.url.startswith(("data:", "blob:", "about:")) else route.abort())
-            return
-        host = urlsplit(request.url).hostname or ""
-        if host not in checked:
-            try:
-                await web._check_public(request.url)
-                checked[host] = True
-            except web.WebError:
-                checked[host] = False
-        await (route.continue_() if checked[host] else route.abort("blockedbyclient"))
-
-    out = {"html": "", "final": url, "shots": [], "scrapes": [], "results": []}
+    out ={"html": "", "final": url, "shots": [], "scrapes": [], "results": []}
     async with _render_lock:
         await web._check_public(url)
         driver = await async_playwright().start()
@@ -546,8 +540,12 @@ async def browse(url: str, seconds: float = RENDER_SECONDS, *, wait_ms: int = 0,
         try:
             async with asyncio.timeout(seconds):
                 # Through the public-only proxy (app/public_proxy.py): it resolves and checks each host
-                # when it dials, so the verdicts kept in public_only cannot be outrun by a changing name.
-                browser = await driver.chromium.launch(headless=True, **await public_proxy.launch_options())
+                # when it dials, and Chromium resolves nothing itself, so no page reaches this PC.
+                launch = await public_proxy.launch_options()
+                launch["args"] += ["--autoplay-policy=user-gesture-required"]
+                if not pictures:
+                    launch["args"] += ["--blink-settings=imagesEnabled=false"]
+                browser = await driver.chromium.launch(headless=True, **launch)
                 options = {"accept_downloads": False, "service_workers": "block"}
                 if mobile:
                     device = dict(driver.devices.get("Pixel 7") or {"viewport": {"width": 412, "height": 839},
@@ -555,12 +553,11 @@ async def browse(url: str, seconds: float = RENDER_SECONDS, *, wait_ms: int = 0,
                     device.pop("default_browser_type", None)
                     options.update(device)
                 else:
-                    options["user_agent"] = web.HEADERS["User-Agent"]
+                    options["user_agent"] = _desktop_agent(browser.version)
                 if shot and shot.get("viewport"):
                     options["viewport"] = shot["viewport"]
                 context = await browser.new_context(**options)
                 context.set_default_timeout(min(10_000, seconds * 1000))
-                await context.route("**/*", public_only)
                 page = await context.new_page()
                 await page.goto(url, wait_until="domcontentloaded", timeout=seconds * 500)
                 try:
@@ -614,6 +611,10 @@ async def page_text(url: str, links: bool = True, allow_render: bool = True):
     """(title, Markdown, final address, links, how) for a page or document:
     plain fetch first, the browser when that gives almost nothing."""
     status, kind, body, charset, final = await web.get_bytes(url, web.MAX_BYTES, text_only=True)
+    if web.browser_check(status, body) and allow_render:
+        html, final = await render(final)   # a JS check page: the browser runs it like any browser would
+        title, text, found = await asyncio.to_thread(to_markdown, html, final, links)
+        return title, text, final, found, "rendered in a browser"
     if status >= 400:
         raise web.WebError(f"The site answered with error {status}, so there is nothing to read at {final}.")
     doc = document_kind(kind, final)

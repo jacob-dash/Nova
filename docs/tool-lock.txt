@@ -1,0 +1,146 @@
+NOVA'S TOOL LOCK (the "outside text" guard)
+============================================
+
+Where it lives
+  app/taint.py            the rules: which tools bring outside text in, which tools change things,
+                          refusal() for the turn that read the text, caution() for later turns
+  app/server.py           where the rules are applied (Session._run_tools, about line 890; turn setup
+                          about line 665; outside_rows() for the text still in her context)
+  tests/test_taint.py, tests/test_leeway.py, tests/test_outside_caution_setting.py
+  tests/test_free_page_reads.py
+  Settings in her config: "carry_outside_caution" (default on; off on this PC), "outside_leeway"
+  (default on), "free_page_reads" (default on).
+
+
+1. WHEN THE LOCK ENGAGES
+------------------------
+There are two strengths.
+
+A. Locked ("tainted" turn): held calls are refused, no approval card.
+   - From the moment, inside one turn, that a tool result brings outside text in, until that turn ends.
+     Outside text is the result of any tool in SOURCES (web_search, read_web_page, scrape_page,
+     crawl_site, check_email, mcp_call, t3_show, t3_threads, newsmap_news, thread_tracker, tail_log,
+     the OSINT lookups, and others), sphere_app logs, windows_accessibility windows/inspect,
+     ops_watch signins, any result containing the word "untrusted", and read_file / list_directory /
+     find_files / run_powershell when they touch Downloads, Temp, attachments, node_modules,
+     site-packages, recordings, .eml/.msg/.mht files, or (PowerShell) fetch from the internet.
+     run_code with network on also counts.
+   - From the start of a turn nobody typed: reminders, watches, agent reports, the idle nudge.
+   - A tool nobody has sorted in taint.py counts as outside text (fails closed).
+   Screenshots and window captures do not count, so look-then-click still works.
+
+B. Wary turn: held calls are not refused, they wait for your OK on an approval card, with the
+   reason shown, even when auto-approve is on.
+   - A new turn you typed while outside text from an earlier turn is still in her unsummarised
+     context (it stays until folded into the summary), or when you reply to a quoted post of hers.
+   - Off with "carry_outside_caution": false. Not applied to scheduled jobs.
+   - If the wary turn then reads outside text itself, it becomes locked (A) from that point.
+   - On Discord, DISCORD_APPROVE_ALL=1 auto-approves these cards.
+
+
+2. WHAT IT HOLDS BACK
+---------------------
+Three kinds of call:
+
+a) Tools that change things (ACTING, always):
+   run code / files / PC:   run_powershell, write_file, computer_click, computer_key, computer_type,
+                            desktop_live, window_control, windows_accessibility, run_routine,
+                            background_task, service_repair, undo_file
+   agents:                  t3_start, t3_send, t3_answer, t3_stop, t3_create_project, t3_archive,
+                            t3_team_start, t3_team_manage, parity_port, screen_recording,
+                            recording_to_agent, recording_import, bug_hunt, icm_design, dev_method,
+                            team_waive
+   lasting memory / self:   remember, edit_memory, forget, save_routine, knowledge_manage,
+                            ongoing_topic, set_reminder, cancel_reminder, app_bookmark, quiet_company,
+                            skill_write, learn_skill, schedule, approval_rules, user_model
+   publish / send out:      publish_subdomain, remove_subdomain, set_zone_setting, send_screenshots,
+                            mcp_call, canary_manage, anime_site, thread_track, thread_untrack,
+                            generate_image
+   accounts and watches:    newsmap_anime_add, newsmap_anime_remove, flights_watch, watch_something,
+                            research_watch, briefing_schedule, risk_register
+   game clients:            minecraft_command, minecraft_hotwire, minecraft_stash_order,
+                            hytale_command, hytale_hotwire
+
+b) Tools that change things only for some calls (ACTING_WHEN):
+   discord_relays add_account/scan/apply; hytale_signin renew/signin/finish; parity_watch
+   check/dismiss/pause/resume; sphere_app restart; usage_watch with "enabled"; ops_watch
+   run_restore_test; newsmap_notes add/move/edit/add_card/remove_card; trigger_manage
+   add/edit/pause/resume/delete/test/run_action. Also scrape_page whose browser actions click,
+   type, press keys or run script, and run_code with network on.
+   "open" on anything that is not an http(s) link (a file or program) is held too.
+
+c) Outbound calls to an address she picked (OUTBOUND), even though they are read-only:
+   open, read_web_page, read_public_record, browser_control, expand_url, expand_url_remote,
+   capture_public_page, web_archive, youtube_transcript, site_fingerprint, github_contact_emails,
+   reverse_image_search, whois_lookup, find_subdomains, map_domain_hosts, dnssec_observe,
+   domain_email_search, harvest_domain, email_domain_info, microsoft_tenant_lookup, osint_lookup,
+   oracle_research, crawl_site, extract_web_data, scrape_page.
+   These run only if every address or value they send already appears, word for word, in your
+   message this turn or in the outside text read so far. Following a link that was in a search
+   result works; a URL she composed or guessed does not (this is what stopped the Kingdom wiki
+   page). Exceptions: more pages inside a GitHub/GitLab/Codeberg repository whose link you gave;
+   and free page reads (since 2026-12-15, "free_page_reads", on by default): read_web_page,
+   scrape_page (no clicks/typing), capture_public_page and web_archive may go to an address she
+   guessed on a big public site (taint.FREE_READ_HOSTS: Wikipedia, Fandom, wiki.gg, GitHub,
+   Reddit, Stack Overflow, archive.org, IMDb, MyAnimeList, AniList, YouTube, major news sites...),
+   as long as it carries no long opaque run (encoded data). Set the key to a list of host names to
+   add hosts, or false to turn it off. A guessed address on any other host is still held.
+
+
+3. READ-ONLY TOOLS: BLOCKED VERSUS ALLOWED
+------------------------------------------
+Allowed in a locked turn (sorted HARMLESS, no outbound address check):
+   web_search, t3_show, t3_threads, t3_projects, t3_team_status, newsmap_news, newsmap_anime_list,
+   read_file, list_directory, find_files, look_at_screen, look_at_window, point_at_screen,
+   search_memory, knowledge_search, system_status, tail_log, sphere_app status/logs, check_email,
+   ask_email, check_calendar, read_clipboard, get_weather, flights, hotels, car_rental, job_search,
+   thread_tracker, messenger_dock, market_wall, stream_wall, media_control, volume_control,
+   morning_brief, daily_briefing, coding_agents, investigation, list_dns_records, list_subdomains,
+   list_zone_settings, list_reminders, ip_information, ip_reputation, url_safety_check,
+   search_people, search_phone, search_public_records, mcp_discover, start_research, research_job,
+   search_research, anime_season, find_tools, use_tool (the tool it runs is checked on its own),
+   run_code without network, screen_popup, and the rest of HARMLESS in taint.py.
+   (Some of these still have their own approval level, such as ask_email, which always asks.)
+
+Allowed only when the address was already written (section 2c):
+   read_web_page, scrape_page, crawl_site, extract_web_data, open (links), browser_control,
+   expand_url, web_archive, capture_public_page, youtube_transcript, whois_lookup, find_subdomains,
+   map_domain_hosts, osint_lookup, oracle_research and the other OUTBOUND tools.
+
+Blocked even though the call itself only reads:
+   run_powershell (any command, read-only or not), windows_accessibility (also its windows/inspect
+   reads), desktop_live, mcp_call (any MCP tool, reading or not), t3_answer, any tool not yet
+   sorted in taint.py.
+
+
+4. HOW TO HAVE NOVA RUN A HELD TOOL
+-----------------------------------
+When a call is held she gets "Not run: ..." and is told to say what she would do and ask you.
+What works then:
+
+- Say it yourself in a new message. Your new message starts a new turn that is not locked. If the
+  outside text is still in her context the turn is wary, so a held tool shows an approval card
+  with the reason: press Allow. If she reads more outside text in that turn before acting, the
+  lock comes back and the call is refused again.
+
+- For an address (2c), give the exact address in your message ("open https://..."). Then it is
+  "already written" and runs without a card. Naming the page in words ("open that wiki page for
+  Kaine") is not enough for a URL she made up: at best it produces an approval card in a wary
+  turn, and it is refused in a locked one.
+
+- Some tools run on your words in the same turn, even after outside text (leeway, "outside_leeway"):
+   t3_start / t3_send / t3_create_project   when your message pairs send/start/make/tell/hand ...
+                                             with T3/thread/agent/job/codex/claude code/opus/...
+   thread_track                              "track/relay/add/watch/follow ... thread(s)"
+   newsmap_notes                             "note", "board", "card", "jot", "write it down"
+                                             (remove_card also needs remove/delete/drop/trash...)
+   set_reminder                              "remind"
+   sphere_app restart                        "restart" or "bring ... back" (it still asks)
+   newsmap_anime_add                         "add/put/mark/set/plan"
+  Text from your own apps also does not hold the tools that go with it: a T3 project/thread list
+  or your notes board does not hold T3 start/send/stop/archive or board edits; the thread tracker
+  list does not hold thread_track; the season list does not hold newsmap_anime_add. Agent reports
+  (t3_show) are not in this list.
+  Leeway never covers: PowerShell, files, computer control, memories, skills, schedules,
+  publishing, t3_answer, untrack, turns nobody typed, or scheduled jobs. For those, use a new
+  message and the approval card.

@@ -172,6 +172,73 @@ class Showing(unittest.TestCase):
         self.assertIn("could not be made", str(failed.exception))
 
 
+class Replies(unittest.TestCase):
+    """Her replies shown instead of spoken ("Silent replies" with the pop-up choice)."""
+
+    def setUp(self):
+        so._last_reply.update(text=None, at=0.0)
+
+    def spawner(self):
+        made = []
+
+        def spawn(command, **how):
+            made.append(FakeChild("shown\n"))
+            return made[-1]
+        return made, spawn
+
+    def test_a_reply_has_more_room_than_a_note_and_clears_after_20_seconds(self):
+        long = "word " * 200
+        reply, note = so.plan({"text": long}, reply=True), so.plan({"text": long})
+        self.assertTrue(reply["reply"])
+        self.assertNotIn("reply", note)
+        self.assertGreater(len(reply["text"]), len(note["text"]))
+        self.assertLessEqual(len(so.plan({"text": "x" * 5000}, reply=True)["text"]), so.REPLY_TEXT)
+        # Short or long, a reply stays 20 s unless clicked away first.
+        self.assertEqual(reply["seconds"], 20)
+        self.assertEqual(so.plan({"text": "Hi."}, reply=True)["seconds"], 20)
+        self.assertEqual(so.plan({"text": "Hi.", "seconds": 300}, reply=True)["seconds"], 20)
+        with self.assertRaises(ValueError):
+            so.plan({"text": "  "}, reply=True)
+
+    def test_tool_args_cannot_make_a_reply(self):
+        self.assertNotIn("reply", so.plan({"text": "x", "reply": True}))
+
+    def test_a_reply_is_wider_and_sits_at_the_top_centre(self):
+        spec = so.plan({"text": "word " * 200}, reply=True)
+        picture = so.render(spec, 1.0)
+        self.assertEqual(picture.size[0], so.REPLY_WIDTH + 2 * so.SHADOW)
+        self.assertLessEqual(picture.size[1], 2 * so.SHADOW + 2 * so.PAD + 30 + so.REPLY_LINES * 22)
+        work = (0, 40, 1920, 1040)
+        x, y = so.place(picture.size, work, 1.0)
+        self.assertEqual(x, (1920 - picture.size[0]) // 2)
+        self.assertEqual(y, 40 + so.MARGIN - (so.SHADOW - so.SHADOW_DROP))
+        # The window asks for the reply's place the same way as for a note's: no "middle".
+        import inspect
+        self.assertNotIn("middle", inspect.signature(so.place).parameters)
+
+    def test_the_child_is_told_it_is_a_reply(self):
+        made, spawn = self.spawner()
+        self.assertTrue(so.show_reply("Here you go.", spawn=spawn))
+        self.assertTrue(json.loads(made[0].stdin.getvalue())["reply"])
+
+    def test_the_same_reply_from_a_second_page_shows_once(self):
+        made, spawn = self.spawner()
+        now = [100.0]
+        clock = lambda: now[0]   # noqa: E731
+        self.assertTrue(so.show_reply("Same words", spawn=spawn, clock=clock))
+        self.assertFalse(so.show_reply("Same words", spawn=spawn, clock=clock))
+        self.assertTrue(so.show_reply("Other words", spawn=spawn, clock=clock))
+        now[0] += so.REPLY_REPEAT_SECONDS + 1
+        self.assertTrue(so.show_reply("Other words", spawn=spawn, clock=clock))
+        self.assertEqual(len(made), 3)
+
+    def test_a_failed_note_is_not_counted_as_shown(self):
+        with self.assertRaises(RuntimeError):
+            so.show_reply("x", spawn=lambda *a, **k: FakeChild("OSError: no\n", alive=False))
+        made, spawn = self.spawner()
+        self.assertTrue(so.show_reply("x", spawn=spawn))
+
+
 class Tool(unittest.TestCase):
     def test_she_has_it_and_it_never_asks(self):
         from app import llm, taint, toolkit, tools  # noqa: F401 (llm loads the plugins in order)

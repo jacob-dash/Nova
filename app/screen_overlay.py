@@ -13,12 +13,16 @@ Three parts, so that everything but the window itself can be tested without a sc
 show(args) is what the tool calls: it starts `python -m app.screen_overlay` as a child, which draws
 the picture into a per-pixel-alpha layered window, and returns as soon as the note is up. The child
 ends by itself, so nothing waits on it.
+
+show_reply(text) is the same panel for her replies when "Silent replies" is ticked under the gear
+on her page: wider, with room for more, at the same top centre of the main screen.
 """
 import json
 import math
 import re
 import subprocess
 import sys
+import threading
 import time
 
 MAX_TEXT = 600
@@ -32,6 +36,9 @@ PANEL, LINE, INK, MUTED, ACCENT = "#22211e", "#3a3834", "#ece8e1", "#b8b2a8", "#
 WIDTH, PAD, RADIUS, MARGIN = 440, 20, 14, 28          # at 100 % scaling; multiplied by the monitor's
 SHADOW, SHADOW_DROP = 22, 8
 FADE_IN_MS, FADE_OUT_MS, SLIDE = 170, 220, 14
+# A reply shown instead of spoken: more of it fits, and it stays 20 s (or until clicked away).
+REPLY_TEXT, REPLY_WIDTH, REPLY_LINES, REPLY_SECONDS = 1500, 620, 22, 20.0
+REPLY_REPEAT_SECONDS = 5      # the same reply from a second open page of hers is not shown twice
 
 _CONTROL = re.compile(r"[\x00-\x08\x0b-\x1f\x7f​-‏‪-‮⁦-⁩]")
 _children = []
@@ -46,15 +53,20 @@ def _clean(value, limit, lines=True):
     return text if len(text) <= limit else text[:limit - 1].rstrip() + "…"
 
 
-def reading_seconds(text) -> float:
+def reading_seconds(text, most=30) -> float:
     """Long enough to read it: 6 s for a line, more for more words, 30 s at most."""
-    return float(min(30, max(6, round(3 + len(text.split()) * 0.45))))
+    return float(min(most, max(6, round(3 + len(text.split()) * 0.45))))
 
 
-def plan(args) -> dict:
-    """The request, checked. Raises ValueError with words for her to read."""
+def plan(args, reply=False) -> dict:
+    """The request, checked. Raises ValueError with words for her to read.
+    reply: one of her replies (show_reply), not a note she was asked for; never set from tool args."""
     args = args if isinstance(args, dict) else {}
-    text = _clean(args.get("text"), MAX_TEXT)
+    text = _clean(args.get("text"), REPLY_TEXT if reply else MAX_TEXT)
+    if reply:
+        if not text:
+            raise ValueError("There is nothing to show: give the text")
+        return dict(text=text, heading="", seconds=REPLY_SECONDS, reply=True)
     if not text:
         raise ValueError("There is nothing to show: give the text")
     heading = _clean(args.get("title"), MAX_HEADING, lines=False)
@@ -73,8 +85,9 @@ def plan(args) -> dict:
 
 # ------------------------------------------------------------------ the place ----
 def place(size, work, scale=1.0) -> tuple:
-    """Top centre of the work area (left, top, right, bottom), a margin below its top edge.
-    The picture's shadow border may hang over the margin, never over the work area's edge."""
+    """Top centre of the work area (left, top, right, bottom), a margin below its top edge. Notes and
+    replies alike. The picture's shadow border may hang over the margin, never over the work area's
+    edge."""
     width, height = size
     left, top, right, bottom = work
     x = left + (right - left - width) // 2
@@ -135,13 +148,14 @@ def render(spec, scale=1.0, room=None):
     s = float(scale)
     px = lambda n: round(n * s)   # noqa: E731
     border = px(SHADOW)
-    width = px(WIDTH)
+    reply = bool(spec.get("reply"))
+    width = px(REPLY_WIDTH if reply else WIDTH)
     if room:
         width = max(px(160), min(width, int(room) - 2 * border))
     label_font, heading_font, body_font = _fonts(s)
     inner = width - 2 * px(PAD) - px(14)        # room beside the accent bar
     heading = wrap(spec["heading"], heading_font, inner, 2) if spec.get("heading") else []
-    body = wrap(spec["text"], body_font, inner)
+    body = wrap(spec["text"], body_font, inner, REPLY_LINES if reply else MAX_LINES)
     label_h, heading_h, body_h = px(16), px(23), px(22)
     height = px(PAD) + label_h + px(6) + len(heading) * heading_h + (px(3) if heading else 0) + len(body) * body_h + px(PAD)
 
@@ -184,9 +198,32 @@ def premultiplied(picture) -> bytes:
 
 
 # --------------------------------------------------------------- what she calls ----
+_last_reply = {"text": None, "at": 0.0}
+_reply_lock = threading.Lock()
+
+
+def show_reply(text, spawn=subprocess.Popen, wait=8.0, clock=time.monotonic):
+    """One of her replies at the top centre of the main screen, instead of spoken. Every open page of hers
+    asks for it, so the same words asked for again within a few seconds are not shown a second time.
+    True if a note went up, False if it was that repeat."""
+    spec = plan({"text": text}, reply=True)
+    with _reply_lock:                # two pages ask at the same moment: one note
+        now = clock()
+        if spec["text"] == _last_reply["text"] and now - _last_reply["at"] < REPLY_REPEAT_SECONDS:
+            return False
+        _launch(spec, spawn, wait)
+        _last_reply.update(text=spec["text"], at=now)
+        return True
+
+
 def show(args, spawn=subprocess.Popen, wait=8.0):
     """Put the note up and come back once it is showing. The child ends by itself."""
     spec = plan(args)
+    _launch(spec, spawn, wait)
+    return f"The note is on the main screen. It clears after {spec['seconds']:g} s or on a click."
+
+
+def _launch(spec, spawn, wait):
     _children[:] = [child for child in _children if child.poll() is None]
     child = spawn([sys.executable, "-m", "app.screen_overlay"], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                   stderr=subprocess.STDOUT, text=True, encoding="utf-8",
@@ -207,7 +244,6 @@ def show(args, spawn=subprocess.Popen, wait=8.0):
         raise RuntimeError("The note could not be shown: " + ("".join(said).strip()[-300:] or "the window did not open"))
     child.stdout.close()
     _children.append(child)
-    return f"The note is on the main screen. It clears after {spec['seconds']:g} s or on a click."
 
 
 # ------------------------------------------------------------------ the window ----

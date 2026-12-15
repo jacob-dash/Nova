@@ -62,6 +62,13 @@
       <input type="range" id="opt-volume" min="0" max="100" step="5" value="100">
       <span id="opt-volume-value">100%</span>
     </div>
+    <div id="silent-row" title="Don't speak replies. Pop-up: each reply shows in a note at the top centre of the main screen. Voice off: no voice at all; her line shows under her here.">
+      <label><input type="checkbox" id="opt-silent"> Silent replies</label>
+      <select id="opt-silent-mode" aria-label="How silent replies show">
+        <option value="popup">Centre pop-up</option>
+        <option value="off">Voice off</option>
+      </select>
+    </div>
     <label title="Run commands, write files and start T3 Code work without asking first. Tools marked 'always asks' under Tools still ask."><input type="checkbox" id="opt-auto" checked> Auto-approve actions</label>
     <label title="Let her start conversations when you go quiet"><input type="checkbox" id="opt-idle"> Unprompted chatter</label>
     <label title="Let her say something when you pat, boop or poke her. She reacts with her body either way."><input type="checkbox" id="opt-touch" checked> Talk back when touched</label>
@@ -153,6 +160,7 @@
 <script src="vendor/cubism4.min.js"></script>
 <script src="avatar.js"></script>
 <script src="poll.js"></script>
+<script src="voice-ask.js"></script>
 <script src="app.js"></script>
 <script src="companion.js"></script>
 <script src="jobs.js"></script>

@@ -110,13 +110,14 @@ button svg {
 #settings label { display: flex; gap: 8px; align-items: center; cursor: pointer; }
 #backdrop-row { display: flex; gap: 8px; align-items: center; justify-content: space-between; }
 #volume-row { display: flex; gap: 8px; align-items: center; }
+#silent-row { display: flex; gap: 8px; align-items: center; justify-content: space-between; }
 #volume-row label { flex: none; }
 #opt-volume { flex: 1; min-width: 0; accent-color: var(--accent); cursor: pointer; }
 #opt-volume-value { flex: none; width: 4ch; text-align: right; font-size: 12.5px; color: var(--ink-soft); font-variant-numeric: tabular-nums; }
-#opt-scene {
+#opt-scene, #opt-silent-mode {
   min-width: 0; padding: 2px 6px; border-radius: 9px; border: 1.5px solid var(--surface-line); background: var(--surface); cursor: pointer;
 }
-#opt-scene:disabled { opacity: .5; cursor: default; }
+#opt-scene:disabled, #opt-silent-mode:disabled { opacity: .5; cursor: default; }
 #usage {                    /* tokens used and what they cost, under the switches */
   display: grid; grid-template-columns: auto 1fr; gap: 3px 10px; margin: 3px 0 0; padding-top: 11px;
   border-top: 1.5px solid var(--glass-line); font-size: 12.5px; color: var(--ink-soft); cursor: default;
