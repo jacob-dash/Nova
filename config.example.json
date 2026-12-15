@@ -9,6 +9,7 @@
   "anthropic_key_file": "",
   "claude_api_fallback": false,
   "claude_quick_start": true,
+  "quick_lead_in": true,
   "claude_keep_warm_minutes": 120,
   "ollama_model": "llama3.1:8b",
   "ollama_url": "http://127.0.0.1:11434",
@@ -119,6 +120,7 @@
     "heartbeat_seconds": 60
   },
   "discord_followups": "nova",
+  "discord_request_polls": "always",
   "services": [],
   "flights_url": "",
   "flights_key_file": "",
@@ -175,6 +177,19 @@
   },
   "user_model": {
     "on": true
+  },
+  "live_desktop": {
+    "fps": 2,
+    "max_edge": 1280,
+    "tokens_per_minute": 30000,
+    "usd_per_minute": 0.10,
+    "usd_per_task": 1.00,
+    "max_minutes": 15,
+    "max_steps": 12,
+    "max_rounds": 40,
+    "short_status": true,
+    "stop_hotkey": "ctrl+alt+esc",
+    "yield_to_user": true
   },
   "telegram": {
     "token_file": "",

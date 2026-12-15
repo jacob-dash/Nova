@@ -19,6 +19,17 @@ and quick start, see the [README](../README.md).
   button cuts her off. If you pause mid-sentence and carry on, she does not
   start her answer over you: it waits until you have finished, and what you
   added is answered with the rest (the same in a Discord call).
+- **Talking while she works**: saying or typing something while she is in the
+  middle of a job (a tool is running, a scheduled job, or she is reporting a
+  finished agent or a reminder) no longer ends that job. Your message is taken
+  at once ("Heard you..." on the page), the job carries on and its result is
+  still said, and then your message is answered. Up to five messages wait, in
+  order. Plain talk is still cut off by more talk, as before. **Esc**, the Stop
+  button and the stop key do end a job; after Esc or Stop a message that waited
+  is answered next, the stop key drops those too. If she was waiting for your
+  OK on something and you say something else instead, that request counts as
+  "not now" and she says what was left undone. Discord (calls and DMs) still
+  works the old way: a new message there ends the turn under way.
 - **Mic key**: **Mouse Button 5** switches her listening off and on again from
   any window, without clicking on her. Her page shows which it is: a short "Mic
   on" / "Mic off" note, the mic button (green when on), and the line under her
@@ -217,6 +228,10 @@ refuses and tells you what it asks now. "Stop the Flights agent" interrupts a
 run (`t3_stop`). "Needs you" posts go out for *every* thread while you are away
 from the desk (jobs you started in T3 Code too): `"discord_needs_you"`: `"away"`
 (default), `"always"`, or `false` (only what `discord_followups` covers). The
+same request is also posted as a **poll** you answer by tapping a number
+(several numbers and then the check mark where several choices are allowed; one
+poll per question); see `docs/discord-polls.md`. `"discord_request_polls"`:
+`"always"` (default), `"away"`, or `false`. The
 jobs sheet on her page (the terminal button beside the gear) has the same
 buttons, a reply box and Stop on every job, and a **New** form to start one.
 
@@ -430,14 +445,16 @@ file there when she starts; nothing in `app/` changes. They come with:
 | `flights`, `flights_watch` | `flights.py` | "What is the cheapest flight to Tbilisi right now?" Reads Flights, the fare collector in its own project, from its local server (`127.0.0.1:8840`): the best confirmed round trip and one way on the route it watches, the dates and flights, how many separate tickets, booking links and the cheapest single ticket for comparison. `flights_watch` changes the route, the window of dates or the nights. See [Flights](#flights-flightspy) | `flights` no, `flights_watch` yes |
 | `messenger_dock` | `messenger_dock.py` | `status`: which tab the dock is showing and which accounts it has. `look`: a picture of the dock window, so she can read the conversation on screen. Read-only; never the password vault, never login data | `look` always asks |
 | `computer_click`, `computer_type`, `computer_key` | `computer.py` | Click, scroll, type and press shortcuts anywhere on the PC, aimed from a screenshot | unless auto-approve is on; **anything risky always asks** |
+| `desktop_live` | `desktop_live.py` | The same hands for a job of several steps: she watches one monitor or window, runs clicks, typing and keys in batches, gets a new frame only when the screen changed, and speaks only at the start, on a blocker and at the end. Stop key ctrl+alt+esc, frame-cost caps. See [live-desktop.md](live-desktop.md) | unless auto-approve is on; **a risky step never runs inside a batch and always asks** |
 | `window_control` | `windows.py` | List the open windows, focus one, move it to a monitor or half of one, minimize, maximize, restore. Cannot close windows. Windows pinned by the layout lock go back, and she says so | no |
 | `look_at_window` | `windows.py` | A sharp picture of one window, for reading and for aiming clicks | unless auto-approve is on; messaging, mail and password windows always ask |
 | `volume_control` | `windows.py` | The PC's volume, or one program's: mute, unmute, set, up, down | no |
 | `check_calendar` | `mailspring.py` | Upcoming events, read from Mailspring's database on this PC. Read-only | unless auto-approve is on |
-| `check_email` | `mailspring.py` | Newest inbox mail (sender, subject, first line) or a search, read from Mailspring's database. Read-only: no sending, no full messages | always |
-| `ask_email` | `mailspring.py` | A question about what the mail says, or a summary of it. A small model reads the whole messages and only its answer comes back. Read-only | unless auto-approve is on |
+| `check_email` | `mailspring.py` | Newest inbox mail (sender, subject, first line) or a search, read from Mailspring's database. Read-only: no sending, no full messages | unless auto-approve is on |
+| `ask_email` | `mailspring.py` | A question about what the mail says, or a summary of it. A small model reads the whole messages and only its answer comes back. Read-only | always (whole messages, sign-in codes among them) |
 | `job_search` | `job_search.py` | Where the job hunt stands, sorted from the mail: interviews, assessments, offers, unanswered applications, rejections. Read-only | unless auto-approve is on |
-| `read_clipboard` | `clipboard.py` | The text or file names you last copied | always |
+| `read_clipboard` | `clipboard.py` | The text or file names you last copied | unless auto-approve is on |
+| `screen_popup` | `companion.py` | "Pop that up on my screen." A floating note at the top of the main monitor (text, optional heading, optional seconds): rounded panel over whatever is open, never takes the keyboard, cleared by a click or when its time is up; a new note replaces the one showing. See [companion.md](companion.md) | no |
 | `send_screenshots` | `screenshots.py` | "Send me a screenshot of my monitors." Saves one full-size PNG per monitor in `%LOCALAPPDATA%\waifu\screenshots` and hands the files over where you asked: attached in Discord (a JPEG copy when a PNG is over Discord's 10 MB), or as a card on her page with the pictures and an Open folder button. She is not shown the pictures herself. Optional `monitor` for just one. "One screenshot of all my monitors together" sets `combined`: a single PNG of the whole virtual screen, the monitors side by side as Windows arranges them, delivered the same way. `screenshot_keep` (default 300) is how many files the folder keeps | always, with a privacy warning; over Discord even with `DISCORD_APPROVE_ALL=1` |
 | `generate_image` | `image_gen.py` | Pictures on the owner's ChatGPT plan through the Codex CLI's image tool (`image_provider: "codex"`, the default; needs `codex login` once), or SVG illustrations by the Claude Code subscription rendered locally with resvg (`"claude-svg"`). No separate image API, API key or paid fallback. Discord `!image` and `!draw` use the same path. `image_codex_model` / `image_claude_model` optionally pick the model; `image_hourly_limit` defaults to 30. See companion.md. | no |
 | `publish_subdomain`, `remove_subdomain`, `list_subdomains` | `cloudflare_sites.py` | Put a site running on this PC online at `name.<your domain>` through the Cloudflare Tunnel (a tunnel rule plus a proxied CNAME), take one down, or list what is published and whether the tunnel is connected. Only local or home-network addresses can be published, and only records that point at the tunnel are ever changed or removed | publishing always; removing unless auto-approve is on; listing never |
@@ -959,6 +976,7 @@ unambiguous option.
 | `claude_tool_model` | Optional. The default tools model, e.g. `claude-sonnet-5-5`. Leave out to use `claude_model` for everything. *Models* under the gear overrides it |
 | `claude_effort` | How hard she thinks: `low` (snappy) to `high` |
 | `claude_quick_start` | With `"backend": "cli"`: `true` (the default) has the chat model open every turn and the tools model take over once a tool is called, which answers jobs 1.5 to 2 seconds sooner. `false` starts anything that reads like a job on the tools model |
+| `quick_lead_in` | `true` (the default): when she starts a tool call on her first round of a reply without a word first, a short line ("One sec.", "Let me check.") is said at once, so the owner is not left in silence while the tool runs. Never for `remember`, a job, or a live desktop session in short-status mode |
 | `claude_keep_warm_minutes` | With `"backend": "cli"`: for this long after you last spoke to her (120 by default), each model is asked for one word every fifty minutes so its cached prompt does not go cold. `0` is never |
 | `ollama_model` | Any Ollama model with tool support (`ollama pull <model>` first) |
 | `avatar_model` | Live2D model to show, a path under `web/` to any Cubism 3/4 `.model3.json` |
@@ -1056,7 +1074,19 @@ mouse, type or speak and she wakes up.
 
 If her files do not arrive or the browser takes her graphics context away, the
 page builds her again by itself (after 2, 5, 10, then every 30 seconds) and
-writes the reason to Nova's log as a `[page] avatar ...` line.
+writes the reason to Nova's log as a `[page] avatar ...` line. The page looks
+at her once a second, so a context lost while she was still loading is caught
+too, a library that did not arrive is fetched again, and a moment with no
+graphics context at all is not remembered as "this browser cannot draw her".
+
+She is also lighter on the graphics card when it struggles. She is never drawn
+at more than about 60 frames a second. Each time the card takes her context
+away or has none to give, she comes back one level lighter: 30 frames a second
+and a smaller drawing surface first, then 20 frames a second, no edge smoothing
+and half-size textures. Frames that keep arriving late for 15 seconds take the
+first step too. After 10 calm minutes she goes back up a level (the wait
+doubles, up to an hour, when trouble returns right after), and the log gets a
+`[page] avatar drawn at load level N (...)` line at every change.
 
 You can touch her with the mouse, and the cursor shows where:
 

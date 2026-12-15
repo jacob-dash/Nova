@@ -38,7 +38,7 @@ MIN_INTERVAL = 600
 KEEP_RUNS = 10
 DELIVER = ("auto", "discord", "quiet")
 # Never unattended: they act on whatever happens to be on screen, or change her own rules.
-NEVER = {"schedule", "computer_click", "computer_type", "computer_key", "skill_write", "approval_rules",
+NEVER = {"schedule", "computer_click", "computer_type", "computer_key", "desktop_live", "skill_write", "approval_rules",
          "run_routine", "look_at_screen"}
 _NAMES = {"sun": 0, "mon": 1, "tue": 2, "wed": 3, "thu": 4, "fri": 5, "sat": 6,
           "jan": 1, "feb": 2, "mar": 3, "apr": 4, "may": 5, "jun": 6, "jul": 7, "aug": 8, "sep": 9,

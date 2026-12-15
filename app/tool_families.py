@@ -49,7 +49,7 @@ CORE = [
 
 # Where an on-demand tool is listed when she asks find_tools what there is.
 GROUPS = {
-    "PC, desktop and companion": ["accessibility", "clipboard", "companion", "computer", "file_metadata",
+    "PC, desktop and companion": ["accessibility", "clipboard", "companion", "computer", "desktop_live", "file_metadata",
                        "network_info", "screenshots", "windows", "system_tools", "skills", "schedules", "triggers",
                        "safeguards", "sandbox", "user_model"],
     "Apps on this PC": ["anime_site", "image_gen", "market_wall", "media", "messenger_dock", "parity_watch",

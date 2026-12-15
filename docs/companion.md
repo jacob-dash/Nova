@@ -4,6 +4,26 @@ Open **Companion** in the upper left of Nova's page. Nothing in this panel
 starts a model request until you explicitly ask Nova for a spoken recap or run
 a routine. The panel refreshes persisted state every eight seconds.
 
+## Acting without asking
+
+Nova does read-only work straight away and reports the result: web search,
+reading a page, `t3_show`, status, logs, finding or reading files. She does not
+ask permission for it or end a reply with an offer. She asks first only before
+something that deletes, buys, sends, restarts, deploys or changes settings, or
+when the request is unclear (a voice transcript can be garbled; she confirms it
+in one short question).
+
+| You say | Before | Now |
+| --- | --- | --- |
+| "Is the build done?" | "Want me to check T3 Code?" | Reads the thread, tells you |
+| "What changed in the new Python?" | "I can look that up if you like." | Searches, reads, gives the gist |
+| "Why is the site slow?" | "Say the word and I'll check the logs." | Checks status and logs, names the cause, asks before a restart |
+| "Clear out the old drafts." | (unchanged) | Finds them, then asks which before deleting |
+
+The rule is the `## Act first` section of her instructions (`system_prompt` in
+`app/server.py`); `tests/test_act_first.py` and the two `act_first_*` cases in
+`evals/scenarios.json` cover it.
+
 ## Continuity and notebook
 
 **Where were we?** shows saved ongoing topics, interrupted actions, the rolling
@@ -78,6 +98,22 @@ selected monitor. It never clicks or moves the mouse. Monitor numbers match the
 screenshots, ordered left to right, and rectangle coordinates use fractions of
 that monitor's width and height. Out-of-bounds regions and screenshots older than
 two minutes are rejected. Outlines last 1–15 seconds and clear automatically.
+
+## On-screen note
+
+Ask “Pop up a note saying the build is done” or “put that on my screen for a
+minute.” `screen_popup` shows a floating panel at the top centre of the primary
+monitor, over whatever is open: text, an optional heading and an optional time
+(1–600 seconds; left out, long enough to read it, 6–30 seconds). It is not a
+message box: no title bar, no button, no taskbar entry, and it never takes the
+keyboard, so typing carries on where it was. A click on it, or its time running
+out, clears it; a new note replaces the one showing. Every note carries her name,
+so it cannot pass for a Windows or browser message. Text is cut at 600 characters
+and 12 lines. It runs without asking and needs no screenshot first.
+
+`python -m unittest tests.test_screen_overlay` checks the request, the placement
+and the picture without a screen; with `NOVA_OVERLAY_LIVE=1` it also puts real
+notes on the primary monitor for a few seconds and checks focus, click and timeout.
 
 ## Pictures without an image bill
 

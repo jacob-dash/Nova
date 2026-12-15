@@ -233,3 +233,14 @@ async def companion_worker(ctx):
 async def point_at_screen(args, ctx):
     from app.screen_pointer import show
     return await asyncio.to_thread(show, args)
+
+
+@toolkit.tool('screen_popup', 'Pop a note up on the main screen: a floating panel over whatever is open, cleared by a click or when its time is up. It never takes keyboard focus.',
+              {'text': ('string', 'What it says, 600 characters at most'),
+               'title': ('string', 'Optional short heading'),
+               'seconds': ('number', 'Optional. How long it stays, 1-600. Left out, long enough to read it')},
+              required=['text'], approval='safe', keywords=['pop up', 'popup', 'pop-up', 'overlay', 'on-screen note'],
+              guide='When asked to pop, put or flash something up on the screen, use screen_popup, not a message box or a window. Keep it short; a new note replaces the one showing.')
+async def screen_popup(args, ctx):
+    from app.screen_overlay import show
+    return await asyncio.to_thread(show, args)

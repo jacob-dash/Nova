@@ -57,3 +57,33 @@ use the Discord owner's voiceprint. Real-world accuracy needs testing with your
 voice and representative crowd recordings; synthetic tests do not establish it.
 
 Speaker extraction uses the existing [sherpa-onnx speaker identification model](https://k2-fsa.github.io/sherpa/onnx/speaker-identification/index.html).
+
+## The browser asks for the microphone every time
+
+With the Mic box ticked, her page asks the browser for the microphone each time it
+loads and each time the mic is switched on. Whether you then see a question is the
+browser's choice, kept per site address: a page cannot answer it for you or skip it.
+Once the browser keeps the permission, the mic comes on by itself. The page tells you
+once (a note at the top) when it sees that the browser gave the microphone for this
+visit only. Set it for each address you use (the public one and the local one count
+separately):
+
+- **iPhone or iPad, Safari:** open the page, tap the page menu at the left of the
+  address bar, then Website Settings, Microphone, Allow. Safari's default is Ask,
+  which asks on every load. For every site at once: Settings, Apps, Safari,
+  Microphone, Allow.
+- **iPhone, added to the Home Screen:** the Home Screen copy keeps its own
+  permissions. Set Safari's Microphone to Allow as above (the all-sites setting),
+  remove the icon and add it again. Some iOS versions still ask once per launch
+  of a Home Screen app; opening the page in Safari avoids that.
+- **Android, Chrome:** in the question pick "While visiting the site", not "Only
+  this time". Later: the icon at the left of the address bar, Permissions,
+  Microphone, Allow.
+- **Chrome or Edge on a PC:** pick "Allow while visiting the site" ("Allow on every
+  visit"), not "Allow this time". Later: the icon at the left of the address bar,
+  Site settings, Microphone, Allow.
+- **Firefox:** tick "Remember this decision" before Allow. Later: the padlock,
+  clear the temporary permission, reload and allow with the box ticked.
+
+A private window never keeps the permission. The Market Wall's own window allows
+the microphone by itself and needs none of this.

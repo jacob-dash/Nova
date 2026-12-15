@@ -19,16 +19,20 @@ held and told together when they are back. Quiet company holds it too.
 Threads Nova started or messaged herself (app/t3.py notes them in
 data/nova-threads.json) also get a written follow-up in the owner's Discord DM
 the moment they finish, fail or start waiting, whether or not anyone is at the
-desk: what was asked, how long it took, the agent's own report and the link.
-Replying to that post on Discord quotes it to her, thread id included, so
-"tell it to also add tests" reaches the right agent. "discord_followups" in
+desk. A finished or failed thread gets a few plain lines: project and thread,
+how it ended, what changed and whether it needs the owner (a decision, a
+restart), read out of the agent's last message without a model call
+(app/t3_digest.py). Replying "full report" posts that message whole, again
+without a model turn (app/server.py). Any other reply quotes the post to her,
+thread id included, so "tell it to also add tests" reaches the right agent. "discord_followups" in
 config.json: "nova" (the default), "all" for every thread, or false.
 
 When a thread starts waiting, what it asks (the command and reason of an
 approval, or a question and its choices) is read over T3 Code's socket
 (app/t3_live.py) and goes into both the spoken news and the "Needs you" post,
 with a short request ref, so "approve it" or a reply reaches that request
-through t3_answer (plugins/t3_actions.py). "Needs you" posts go out for every
+through t3_answer (plugins/t3_actions.py). The same request is also asked as a
+Discord poll, answered by a reaction (app/t3_polls.py). "Needs you" posts go out for every
 thread while nobody is at the desk ("discord_needs_you": "away", the default;
 "always"; or false to follow "discord_followups" only).
 
@@ -48,7 +52,7 @@ import threading
 import time
 from datetime import datetime
 
-from app import discord_outbox, presence, t3, t3_live, toolkit
+from app import discord_outbox, presence, t3, t3_digest, t3_live, t3_polls, toolkit
 from app.phone_alerts import span
 from app.repair import TITLE as REPAIR_TITLE
 from app.sphere_kit import write_json
@@ -144,6 +148,7 @@ async def sweep(ctx) -> list[dict]:
     Returns the new events (also saved, untold, in the state file)."""
     threads, problems = await t3.all_threads()
     _latest.update(threads=threads, problems=problems, at=time.time())
+    t3_polls.hint(threads)   # whether anything waits: the polls' loop connects to T3 Code only then
     with _lock:
         state = load_state(ctx)
     first = not state
@@ -202,7 +207,6 @@ async def sweep(ctx) -> list[dict]:
 
 
 # ------------------------------------------------------ Discord follow-up ----
-REPORT_CHARS = 1500
 
 
 def _clip(text, limit) -> str:
@@ -215,44 +219,72 @@ def _quote(text) -> str:
 
 
 def followup_text(kind: str, thread: dict, note: dict | None, job: dict | None, now: float | None = None,
-                  request: dict | None = None) -> str:
+                  request: dict | None = None, report: str = "") -> str:
     """The Discord post about one thread: what it was, how it went, what next.
     `note` is Nova's own record of the thread (app/t3.remember), `job` what
-    app/t3_jobs.one_job read from it, `request` what it waits on (app/t3_live)."""
+    app/t3_jobs.one_job read from it, `request` what it waits on (app/t3_live),
+    `report` the agent's last message whole (job["said"] is clipped).
+
+    Finished and failed threads get a few plain lines, read out of the agent's
+    report without a model call (app/t3_digest.py); the report itself is posted
+    only when the owner replies "full report"."""
     now, note, job = now or time.time(), note or {}, job or {}
     title = str(thread.get("title") or job.get("title") or "(untitled)")[:120]
     project = thread.get("project") or note.get("project") or ""
+    if kind == "waiting":
+        if request:
+            parts = [f"Project: {project}"] if project else []
+            if note.get("sent"):
+                parts.append(f"took {span(now - note['sent'])}")
+            return _needs_you_text(title, ", ".join(parts), note, request, thread)
+        return _waiting_text(title, project, note, job, thread, now)
+    name = f"{project} / {title}" if project else title
+    took = f" after {span(now - note['sent'])}" if note.get("sent") and now - note["sent"] >= 60 else ""
+    if kind == "failed":
+        status = str(thread.get("status") or "failed").replace("_", " ")
+        lines = [f"Failed{took}{'' if status == 'failed' else f' ({status})'}: {name}"]
+    else:
+        lines = [f"Finished{took}: {name}"]
+    if job.get("error"):
+        first = next((line for line in str(job["error"]).splitlines() if line.strip()), "")
+        lines.append("Error: " + t3_digest.plain(first)[:200])
+    said = report or job.get("said") or ""
+    if said:
+        gist = t3_digest.digest(said)
+        if gist["changed"]:
+            lines.append(f"Changed: {gist['changed']}")
+        needs = list(gist["needs"])
+    else:
+        lines.append("The agent left no report.")
+        needs = []
+    if job.get("pending"):
+        needs.insert(0, "it is also waiting on you in T3 Code")
+    if needs:
+        more = gist["more_needs"] if said else 0
+        joined = "; ".join(n.rstrip(" .") if n[-1:] == "." else n for n in needs[:3])
+        joined += "" if joined[-1:] in "?!." else "."
+        lines.append(f"Needs you: {joined}" + (f" (and {more} more in the report)" if more else ""))
+    else:
+        lines.append("Needs you: nothing flagged.")
+    # Any other reply still goes to her with this post quoted, so it can reach the agent.
+    tail = 'Reply "full report" for the whole report.' if said else "Reply to send the agent more."
+    lines.append(f"{tail} (thread {thread['threadId']})")
+    return "\n".join(lines)
+
+
+def _waiting_text(title: str, project: str, note: dict, job: dict, thread: dict, now: float) -> str:
+    """The "Needs you" post when T3 Code's socket could not say what the agent wants."""
+    lines = [f"**Needs you:** {title}"]
     parts = [f"Project: {project}"] if project else []
     if note.get("sent"):
         parts.append(f"took {span(now - note['sent'])}")
-    where = ", ".join(parts)
-    if kind == "waiting":
-        head = f"**Needs you:** {title}"
-        tail = "It is waiting for you to approve something or answer a question in T3 Code."
-        if request:
-            return _needs_you_text(title, where, note, request, thread)
-    elif kind == "failed":
-        head = f"**Stopped:** {title} ({str(thread.get('status') or 'failed').replace('_', ' ')})"
-        tail = ""
-    else:
-        head = f"**Finished:** {title}"
-        tail = ""
-    lines = [head]
-    if where:
-        lines.append(where)
-    request = note.get("request") or ""
-    if request:
-        lines.append(f"**Asked:** {request[:200]}{'...' if len(request) > 200 else ''}")
+    if parts:
+        lines.append(", ".join(parts))
+    if note.get("request"):
+        lines.append(f"**Asked:** {note['request'][:200]}{'...' if len(note['request']) > 200 else ''}")
     if job.get("error"):
         lines.append(f"**Error:** {_clip(job['error'], 400)}")
-    if kind != "waiting" and job.get("said"):
-        lines.append("**Agent's report:**\n" + _quote(_clip(job["said"], REPORT_CHARS)))
-    elif kind != "waiting":
-        lines.append("The agent left no report.")
-    if job.get("pending") and kind != "waiting":
-        lines.append("It is also waiting on you in T3 Code.")
-    if tail:
-        lines.append(tail)
+    lines.append("It is waiting for you to approve something or answer a question in T3 Code.")
     link = thread.get("link") or ""
     if str(link).startswith("https://"):
         lines.append(f"Link: {link}")
@@ -303,14 +335,18 @@ async def follow_up(ctx, kind: str, thread: dict, request: dict | None = None) -
     off = mode is False or mode in ("off", "none", "false")
     if (off or (note is None and mode != "all")) and not (kind == "waiting" and _needs_you_for_all(ctx)):
         return False
-    job = None
+    job, report = None, ""
     try:
         from app.t3_jobs import one_job
-        job = one_job(await t3.thread_detail(thread["threadId"], messages=6))
+        detail = await t3.thread_detail(thread["threadId"], messages=6)
+        job, report = one_job(detail), t3_digest.last_report(detail)
     except Exception as e:   # unreadable now: post what the listing knows
         print(f"[agent_watch] could not read {thread['threadId']} for its follow-up: {type(e).__name__}: {e}")
-    text = followup_text(kind, thread, note, job, request=request)
-    return discord_outbox.post(text, kind=f"agent-{kind}", data_dir=ctx.data_dir) is not None
+    text = followup_text(kind, thread, note, job, request=request, report=report)
+    posted = discord_outbox.post(text, kind=f"agent-{kind}", data_dir=ctx.data_dir) is not None
+    if posted and kind == "waiting" and request:
+        t3_polls.noted(ctx.data_dir, request["ref"])   # app/t3_polls.py then sends no second post to reply to
+    return posted
 
 
 # --------------------------------------------------------------- speaking ----

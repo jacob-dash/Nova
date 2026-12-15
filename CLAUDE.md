@@ -43,6 +43,14 @@ tasks, other services) are in the owner's private notes (SPHERE.md), not here.
 - No personal data in the repo: no real names, emails, machine paths, tokens or secret locations.
   A privacy guard checks every commit and push; fix the content rather than bypassing it.
 
+## Her behaviour rules
+- Her live instructions are built in one place: `system_prompt` in `app/server.py` (plus each tool's
+  `guide`). A rule written only in `docs/` does not reach her.
+- Act first: she does read-only work (search, reading pages, `t3_show`, status, logs, files) at once
+  and reports it, and asks first only before deleting, buying, sending, restarting, deploying,
+  changing settings, or when a request is unclear. Do not add guides or prompt text that tell her to
+  offer or ask permission for a read (`tests.test_act_first`, the `act_first_*` eval cases).
+
 ## Bugs and regressions
 - Before fixing a bug, write a test that fails because of it, then fix it and watch the test pass. Keep the test.
 - For a production incident, reproduce it locally from the live state (a copy of the data, never the live store) before changing code, and call it fixed only when that same reproduction is clean.

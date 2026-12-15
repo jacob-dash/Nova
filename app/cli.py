@@ -793,7 +793,7 @@ class CliTurn:
                 _debug(self.cfg, "block", block.get("type"))
                 if block.get("type") == "tool_use":
                     self.blocks[ev["index"]] = {"id": block["id"], "name": block["name"], "json": ""}
-                    await llm.calling(on_delta)  # her lead-in is complete: it can be spoken now
+                    await llm.calling(on_delta, block["name"])  # her lead-in is complete: it can be spoken now
             elif what == "content_block_delta":
                 delta = ev["delta"]
                 if delta.get("type") == "text_delta" and delta.get("text"):

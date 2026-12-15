@@ -384,7 +384,7 @@ def _deferred_note():
     # to know that a hotels tool exists before she reaches for web_search.
     listing = "\n".join(f"- {g}: {', '.join(sorted(n))}" for g, n in groups.items())
     return ("## Tools you call through use_tool\n"
-            "These are not shown to you. When a request fits one, get its arguments "
+            "When a request fits one, get its arguments "
             "from find_tools (a few words or its name), then run it with use_tool. "
             "Prefer them to web_search for prices, travel, lookups and the user's own apps, "
             "and to run_powershell for anything one of them does. Never say you cannot do something "
@@ -559,7 +559,8 @@ def find_tools(query: str) -> str:
         lines = [f"{g}: {', '.join(sorted(n))}" for g, n in groups.items()]
         return ("Tools waiting until you need them, by group. Ask find_tools about one to see its arguments.\n"
                 + "\n".join(lines))
-    names = _search(query)
+    # Asked for by its exact name: that tool alone, so its arguments and guide come back whole.
+    names = [query] if query in ON_DEMAND or query in CORE_NAMES else _search(query)
     if not names:
         return (f"No tool matches '{query}'. Try other words, or find_tools with no words for the list. "
                 "If none fits, run_powershell or web_search may do it.")
