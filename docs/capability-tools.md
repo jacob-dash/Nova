@@ -28,14 +28,17 @@ Ask “Use accessibility to inspect Notepad.” `windows_accessibility` first li
 window handles (`action=windows`), then `inspect` returns names, control types and
 control ids. `invoke`, `fill` and `select` operate on those ids. Each action checks
 the window/control runtime identity, refuses password/hidden/disabled controls,
-and invalidates the snapshot. Inspect again after every action. Calls ask for
-approval by default. Apps that expose no useful UI Automation controls still
+and invalidates the snapshot. Inspect again after every action. Looking
+(`windows`, `inspect`) runs while auto-approve is on. Acting asks where a click
+would: in a window that can buy, send or run commands, or on a control whose name
+says it deletes, buys, sends or changes settings. Apps that expose no useful UI Automation controls still
 need Nova's existing screenshots and mouse tools.
 
 ## Personal knowledge
 
 Ask “Index C:\\Notes for document search”, then “Find where we discussed the
-observatory idea.” `knowledge_manage` supports index/sources/remove/clear;
+observatory idea.” `knowledge_manage` supports index/sources/remove/clear
+(remove and clear always ask);
 `knowledge_search` searches indexed passages and existing conversation history.
 Results carry paths, chunk numbers and excerpts. Extraction supports text,
 Markdown, CSV/TSV, logs, PDF text and DOCX; scanned PDFs need OCR elsewhere.

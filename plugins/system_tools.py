@@ -261,9 +261,64 @@ def _mb(n):
     return f"{n / 1048576:,.0f} MB"
 
 
-def _system(top, sort):
+def _snapshot():
+    """{pid: {"name", "mem" (working set, bytes), "cpu" (seconds used so far)}} for every process,
+    from one NtQuerySystemInformation call (a few ms). Asking psutil about each process in turn
+    took about 22 s with 600+ processes running."""
+    import ctypes
+    from ctypes import wintypes
+
+    class UnicodeString(ctypes.Structure):
+        _fields_ = [("Length", wintypes.USHORT), ("MaximumLength", wintypes.USHORT), ("Buffer", ctypes.c_void_p)]
+
+    class ProcessInfo(ctypes.Structure):  # SYSTEM_PROCESS_INFORMATION, as far as WorkingSetSize
+        _fields_ = [("NextEntryOffset", wintypes.ULONG), ("NumberOfThreads", wintypes.ULONG),
+                    ("Reserved1", ctypes.c_byte * 32), ("UserTime", ctypes.c_longlong),
+                    ("KernelTime", ctypes.c_longlong), ("ImageName", UnicodeString),
+                    ("BasePriority", ctypes.c_long), ("UniqueProcessId", ctypes.c_void_p),
+                    ("InheritedFromUniqueProcessId", ctypes.c_void_p), ("HandleCount", wintypes.ULONG),
+                    ("SessionId", wintypes.ULONG), ("UniqueProcessKey", ctypes.c_void_p),
+                    ("PeakVirtualSize", ctypes.c_size_t), ("VirtualSize", ctypes.c_size_t),
+                    ("PageFaultCount", wintypes.ULONG), ("PeakWorkingSetSize", ctypes.c_size_t),
+                    ("WorkingSetSize", ctypes.c_size_t)]
+
+    query = ctypes.windll.ntdll.NtQuerySystemInformation
+    size = 1 << 20
+    while True:
+        buf = ctypes.create_string_buffer(size)
+        needed = wintypes.ULONG()
+        status = query(5, buf, size, ctypes.byref(needed)) & 0xFFFFFFFF
+        if status != 0xC0000004:  # STATUS_INFO_LENGTH_MISMATCH: grow and ask again
+            break
+        size = max(size * 2, needed.value + (64 << 10))
+    if status:
+        raise OSError(f"NtQuerySystemInformation failed: {status:#x}")
+    rows, offset, base = {}, 0, ctypes.addressof(buf)
+    while True:
+        info = ProcessInfo.from_address(base + offset)
+        pid = info.UniqueProcessId or 0
+        name = (ctypes.wstring_at(info.ImageName.Buffer, info.ImageName.Length // 2)
+                if info.ImageName.Buffer else ("System Idle Process" if pid == 0 else "?"))
+        rows[pid] = {"name": name, "mem": info.WorkingSetSize,
+                     "cpu": (info.UserTime + info.KernelTime) / 1e7}
+        if not info.NextEntryOffset:
+            return rows
+        offset += info.NextEntryOffset
+
+
+def _processes(interval):
+    """[(pid, name, working set, CPU % of one core over interval)]."""
     import psutil
-    vm = psutil.virtual_memory()
+    if os.name == "nt":
+        try:
+            first = _snapshot()
+            time.sleep(interval)
+            second = _snapshot()
+            return [(pid, r["name"], r["mem"],
+                     max(0.0, r["cpu"] - first[pid]["cpu"]) / interval * 100 if pid in first else 0.0)
+                    for pid, r in second.items() if pid]
+        except (OSError, AttributeError, ValueError):
+            pass
     procs = []
     for p in psutil.process_iter(["pid", "name", "memory_info"]):
         try:
@@ -271,20 +326,30 @@ def _system(top, sort):
             procs.append(p)
         except (psutil.Error, OSError):
             pass
-    cpu = psutil.cpu_percent(interval=0.8)
-    rows = {}
+    time.sleep(interval)
+    out = []
     for p in procs:
         try:
-            name = p.info["name"] or "?"
-            mem = p.info["memory_info"].rss if p.info["memory_info"] else 0
-            used = p.cpu_percent(None)
+            out.append((p.pid, p.info["name"] or "?",
+                        p.info["memory_info"].rss if p.info["memory_info"] else 0, p.cpu_percent(None)))
         except (psutil.Error, OSError):
             continue
+    return out
+
+
+def _system(top, sort):
+    import psutil
+    vm = psutil.virtual_memory()
+    psutil.cpu_percent(None)
+    procs = _processes(0.5)
+    cpu = psutil.cpu_percent(None)
+    rows = {}
+    for pid, name, mem, used in procs:
         row = rows.setdefault(name.lower(), {"name": name, "count": 0, "mem": 0, "cpu": 0.0, "pids": []})
         row["count"] += 1
         row["mem"] += mem
         row["cpu"] += used
-        row["pids"].append(p.pid)
+        row["pids"].append(pid)
     cores = psutil.cpu_count() or 1
     key = (lambda r: r["cpu"]) if sort == "cpu" else (lambda r: r["mem"])
     lines = [

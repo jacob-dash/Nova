@@ -12,11 +12,17 @@ spoken or written as a reply to that post, reaches the right request. A ref
 that no longer matches (the thread moved on to another request) is refused,
 and she is told what it waits on now.
 
+What a thread waits on is also asked as a poll in the owner's Discord DM
+(app/t3_polls.py; the loop is at the end of this file): a reaction there is
+the owner's own answer and goes to t3_live.respond() directly, with the
+request's ref, never through a model.
+
 Both are in taint.ACTING: a turn that has read an agent's own words cannot
 approve that agent's request; the user's next message can."""
 import asyncio
+import time
 
-from app import t3_live, t3_queue, toolkit
+from app import presence, t3_live, t3_polls, t3_queue, toolkit
 
 GUIDE = ("When a T3 Code agent waits on the user (you were told, coding_agents shows it, or the user replies to a "
          "'Needs you' Discord post), and the user says to approve, allow, go ahead, decline or deny it, or answers "
@@ -102,3 +108,28 @@ async def t3_queue_loop(ctx):
         await asyncio.sleep(t3_queue.LOOK_EVERY)
         if queue.waiting():
             await queue.tick()
+
+
+@toolkit.background
+async def t3_polls_loop(ctx):
+    """Ask what T3 Code threads wait on as Discord polls, and pass the owner's choices back
+    (app/t3_polls.py). "discord_request_polls" in config.json: "always" (the default),
+    "away" (only while nobody is at the desk) or false."""
+    mode = ctx.cfg.get("discord_request_polls", "always")
+    if mode is False or mode in ("off", "none", "false"):
+        return
+    next_look, said = 0.0, ""
+    while True:
+        await asyncio.sleep(t3_polls.TICK)
+        try:
+            await t3_polls.answer(ctx.data_dir)
+            if time.monotonic() >= next_look:
+                next_look = time.monotonic() + t3_polls.LOOK_EVERY
+                if t3_polls.due(ctx.data_dir):
+                    await t3_polls.look(ctx.data_dir, new=mode != "away" or presence.away(ctx))
+            said = ""
+        except Exception as e:   # T3 Code closed, or its socket refused: the next look tries again
+            problem = f"{type(e).__name__}: {str(e)[:160]}"
+            if problem != said:
+                said = problem
+                print(f"[t3 polls] {problem}")

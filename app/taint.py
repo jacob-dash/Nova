@@ -102,6 +102,7 @@ OWN_RESULTS = {
     "trigger_manage",   # its results carry owner-written text and numbers only (app/triggers.py)
     "anime_site", "app_bookmark", "approval_rules", "background_task", "briefing_schedule", "bug_hunt",
     "canary_manage", "cancel_reminder", "case_report", "computer_click", "computer_key", "computer_type",
+    "desktop_live",   # frames of the screen and its own tallies, as look_at_screen and computer_click
     "crypto_wallet_lookup", "dev_method", "dnssec_observe", "dork_queries", "edit_memory", "email_account_check",
     "flights", "flights_watch", "generate_image", "get_weather", "hytale_command", "hytale_hotwire", "hytale_signin",
     "hytale_module_guide", "hytale_modules", "icm_design", "infostealer_exposure", "inspect_url_private",
@@ -112,6 +113,7 @@ OWN_RESULTS = {
     "people_search_sources", "phone_information", "plan_usage", "point_at_screen", "public_discord_search_links",
     "public_record_sources", "publish_subdomain", "quiet_company", "recording_to_agent", "remove_subdomain",
     "research_watch", "risk_advisories", "risk_register", "run_routine", "save_routine", "schedule",
+    "screen_popup",   # says only that the note is up
     "screen_recording", "security_workbench", "send_screenshots", "service_repair", "set_reminder",
     "set_zone_setting", "sherlock_search", "sherlock_status", "signal_observations", "skill", "skill_write",
     "system_status", "t3_answer", "t3_stop", "t3_team_manage", "t3_team_start", "thread_track", "thread_untrack",
@@ -146,7 +148,7 @@ MARK = "untrusted"
 # What a tainted turn may no longer do.
 ACTING = {
     # run code, change files, drive the PC
-    "run_powershell", "write_file", "computer_click", "computer_key", "computer_type", "window_control",
+    "run_powershell", "write_file", "computer_click", "computer_key", "computer_type", "desktop_live", "window_control",
     "windows_accessibility", "run_routine", "background_task", "service_repair",
     # start or steer agents that have full access
     "t3_start", "t3_send", "t3_answer", "t3_stop", "t3_create_project", "t3_archive", "t3_team_start", "t3_team_manage", "parity_port",
@@ -197,7 +199,7 @@ HARMLESS = {
     "minecraft_zenith", "morning_brief", "oracle_research", "osint_catalog", "osint_lookup", "osint_status",
     "people_search_sources", "phone_information", "plan_usage", "point_at_screen", "public_discord_search_links",
     "public_record_sources", "read_clipboard", "read_public_record", "research_job", "reverse_image_search",
-    "risk_advisories", "run_code", "scrape_page", "search_people", "search_phone", "search_public_records",
+    "risk_advisories", "run_code", "scrape_page", "screen_popup", "search_people", "search_phone", "search_public_records",
     "search_research", "security_workbench", "sherlock_search", "sherlock_status", "signal_observations",
     "site_fingerprint", "skill", "start_research", "steam_profile", "stream_wall", "system_status",
     "t3_team_status", "tail_log", "thread_tracker", "url_safety_check", "vin_lookup", "volume_control",

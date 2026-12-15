@@ -2,6 +2,12 @@
 
 These tools are available through Nova and the Discord bridge. They are separate from the read-only application dashboard.
 
+Lookups here that only read (`inspect_url_private`, `dnssec_observe`,
+`risk_advisories`, `osint_catalog`, searches and lists) follow Nova's act-first
+rule: she runs them and reports, without asking or offering. Anything that
+creates, imports, syncs or contacts a third party on your behalf still waits for
+your word. See "Acting without asking" in [companion.md](companion.md).
+
 ## Nova tools
 
 | Tool | Function |

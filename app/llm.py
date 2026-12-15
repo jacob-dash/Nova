@@ -38,13 +38,14 @@ class LLMError(RuntimeError):
     """A model server could not be used; the message is shown to the user as it is."""
 
 
-async def calling(on_delta):
-    """The model has begun writing a tool call. Whatever it said first (her
-    lead-in, "On it, checking your calendar") is complete, so the chat loop
-    can have it spoken now instead of when the call has been written out."""
+async def calling(on_delta, name=None):
+    """The model has begun writing a tool call (to the tool name, when the stream
+    says it already). Whatever it said first (her lead-in, "On it, checking your
+    calendar") is complete, so the chat loop can have it spoken now instead of
+    when the call has been written out."""
     hook = getattr(on_delta, "calling", None)
     if hook:
-        await hook()
+        await hook(name)
 
 
 def _relay(on_delta, heard):
@@ -421,7 +422,7 @@ class ClaudeTurn:
                 if event.type == "text":
                     await on_delta(event.text)
                 elif event.type == "content_block_start" and event.content_block.type == "tool_use":
-                    await calling(on_delta)
+                    await calling(on_delta, event.content_block.name)
             response = await stream.get_final_message()
         _report_claude(self.cfg, response, model)
         return response

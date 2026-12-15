@@ -42,7 +42,7 @@ ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_TIMEOUT = 600
 MAX_RULES = 500
 # Tools whose effect depends on what is on the screen or the page at that moment.
-NO_REMEMBER = {"computer_click", "computer_type", "computer_key", "browser_control", "windows_accessibility",
+NO_REMEMBER = {"computer_click", "computer_type", "computer_key", "desktop_live", "browser_control", "windows_accessibility",
                "run_routine", "skill_write", "approval_rules"}
 _lock = threading.Lock()
 

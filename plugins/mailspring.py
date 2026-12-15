@@ -44,14 +44,14 @@ def _sender(db, thread_id) -> str:
     "check_email",
     "Peek at the user's email: the newest messages in their inbox, each with "
     "its sender, subject, when it came and its first line. Read-only; it cannot "
-    "send, reply, delete or open a whole message. The user is asked to allow "
-    "it each time.",
+    "send, reply, delete or open a whole message.",
     {
         "unread_only": ("boolean", "Optional. True to list only unread mail"),
         "query": ("string", "Optional. A word or address to find in subjects and senders, searched across all mail, not just the inbox"),
         "count": ("integer", f"Optional. How many to list, 8 by default, {MAX_EMAILS} at most"),
     },
-    approval="always",
+    # Senders, subjects and first lines only: runs while auto-approve is on. ask_email (whole messages) still asks.
+    approval="ask",
     keywords=["email", "emails", "e-mail", "mail", "inbox", "unread"],
     guide="When the user asks about their email, such as whether anything new "
     "or important came in or whether someone wrote, look with check_email and "
@@ -150,7 +150,7 @@ def _gather(cfg, search, days):
         "search": ("string", "Words that pick which mail is read: names, companies, addresses or topics, any of which may match (put a phrase in double quotes). Searched across all mail. Leave out to read the newest mail in the inbox"),
         "days": ("integer", "Optional. How far back to read. 3 by default without search words (30 at most), a year by default with them"),
     },
-    # Whole messages (sign-in codes and reset links among them): asked for every time, as check_email is.
+    # Whole messages (sign-in codes and reset links among them): asked for every time.
     approval="always",
     keywords=["email", "emails", "e-mail", "mail", "inbox", "unread"],
     guide="For anything about what the user's mail says, or a summary of it, "

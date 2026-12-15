@@ -192,18 +192,19 @@ class FollowUpTests(unittest.IsolatedAsyncioTestCase):
     def test_finished_text_is_a_clear_report(self):
         text = self.watch.followup_text("finished", self.thread(), {"request": "fix login", "sent": 1000, "project": "x"},
                                         {"said": "Fixed the cookie path.\nAdded a test.", "pending": 0}, now=1000 + 720)
-        self.assertTrue(text.startswith("**Finished:** Fix the login page"))
-        self.assertIn("Project: auth-spherein-space, took 12m", text)
+        # Short and plain (app/t3_digest.py): the report itself only on "full report".
+        self.assertTrue(text.startswith("Finished after 12m: auth-spherein-space / Fix the login page\n"))
         self.assertNotIn("·", text)
-        self.assertIn("**Asked:** fix login", text)
-        self.assertIn("> Fixed the cookie path.\n> Added a test.", text)
-        self.assertIn("Link: https://t3.example/thread/thr_1", text)
-        self.assertIn("thread `thr_1`", text)
+        self.assertIn("Changed: Fixed the cookie path. Added a test.", text)
+        self.assertIn("Needs you: nothing flagged.", text)
+        self.assertNotIn("Asked:", text)
+        self.assertNotIn("https://", text)
+        self.assertIn("(thread thr_1)", text)
 
     def test_failed_and_waiting_texts(self):
         failed = self.watch.followup_text("failed", self.thread(status="failed"), {}, {"error": "boom", "said": ""})
-        self.assertIn("**Stopped:**", failed)
-        self.assertIn("**Error:** boom", failed)
+        self.assertTrue(failed.startswith("Failed: auth-spherein-space / Fix the login page"))
+        self.assertIn("Error: boom", failed)
         waiting = self.watch.followup_text("waiting", self.thread(status="running"), {}, {})
         self.assertIn("**Needs you:**", waiting)
         self.assertIn("approve something", waiting)
@@ -242,7 +243,7 @@ class FollowUpTests(unittest.IsolatedAsyncioTestCase):
             await self.watch.sweep(self.ctx)
         posted = discord_outbox.waiting(self.tmp.name)
         self.assertEqual(len(posted), 1)
-        self.assertIn("**Finished:** Fix the login page", posted[0]["text"])
+        self.assertIn("Finished: auth-spherein-space / Fix the login page", posted[0]["text"])
         state = json.loads((Path(self.tmp.name) / "agent_watch.json").read_text(encoding="utf-8"))
         self.assertEqual(state["events"][-1]["kind"], "finished")
 
@@ -262,7 +263,7 @@ class FollowUpTests(unittest.IsolatedAsyncioTestCase):
         question = self.watch.followup_text("waiting", self.thread(status="running"), {}, {}, request=self.request(
             kind="question", request_kind="user_input", options=[],
             questions=[{"id": "q1", "header": "DB", "question": "Which database?", "options": ["SQLite"], "multi": False}]))
-        self.assertIn("Which database? (choices: SQLite)", question)
+        self.assertIn("Which database? (choices: 1. SQLite)", question)
         self.assertIn("Reply to this message with your answer", question)
 
     async def test_needs_you_for_any_thread_when_away(self):

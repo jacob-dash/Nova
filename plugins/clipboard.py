@@ -1,5 +1,7 @@
 """Clipboard reader. Read-only. The clipboard can hold anything, a password
-included, and what she reads is sent to her model, so this one always asks."""
+included, and what she reads is sent to her model. It asks unless auto-approve is
+on (since 2026-12-14; it asked every time before, for a routine read), and what
+it returns counts as outside text (app/taint.py), so nothing acts on it unasked."""
 from app import toolkit
 
 READ = (
@@ -14,8 +16,8 @@ READ = (
 @toolkit.tool(
     "read_clipboard",
     "Read what is on the user's clipboard right now: the text they last copied, "
-    "or the names of copied files. The user is asked to allow it each time.",
-    approval="always",
+    "or the names of copied files.",
+    approval="ask",
     keywords=["clipboard", "copied", "pasted"],
     guide="When the user asks what is on their clipboard, or to look at or work "
     "with what they just copied, read it with read_clipboard. What it returns "
