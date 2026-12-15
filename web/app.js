@@ -343,7 +343,7 @@ async function micOn() {
   } catch {
     $('opt-mic').checked = false;
     localStorage.setItem('opt-mic', '0');
-    return addNote('Microphone access was blocked. Allow it in the address bar and switch the mic on again.');
+    return addNote('Microphone access was blocked. Allow it for this site (address bar or site settings) and switch the mic on again.');
   }
   let source = null, tap = null;
   try {
@@ -369,9 +369,24 @@ async function micOn() {
     return addNote(`The microphone could not be started (${e.message}). Switch the mic on again to retry.`);
   }
   mic = { stream, source, tap };
+  micGrantCheck();
   warmHearing();
   resetHearing();
   refreshState();
+}
+
+// Will the browser ask for the microphone again next time? The page asks for it at every load and every
+// switch-on, which is silent once the browser keeps the grant ('granted'). A grant for this visit only (Safari's
+// default, "Allow this time" in Chrome, Firefox without "Remember this decision") still reads 'prompt' with
+// the mic open, and then every load asks again. No page can skip that question: it is the browser's setting
+// for this address. So it is said once, with where the setting is (docs/hearing.md has it per browser).
+async function micGrantCheck() {
+  let state;
+  try { state = (await navigator.permissions.query({ name: 'microphone' })).state; } catch { return; }   // it cannot say
+  if (state === 'granted' || localStorage.getItem('mic-ask-told')) return;
+  localStorage.setItem('mic-ask-told', '1');
+  addNote('This browser will ask for the microphone again next time. To stop that, set the microphone to Allow for '
+    + 'this site in the browser\'s site settings (iPhone: page menu, Website Settings, Microphone, Allow).', 'notice', 20000);
 }
 
 // Speech recognition is unloaded while nobody talks, to give its memory back.
@@ -474,7 +489,9 @@ function onMicBlock(block, ms) {
       // Cutting her off mid-sentence ends her reply. Otherwise nothing of
       // hers is sounding, and a line she has ready waits (see yourTurnOver)
       // rather than being thrown away over what may be only a noise.
-      if (herVoice) stopEverything();
+      // The server is told it was your voice: that ends talk, but not work she has under way
+      // (a tool that runs, a report): what you say now is answered after it (server.py hear).
+      if (herVoice) stopEverything(true);
       refreshState();
     }
     return;
@@ -1009,6 +1026,9 @@ function onEvent(ev) {
       setBusy(true);
       break;
     case 'error': addNote(ev.message); break;
+    // What you just said was taken while she works: the work goes on and is reported, then this
+    // is answered. Each ends with its own 'done', which sendUser already counts on (staleDone).
+    case 'queued': addNote('Heard you. She will answer once she has finished what she is doing.', 'notice', 5000); break;
     case 'mic_toggle': toggleMic(); break;
     // The mic key, or another page switching on: her mic is one switch across her pages (server.py mic_key).
     case 'mic_set':
@@ -1142,7 +1162,8 @@ function sendUser(text, screen = false, delivery = null) {
   Avatar.gesture('nod');
   // Sent over a reply still under way, this cuts that reply off, and the server
   // then reports the old one done. That must not be taken for the new one's
-  // end, or the Stop button and Esc would have nothing to stop.
+  // end, or the Stop button and Esc would have nothing to stop. Sent while she
+  // works, it waits instead ('queued'): the work's 'done' comes first all the same.
   if (busy) staleDone++;
   const msg = { type: 'user', text, delivery };
   if (screen) msg.screen = true;
@@ -1282,9 +1303,11 @@ function setUpImages() {
   });
 }
 
-function stopEverything() {
+// voice: you talked over her, rather than pressing Stop or Esc. Her voice stops either way; the
+// server ends plain talk for both, but work in progress only for the button and the key.
+function stopEverything(voice = false) {
   stopSpeaking();
-  if (busy) ws.send(JSON.stringify({ type: 'stop' }));
+  if (busy) ws.send(JSON.stringify(voice ? { type: 'stop', voice: true } : { type: 'stop' }));
 }
 
 // -------------------------------------------------------------- touch ----
@@ -1586,7 +1609,9 @@ async function init() {
       if (tries === 1) addNote(`Her avatar ${why}. Trying again…`);
       if (tries <= 3 || tries % 20 === 0) tell(`avatar ${why} (attempt ${tries})`);
     },
-    (tries) => tell(`avatar is back after ${tries} failed attempt${tries === 1 ? '' : 's'}`));
+    (tries) => tell(`avatar is back after ${tries} failed attempt${tries === 1 ? '' : 's'}`),
+    // How hard she is on the graphics card (avatar.js LOAD): lighter after trouble, full again after a calm spell.
+    (level, why) => tell(`avatar drawn at load level ${level} (${why})`));
   connect();
 }
 

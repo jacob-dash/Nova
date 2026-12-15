@@ -19,9 +19,11 @@ const STT_MS = 300;
 
 /** A page with the mic on. speak(ms, text) and quiet(ms) are the microphone;
  *  events is what happened: { at, what, ... } in order.
- *  auto: the Auto-approve box. worklet: false makes the mic's audio worklet fail to load. */
-async function openPage({ fast = true, auto = true, worklet = true } = {}) {
-  const events = [], heardTexts = [];
+ *  auto: the Auto-approve box. worklet: false makes the mic's audio worklet fail to load.
+ *  permission: what the browser says of its microphone grant ('granted' = kept, 'prompt' = it will ask again);
+ *  left out, the browser has no way to say. */
+async function openPage({ fast = true, auto = true, worklet = true, permission } = {}) {
+  const events = [], heardTexts = [], stored = new Map();
   let talking = false;
   const mark = (what, extra = {}) => events.push({ at: performance.now(), what, ...extra });
   const checked = { 'opt-mic': true, 'opt-voice': true, 'opt-auto': auto };
@@ -95,9 +97,11 @@ async function openPage({ fast = true, auto = true, worklet = true } = {}) {
     console, setTimeout, clearTimeout, setInterval: () => 0, clearInterval, performance, URLSearchParams, Intl, Blob,
     fetch, WebSocket: Socket, AudioContext: Audio, AudioWorkletNode: class { port = { onmessage: null, postMessage() {} }; },
     requestAnimationFrame: () => {}, Option: class {},
-    localStorage: { getItem: () => null, setItem() {} },
+    // What the page saves is kept to look at; nothing saved is read back, so every page starts from the defaults.
+    localStorage: { getItem: () => null, setItem: (key, value) => stored.set(key, String(value)) },
     location: { protocol: 'http:', host: 'x', search: '', reload() {}, replace() {} },
-    navigator: { mediaDevices: { getUserMedia: async () => ({ getTracks: () => [{ stop: () => mark('mic released') }] }) } },
+    navigator: { mediaDevices: { getUserMedia: async () => ({ getTracks: () => [{ stop: () => mark('mic released') }] }) },
+      ...(permission ? { permissions: { query: async () => ({ state: permission }) } } : {}) },
     document: {
       getElementById: (id) => { if (!elements.has(id)) elements.set(id, element(id)); return elements.get(id); },
       createElement: () => element(''), addEventListener() {}, hidden: false, title: '', documentElement: { style: { setProperty() {} } },
@@ -123,7 +127,7 @@ async function openPage({ fast = true, auto = true, worklet = true } = {}) {
     }
   };
   const page = {
-    events, run,
+    events, run, stored,
     answers: () => events.filter((e) => e.what === 'answered').map((e) => [e.id, e.allow]),
     quiet: (ms) => feed(ms, false),
     async speak(ms, text) {
@@ -271,6 +275,57 @@ test('a mic that cannot be set up lets go of the microphone and leaves no unhand
   } finally {
     process.off('unhandledRejection', note);
   }
+});
+
+test('a microphone grant the browser will not keep is said once; a kept one, or a browser that cannot say, is not', async () => {
+  const once = await openPage({ permission: 'prompt' });
+  assert.equal(once.stored.get('mic-ask-told'), '1');
+  assert.notEqual(once.run('mic'), null);                // told, and still listening
+  const kept = await openPage({ permission: 'granted' });
+  assert.equal(kept.stored.has('mic-ask-told'), false);
+  const silent = await openPage();
+  assert.equal(silent.stored.has('mic-ask-told'), false);
+});
+
+// ---- talking to her while she works (server.py Session.hear) ----
+test('cutting in on her voice while a tool runs stops her voice, not the work', async () => {
+  const page = await openPage();
+  // The stand-in server answers every message by itself; here the test plays the server.
+  page.run(`$('opt-interrupt').checked = true; stops = [];
+    ws.send = (raw) => { const m = JSON.parse(raw); if (m.type === 'stop') stops.push(m); };`);
+  page.run(`sendUser('check the services')`);
+  page.tell({ type: 'delta', text: 'Checking all of them now, this takes a while. ' });
+  page.tell({ type: 'speak_now' });
+  page.tell({ type: 'tool_start', id: 't1', name: 'system_status', args: {} });
+  await page.quiet(450);               // her lead-in is sounding, the tool runs
+  assert.equal(page.voices().length, 1);
+  await page.speak(900, 'What time is it?');
+  assert.equal(page.count('cut off'), 1, 'her voice stopped when you cut in');
+  assert.deepEqual(JSON.parse(page.run('JSON.stringify(stops)')), [{ type: 'stop', voice: true }],
+    'the server is told it was your voice, so it keeps the work going');
+  assert.equal(page.run('busy'), true);
+});
+
+test('a message taken while she works is answered after the work, and both are said', async () => {
+  const page = await openPage();
+  page.run(`ws.send = () => {}`);      // the test plays the server
+  page.run(`sendUser('check the services')`);
+  page.tell({ type: 'tool_start', id: 't1', name: 'system_status', args: {} });
+  page.run(`sendUser('what time is it?')`);
+  page.tell({ type: 'queued', waiting: 1 });
+  assert.equal(page.run('busy'), true);
+  page.tell({ type: 'tool_result', id: 't1', ok: true, result: 'all up' });
+  page.tell({ type: 'delta', text: '[happy] Everything is up. ' });
+  page.tell({ type: 'segment_end' });
+  page.tell({ type: 'done' });         // the work's own end: she is still busy with the message that waited
+  assert.equal(page.run('busy'), true);
+  page.tell({ type: 'delta', text: 'It is half past nine. ' });
+  page.tell({ type: 'segment_end' });
+  page.tell({ type: 'done' });
+  assert.equal(page.run('busy'), false);
+  await page.quiet(4500);
+  assert.equal(page.voices().length, 2, 'the result of the work, then the answer');
+  assert.equal(page.count('cut off'), 0);
 });
 
 // ---- web/poll.js, which her polling pages share ----
