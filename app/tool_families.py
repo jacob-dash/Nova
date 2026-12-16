@@ -51,7 +51,7 @@ CORE = [
 GROUPS = {
     "PC, desktop and companion": ["accessibility", "clipboard", "companion", "computer", "desktop_live", "file_metadata",
                        "network_info", "screenshots", "windows", "system_tools", "skills", "schedules", "triggers",
-                       "safeguards", "sandbox", "user_model"],
+                       "safeguards", "sandbox", "user_model", "stored_output"],
     "Apps on this PC": ["anime_site", "image_gen", "market_wall", "media", "messenger_dock", "parity_watch",
                         "stream_wall", "thread_tracker", "usage_watch", "discord_relays"],
     "Coding agents and T3": ["agent_skills", "agent_watch", "background_tasks", "bot_teams", "clipy", "t3_actions",
