@@ -373,13 +373,22 @@ def _guide(name):
     return entry.guide if entry is not None else ""
 
 
+def _group(name):
+    """The find_tools group an on-demand tool is listed under: the one its plugin
+    named (toolkit.tool group=), else its plugin file's (app/tool_families.py)."""
+    entry = toolkit.registry.get(name)
+    if entry is not None and getattr(entry, "group", None):
+        return entry.group
+    source = entry.source if entry is not None else "built in"
+    if source == "families":
+        source = toolkit.registry[entry.members[0]].source
+    return tool_families.group_of(source)
+
+
 def _deferred_note():
     groups = {}
     for name in ON_DEMAND:
-        source = toolkit.registry[name].source if name in toolkit.registry else "built in"
-        if source == "families":
-            source = toolkit.registry[toolkit.registry[name].members[0]].source
-        groups.setdefault(tool_families.group_of(source), []).append(name)
+        groups.setdefault(_group(name), []).append(name)
     # Names only (their arguments come from find_tools): cheap, and enough for her
     # to know that a hotels tool exists before she reaches for web_search.
     listing = "\n".join(f"- {g}: {', '.join(sorted(n))}" for g, n in groups.items())
@@ -552,10 +561,7 @@ def find_tools(query: str) -> str:
     if not query:
         groups = {}
         for name in ON_DEMAND:
-            source = toolkit.registry[name].source if name in toolkit.registry else "built in"
-            if source == "families":
-                source = toolkit.registry[toolkit.registry[name].members[0]].source
-            groups.setdefault(tool_families.group_of(source), []).append(name)
+            groups.setdefault(_group(name), []).append(name)
         lines = [f"{g}: {', '.join(sorted(n))}" for g, n in groups.items()]
         return ("Tools waiting until you need them, by group. Ask find_tools about one to see its arguments.\n"
                 + "\n".join(lines))

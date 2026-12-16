@@ -213,6 +213,41 @@ HARMLESS = {
     "usage_report", "use_tool", "web_search",
 }
 
+# Tools a plugin sorted itself (toolkit.tool(..., taint=...)), for plugins kept outside this repository:
+# name -> (outside, acting) as declared. The lists above win: a tool they already sort cannot re-sort itself.
+DECLARED = {}
+
+
+def declare(name: str, outside: bool, acting) -> None:
+    """Sort a plugin's tool on both questions. outside: its results are text someone else wrote
+    (SOURCES) or not (OWN_RESULTS). acting: True (ACTING), False (HARMLESS), or (argument, {values})
+    for a tool that changes things only for those values (ACTING_WHEN; put "" in the values when a
+    missing argument means one of them)."""
+    if not isinstance(outside, bool) or not (isinstance(acting, bool) or (
+            isinstance(acting, tuple) and len(acting) == 2 and isinstance(acting[0], str))):
+        raise ValueError(f"taint for '{name}' must be (outside: bool, acting: bool or (argument, values))")
+    if isinstance(acting, tuple):
+        acting = (acting[0], {str(v).lower() for v in acting[1]} if acting[1] is not None else None)
+    if DECLARED.get(name) == (outside, acting):
+        return   # the same plugin loaded again
+    if name in DECLARED or sorted_as_source(name) or sorted_as_acting(name):
+        raise ValueError(f"'{name}' is already sorted in app/taint.py")
+    (SOURCES if outside else OWN_RESULTS).add(name)
+    if isinstance(acting, tuple):
+        ACTING_WHEN[name] = acting
+    else:
+        (ACTING if acting else HARMLESS).add(name)
+    DECLARED[name] = (outside, acting)
+
+
+def undeclare(name: str) -> None:
+    """Take back what declare() did (a plugin that was left out after all)."""
+    if DECLARED.pop(name, None) is None:
+        return
+    for group in (SOURCES, OWN_RESULTS, ACTING, HARMLESS):
+        group.discard(name)
+    ACTING_WHEN.pop(name, None)
+
 # Tools that send something to an address she chooses, and the arguments that
 # carry the address or the data sent to it.
 OUTBOUND = {
