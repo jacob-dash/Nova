@@ -380,6 +380,28 @@ def _claude_messages(rows, images=None):
     return out
 
 
+def _cache_newest(messages):
+    """A copy of messages with a cache mark on the newest one. Each request of a
+    tool loop then reads everything before its newest step from the cache (a
+    tenth of the price) instead of paying for the whole conversation again, and
+    the next turn reads this turn's from it. One mark that moves: the API allows
+    four, and the system prompt has one. The turn's own list is left unmarked."""
+    if not messages:
+        return messages
+    last = messages[-1]
+    content = last["content"]
+    if isinstance(content, str):
+        if not content.strip():
+            return messages
+        blocks = [{"type": "text", "text": content}]
+    elif isinstance(content, list) and content and isinstance(content[-1], dict):
+        blocks = list(content)
+    else:
+        return messages   # the model's own blocks, replayed as they came: left alone
+    blocks[-1] = {**blocks[-1], "cache_control": {"type": "ephemeral"}}
+    return messages[:-1] + [{**last, "content": blocks}]
+
+
 class ClaudeTurn:
     """One user turn against Claude. The system prompt, tool list and message
     prefix stay fixed for the whole turn and the model's own content blocks
@@ -415,7 +437,7 @@ class ClaudeTurn:
             tools=CLAUDE_TOOLS,
             tool_choice={"type": "auto" if allow_tools else "none"},
             output_config={"effort": self.cfg["claude_effort"]},
-            messages=self.messages,
+            messages=_cache_newest(self.messages),
             **_fallback_args(model),
         ) as stream:
             async for event in stream:
