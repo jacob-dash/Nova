@@ -191,7 +191,8 @@ FAMILIES = [
     dict(
         name="game_bot",
         description="Nova's bots in Minecraft (Zenith proxy) and Hytale (Orbi instances): modules, commands, "
-                    "the module guide, hot-loaded modules, and the Minecraft stash.",
+                    "the module guide, hot-loaded modules, and the Minecraft stash. EVE (donut): livewire "
+                    "modules in a headless client.",
         members={
             "minecraft:modules": "minecraft_modules",
             "minecraft:command": "minecraft_command",
@@ -207,12 +208,20 @@ FAMILIES = [
             "hytale:guide": "hytale_module_guide",
             "hytale:hotwire": "hytale_hotwire",
             "hytale:signin": "hytale_signin",
+            "eve:guide": "donut_livewire_guide",
+            "eve:check": {"tool": "donut_livewire_check", "args": {"action": "check"}},
+            "eve:modules": {"tool": "donut_livewire_check", "args": {"action": "list"}},
+            "eve:log": {"tool": "donut_livewire_check", "args": {"action": "log"}},
+            "eve:hotwire": {"tool": "donut_livewire", "args": {"action": "load"}},
+            "eve:call": {"tool": "donut_livewire", "args": {"action": "call"}},
+            "eve:unload": {"tool": "donut_livewire", "args": {"action": "unload"}},
         },
         selectors=("game", "action"),
-        selector_help={"game": "minecraft or hytale",
+        selector_help={"game": "minecraft, hytale or eve",
                        "action": "modules, command, guide or hotwire; for minecraft also ask, stash (read the stash), "
-                                 "withdraw, cancel_order or return (stash orders); hytale also signin"},
-        keywords=("minecraft", "hytale", "zenith", "stash", "renew"),
+                                 "withdraw, cancel_order or return (stash orders); hytale also signin; "
+                                 "eve: guide, check, modules, log, hotwire, call, unload"},
+        keywords=("minecraft", "hytale", "zenith", "stash", "renew", "livewire"),
     ),
 ]
 
