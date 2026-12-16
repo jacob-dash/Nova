@@ -7,6 +7,7 @@
 const SVG = 'http://www.w3.org/2000/svg';
 const STATUS = {up: 'Up', degraded: 'Degraded', down: 'Down', unknown: 'Unknown'};
 const RANK = {down: 3, degraded: 2, unknown: 1, up: 0};
+const FILL = {up: 'ok', degraded: 'warn', down: 'bad'};   // a strip bucket's colour token (sphere-ui.css)
 // A group's colour comes with the group (app/statuspage.py GROUP_COLORS): this file names no group,
 // so it says nothing about the ones a signed-out visitor is not shown. SPARE is for a group sent without one.
 const SPARE = ['#8a9a3a', '#5f8fd6', '#2aa7b8', '#d95926'];
@@ -86,7 +87,7 @@ function strip(g, times, size) {
   times.forEach((t, i) => {
     const s = worst(g.members.map(m => bucketStatus(m.rows.get(t))).filter(Boolean).concat('up'));
     const any = g.members.some(m => bucketStatus(m.rows.get(t)));
-    svg.append(el('svg:rect', {x: i + 0.1, y: 0, width: 0.8, height: 1, fill: `var(--${any ? s : 'none'})`}));
+    svg.append(el('svg:rect', {x: i + 0.1, y: 0, width: 0.8, height: 1, fill: `var(--${any ? FILL[s] : 'none'})`}));
   });
   scrub(svg, e => {
     const box = svg.getBoundingClientRect(), i = Math.max(0, Math.min(n - 1, Math.floor((e.clientX - box.left) / box.width * n)));
