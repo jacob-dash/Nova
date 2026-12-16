@@ -120,6 +120,8 @@ OWN_RESULTS = {
     "undo_file", "url_safety_check", "usage_watch", "user_model", "vin_lookup", "volume_control",
     "watch_something", "webcam_information", "where_were_we", "window_control",
     "team_waive", "work_spec",
+    # more of a kept tool result; one that came from outside comes back marked untrusted (app/outputs.py)
+    "read_output",
     # built in (app/tools.py)
     "find_tools", "forget", "look_at_screen", "newsmap_anime_add", "newsmap_anime_list", "newsmap_anime_remove",
     "open", "remember", "search_memory", "t3_archive", "t3_create_project", "t3_projects", "t3_send", "t3_start",
@@ -206,6 +208,7 @@ HARMLESS = {
     "web_archive", "webcam_information", "where_were_we", "whois_lookup", "wireless_network_info", "youtube_transcript",
     # notes in Nova's own data folder, a loopback-only browser, a model's draft, reading a repo file
     "team_finish", "ui_check", "verify_ledger", "work_spec",
+    "read_output",    # reads a result kept in memory
     "anime_season",   # reads AniList; its add (picks the owner chose, his call: no OK) only puts season shows under Watching
     # built in (app/tools.py)
     "find_tools", "list_directory", "look_at_screen", "newsmap_anime_list", "newsmap_news",
