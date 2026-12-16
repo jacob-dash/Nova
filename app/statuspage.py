@@ -61,6 +61,7 @@ PAGE = "status/index.html"
 PAGES = {
     "/": (PAGE, "text/html; charset=utf-8"),
     "/dashboard": (PAGE, "text/html; charset=utf-8"),
+    "/status/sphere-ui.css": ("status/sphere-ui.css", "text/css; charset=utf-8"),
     "/status/status.css": ("status/status.css", "text/css; charset=utf-8"),
     "/status/status.js": ("status/status.js", "text/javascript; charset=utf-8"),
     # TV browsers: big text and remote-control navigation, shared with Nova's pages.

@@ -74,12 +74,13 @@ class StatusPortTest(unittest.TestCase):
         self.local = TestClient(Scoped(served, 8777), base_url="http://127.0.0.1:8777")
 
     def test_serves_the_page_and_its_files(self):
-        for path in ("/", "/dashboard", "/status/status.css", "/status/status.js", "/tv.js", "/status/icons/newsmap.svg"):
+        for path in ("/", "/dashboard", "/status/sphere-ui.css", "/status/status.css", "/status/status.js", "/tv.js", "/status/icons/newsmap.svg"):
             r = self.public.get(path)
             self.assertEqual(r.status_code, 200, path)
             self.assertIn("frame-ancestors 'none'", r.headers["content-security-policy"])
         self.assertIn("<title>Status</title>", self.public.get("/").text)
         html = self.public.get("/").text
+        self.assertRegex(html, r'href="status/sphere-ui\.css\?v=[0-9a-f]{10}"')
         self.assertRegex(html, r'href="status/status\.css\?v=[0-9a-f]{10}"')
         self.assertRegex(html, r'src="status/status\.js\?v=[0-9a-f]{10}"')
         self.assertEqual(self.public.get("/status/status.css?v=abc").status_code, 200)

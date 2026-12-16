@@ -1,7 +1,9 @@
 /* Same warm palette as NewsMap (its --bg/--surface/--border/--text tokens), so the page sits flush inside it. */
-:root{color-scheme:dark;--page:#1b1a18;--panel:#22211e;--raised:#2a2926;--line:#33312d;--axis:#4a4742;--ink:#ece8e1;--ink2:#b8b2a8;--muted:#8a847a;--ring:#3a3834;
---up:#7fbf8f;--degraded:#d9a657;--down:#e06c6c;--none:#3a3834;--gap:.77em;--pad:.92em}
-*{box-sizing:border-box}
+/* Tokens come from sphere-ui.css (linked first). Local: two overrides and the page's own sizes. */
+:root{color-scheme:dark;
+--line:#33312d;   /* site value: row and grid rules; sphere-ui has #3a3834 */
+--ring:#3a3834;   /* site value: panel borders; sphere-ui has rgba(236,232,225,.12) */
+--axis:#4a4742;--none:#3a3834;--gap:.77em;--pad:.92em}
 html{-webkit-text-size-adjust:100%;text-size-adjust:100%}
 /* Hidden until the first answer is drawn (status.js adds .ready), then a short fade. status.js also adds it after
    1.5 s, and when the first fetch fails, so a slow answer never leaves a blank page. */
@@ -10,19 +12,19 @@ html.ready body{opacity:1}
 @media(prefers-reduced-motion:reduce){body{transition:none}}
 /* Text scales with the window (13px up to a 1280-wide window, about 19px at 2560), and everything sized in em
    follows, so a big browser window is not a small page in the middle of it. Embed mode stays at 13px. */
-body{margin:0 auto;max-width:91em;background:var(--page);color:var(--ink);font:clamp(13px,calc(.5vw + 6.6px),22px)/1.35 "Segoe UI",-apple-system,system-ui,sans-serif;-webkit-font-smoothing:antialiased;
+body{margin:0 auto;max-width:91em;background:var(--bg);color:var(--text);font:clamp(13px,calc(.5vw + 6.6px),22px)/1.35 "Segoe UI",-apple-system,system-ui,sans-serif;-webkit-font-smoothing:antialiased;
 display:grid;gap:var(--gap);padding:var(--gap) max(var(--gap),env(safe-area-inset-right)) max(var(--gap),env(safe-area-inset-bottom)) max(var(--gap),env(safe-area-inset-left))}
 h2{font-size:1em;font-weight:600;margin:0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .sub{color:var(--muted);font-size:.9em}
 .bar{display:flex;align-items:center;gap:16px;padding:2px 2px 0;flex-wrap:wrap}
 .overall{display:flex;align-items:center;gap:8px;font-size:1.15em;font-weight:600;min-width:0}
 .overall .shape{width:.7em;height:.7em}
-.key{margin-left:auto;display:flex;gap:12px;color:var(--ink2);font-size:.9em;align-items:center}
+.key{margin-left:auto;display:flex;gap:12px;color:var(--text-2);font-size:.9em;align-items:center}
 .key>span{display:flex;align-items:center;gap:5px}
 .shape{display:inline-block;width:.62em;height:.62em;flex-shrink:0;background:var(--none);border-radius:50%}
-.shape.up{background:var(--up)}
-.shape.degraded{background:var(--degraded);border-radius:0;clip-path:polygon(50% 0,100% 100%,0 100%)}
-.shape.down{background:var(--down);border-radius:1px}
+.shape.up{background:var(--ok)}
+.shape.degraded{background:var(--warn);border-radius:0;clip-path:polygon(50% 0,100% 100%,0 100%)}
+.shape.down{background:var(--bad);border-radius:1px}
 .panel{background:var(--panel);border:1px solid var(--ring);border-radius:6px;padding:var(--pad);min-width:0}
 .panel-head{display:flex;align-items:baseline;gap:12px;margin-bottom:6px;flex-wrap:wrap}
 
@@ -38,22 +40,22 @@ h2{font-size:1em;font-weight:600;margin:0;white-space:nowrap;overflow:hidden;tex
 .title .ico+h2::before{display:none}
 .ico{width:1.23em;height:1.23em;border-radius:.3em;flex-shrink:0;display:block}
 .ico.blank{background:var(--axis)}
-.chips{display:flex;flex-wrap:wrap;gap:4px 10px;color:var(--ink2);font-size:.92em}
+.chips{display:flex;flex-wrap:wrap;gap:4px 10px;color:var(--text-2);font-size:.92em}
 .chip{display:inline-flex;align-items:center;gap:5px;white-space:nowrap}
-.chip.down{color:var(--down)}
-.chip.degraded{color:var(--degraded)}
+.chip.down{color:var(--bad)}
+.chip.degraded{color:var(--warn)}
 .chip.unknown{color:var(--muted)}
-.now{display:flex;align-items:center;gap:6px;color:var(--ink2);min-width:0}
+.now{display:flex;align-items:center;gap:6px;color:var(--text-2);min-width:0}
 .now span{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
-.row.down .now{color:var(--down)}
-.row.degraded .now{color:var(--degraded)}
+.row.down .now{color:var(--bad)}
+.row.degraded .now{color:var(--warn)}
 .strip{width:100%;height:1.7em;display:block;touch-action:pan-y}
 .pct,.ms{text-align:right;font-variant-numeric:tabular-nums;white-space:nowrap}
 .pct b,.ms b{font-weight:500}
 .ms small{color:var(--muted)}
 .axis{display:flex;justify-content:space-between;color:var(--muted);font-size:.85em;margin:2px calc((4.6em * 2 + 2.16em) / .85) 0 calc((19em + 10em + 2.16em) / .85)}
 
-.legend{margin-left:auto;display:flex;flex-wrap:wrap;gap:4px 12px;color:var(--ink2);font-size:.9em}
+.legend{margin-left:auto;display:flex;flex-wrap:wrap;gap:4px 12px;color:var(--text-2);font-size:.9em}
 .legend>span{display:flex;align-items:center;gap:5px}
 .legend i,.swatch{display:inline-block;width:.77em;height:3px;border-radius:2px;background:var(--c)}
 .chart{height:max(13em,22vh);position:relative}
@@ -66,16 +68,16 @@ h2{font-size:1em;font-weight:600;margin:0;white-space:nowrap;overflow:hidden;tex
 .empty{display:grid;place-items:center;height:100%;color:var(--muted)}
 .res-charts{display:grid;grid-template-columns:1fr 1fr;gap:1.08em}
 .res-charts>div{min-width:0}
-.chart-title{color:var(--ink2);margin-bottom:2px;display:flex;align-items:baseline;gap:6px}
-.now-total{margin-left:auto;font-weight:500;color:var(--ink);font-variant-numeric:tabular-nums}
+.chart-title{color:var(--text-2);margin-bottom:2px;display:flex;align-items:baseline;gap:6px}
+.now-total{margin-left:auto;font-weight:500;color:var(--text);font-variant-numeric:tabular-nums}
 .chart .band{fill-opacity:.42;stroke:none}
 .chart .edge{fill:none;stroke-width:1.25;stroke-linejoin:round}
 .chart.res{height:max(13em,20vh)}
 
-.tip{position:fixed;z-index:10;pointer-events:none;background:var(--raised);border:1px solid var(--ring);border-radius:6px;padding:.62em .77em;min-width:13em;box-shadow:0 6px 24px rgba(0,0,0,.5);font-size:.92em}
+.tip{position:fixed;z-index:10;pointer-events:none;background:var(--panel-2);border:1px solid var(--ring);border-radius:6px;padding:.62em .77em;min-width:13em;box-shadow:0 6px 24px rgba(0,0,0,.5);font-size:.92em}
 .tip strong{display:block;margin-bottom:4px;font-weight:600}
 .tip div{display:flex;align-items:center;gap:7px;line-height:1.6}
-.tip div span{color:var(--ink2)}
+.tip div span{color:var(--text-2)}
 .tip div b{margin-left:auto;padding-left:12px;font-weight:500;font-variant-numeric:tabular-nums}
 
 @media(max-width:900px){
@@ -115,7 +117,7 @@ html.tv .strip{height:30px}
 }
 /* Inside NewsMap (status.js EMBED): the whole frame, no header line, the chart taking the height that is left. */
 html.embed,html.embed body{height:100%}
-html.embed body{font-size:13px;max-width:none;grid-template-rows:auto minmax(0,1fr);padding:10px 14px 14px}
+html.embed body{font-size:13px;max-width:none;padding:10px 14px 14px}
 html.embed .bar{display:none}
 html.embed .latency-panel{display:flex;flex-direction:column;min-height:0}
 html.embed .chart{flex:1;height:auto;min-height:120px}
