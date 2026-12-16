@@ -35,6 +35,13 @@ shown on the card. Return None for a call that is fine.
 A tool can hand back pictures for her to look at by returning
 toolkit.Pictures(text, [(PIL image, caption), ...]).
 
+A plugin kept outside the repository sorts its own tools for the prompt-injection
+guard (app/taint.py, which fails closed on an unsorted tool) with
+taint=(outside, acting): outside is True when results are text someone else
+wrote; acting is True, False, or (argument, {values}) when only those calls
+change things. group="..." names the find_tools group it is listed under
+(app/tool_families.py GROUPS is keyed by the plugin files it knows).
+
 "tool_approval" in config.json overrides the level per tool, and
 "disabled_tools" switches tools (or whole plugin files) off. Every tool, its
 source and its level is listed under the gear and printed when Nova starts.
@@ -114,7 +121,8 @@ class Pictures:
         self.text, self.images = str(text), list(images)
 
 
-def tool(name, description, params=None, required=(), approval="always", keywords=(), guide="", risk=None):
+def tool(name, description, params=None, required=(), approval="always", keywords=(), guide="", risk=None,
+         taint=None, group=None):
     """Register a tool. params is {name: (type, description)}. keywords are words
     in a request that mean she will need her tools (it picks the stronger model);
     guide is a sentence for her instructions on when and how to use the tool;
@@ -149,6 +157,7 @@ def tool(name, description, params=None, required=(), approval="always", keyword
             },
             handler=fn, approval=approval, source=_loading, risk=risk,
             keywords=tuple(keywords), guide=guide.strip(), hidden=False, family=None, members=None,
+            taint=taint, group=group,
         )
         return fn
 
@@ -348,7 +357,15 @@ def load(folder: Path, reserved=(), disabled=()):
             _loading = None
     for name in [n for n in registry if n in disabled]:
         del registry[name]
-    for entry in registry.values():
+    for name, entry in list(registry.items()):
+        if getattr(entry, "taint", None) is not None:
+            from . import taint
+            try:
+                taint.declare(name, *entry.taint)
+            except (TypeError, ValueError) as e:   # left out, like a plugin that failed
+                del registry[name]
+                problems.append(f"{entry.source}: tool '{name}' was not loaded: {e}")
+                continue
         _keywords.update(k.lower() for k in entry.keywords)
     # guidance is filled by app/tools.py once it knows which tools she is
     # offered directly: the guide of a tool she finds with find_tools comes
