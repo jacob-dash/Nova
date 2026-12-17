@@ -95,8 +95,6 @@ SOURCE_WHEN = {
     "windows_accessibility": ("action", {"windows", "inspect"}),  # window titles and control text (web pages, chats)
     "ops_watch": ("action", {"signins"}),                         # sign-in records carry what strangers typed (user names)
     # a module's return value and its log lines can carry game text (chat, other pilots' names)
-    "donut_livewire": ("action", {"call"}),
-    "donut_livewire_check": ("action", {"log"}),
 }
 # Tools whose results are the owner's own data or Nova's own, never a stranger's words. Every tool
 # is in exactly one of SOURCES, SOURCE_WHEN, OWN_RESULTS and PATH_SOURCES (tests/test_taint.py), and a
@@ -106,7 +104,7 @@ OWN_RESULTS = {
     "anime_site", "app_bookmark", "approval_rules", "background_task", "briefing_schedule", "bug_hunt",
     "canary_manage", "cancel_reminder", "case_report", "computer_click", "computer_key", "computer_type",
     "desktop_live",   # frames of the screen and its own tallies, as look_at_screen and computer_click
-    "crypto_wallet_lookup", "dev_method", "donut_livewire_guide", "dnssec_observe", "dork_queries", "edit_memory", "email_account_check",
+    "crypto_wallet_lookup", "dev_method", "dnssec_observe", "dork_queries", "edit_memory", "email_account_check",
     "flights", "flights_watch", "generate_image", "get_weather", "hytale_command", "hytale_hotwire", "hytale_signin",
     "hytale_module_guide", "hytale_modules", "icm_design", "infostealer_exposure", "inspect_url_private",
     "investigation_item", "ip_information", "knowledge_manage", "learn_skill", "list_dns_records",
@@ -173,7 +171,6 @@ ACTING = {
     "briefing_schedule", "risk_register",
     # game clients
     "minecraft_command", "minecraft_hotwire", "minecraft_stash_order", "hytale_command", "hytale_hotwire",
-    "donut_livewire",
     # excuses an item from a team's proof
     "team_waive",
 }
@@ -194,7 +191,6 @@ HARMLESS = {
     "ask_email", "blackbird_account_search", "browser_control", "capture_public_page", "car_rental", "case_report",
     "check_calendar", "check_email", "coding_agents", "crawl_site", "crypto_wallet_lookup", "daily_briefing",
     "discord_archive", "discord_public_search", "discord_user_lookup", "dnssec_observe", "domain_email_search",
-    "donut_livewire_check", "donut_livewire_guide",
     "dork_queries", "email_account_check", "email_domain_info", "expand_url", "expand_url_remote",
     "extract_web_data", "find_files", "find_subdomains", "flights", "get_weather", "github_contact_emails",
     "github_identity_links", "gravatar_profile", "harvest_domain", "hotels", "hytale_module_guide",
