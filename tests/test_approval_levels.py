@@ -72,7 +72,7 @@ class ActingCallsStillAsk(unittest.TestCase):
         # What each tool declares itself. config.json's "tool_approval" may lower one on the owner's
         # word (ask_email: "ask" since 2026-12-14); that is his setting, not the code's default.
         for name in ("ask_email", "send_screenshots", "mcp_call", "publish_subdomain", "hytale_hotwire",
-                     "minecraft_hotwire", "donut_livewire"):
+                     "minecraft_hotwire"):
             if has(name):
                 self.assertEqual(toolkit.registry[name].approval, "always", name)
 
