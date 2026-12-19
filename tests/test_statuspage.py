@@ -92,12 +92,15 @@ class StatusPortTest(unittest.TestCase):
         self.assertEqual(self.public.get("/icons/icon-192.png").status_code, 404)  # Nova's own icons stay hers
 
     def test_an_icon_is_only_for_those_shown_its_service(self):
-        """Signed out, /status/icons/<id> answers for the open sites only, so it names no private one."""
+        """Signed out, /status/icons/<id> answers for every public site (all are listed since 2026-12-19),
+        and for no private one."""
         for ident in ("west", "manga", "nova", "flights", "orbi", "zenith"):
             path = "/" + statuspage.ICONS[ident]
-            self.assertNotIn(ident, self.status.signed_out)
-            self.assertEqual(self.public.get(path).status_code, 404, path)
-            self.assertEqual(self.public.get(path, headers={"If-None-Match": "*"}).status_code, 404, path)
+            self.assertIn(ident, self.status.signed_out)
+            self.assertEqual(self.public.get(path).status_code, 200, path)
+        for ident in statuspage.ICONS:
+            if ident not in self.status.public:
+                self.assertEqual(self.public.get("/" + statuspage.ICONS[ident]).status_code, 404, ident)
             self.assertEqual(self.local.get(path).status_code, 200, path)      # her own ports: the owner
         for ident in ("newsmap", "homepage", "auth", "partychat"):
             self.assertEqual(self.public.get("/" + statuspage.ICONS[ident]).status_code, 200, ident)
@@ -190,7 +193,7 @@ class StatusPortTest(unittest.TestCase):
         """What the page showed when these were lists in this file (2026-12-09)."""
         self.assertEqual(LAYOUT.public, {"newsmap", "nova", "flights", "anime", "zenith", "music", "manga", "west",
                                          "homepage", "auth", "orbi", "partychat"})
-        self.assertEqual(LAYOUT.signed_out, {"homepage", "auth", "newsmap", "partychat"})
+        self.assertEqual(LAYOUT.signed_out, LAYOUT.public)   # everyone sees every public service (2026-12-19)
         self.assertEqual(LAYOUT.groups, (
             ("home", "spherein.space", ("homepage", "auth")),
             ("newsmap", "NewsMap", ("newsmap",)),
@@ -208,7 +211,7 @@ class StatusPortTest(unittest.TestCase):
         self.assertEqual(moved.names["west"], "Films")
         self.assertNotIn("vpn", LAYOUT.public)
 
-    def test_tools_row_has_a_title_and_colour_and_a_mode_override_hides_a_public_site(self):
+    def test_tools_row_has_a_title_and_colour_and_signed_out_sees_every_public_site(self):
         cfg = dict(REGISTRY, services=REGISTRY["services"] + [
             {"id": "vpn", "public": True, "status_group": "tools", "status_order": 1, "status_name": "VPN"},
             {"id": "partychat", "mode": "enforce"}])
@@ -216,10 +219,9 @@ class StatusPortTest(unittest.TestCase):
         self.assertIn(("tools", "Tools", ("vpn",)), moved.groups)
         self.assertEqual(moved.groups[-1][0], "tools")   # after games, in GROUP_NAMES order
         self.assertIn("tools", statuspage.GROUP_COLORS)
-        # a site the gateway serves publicly (mode public) can still be kept to the owner's view
-        self.assertIn("partychat", moved.public)
-        self.assertNotIn("partychat", moved.signed_out)
-        self.assertNotIn("vpn", moved.signed_out)
+        # a site's mode no longer decides who sees it: signed out shows every public one
+        self.assertIn("partychat", moved.signed_out)
+        self.assertIn("vpn", moved.signed_out)
 
     def test_headers_keep_files_fresh_and_out_of_search(self):
         for path in ("/", "/dashboard.js", "/api/dashboard"):
@@ -303,7 +305,7 @@ class StatusPortTest(unittest.TestCase):
         self.assertEqual(r.json()["pc"], {"rows": [[0, 12.5, 28000]], "total_mb": 65116})
         signed_out = self.public.get("/status/api/resources")
         self.assertEqual(signed_out.status_code, 200)
-        self.assertEqual(signed_out.json()["groups"], [])   # Nova is not one of the open sites
+        self.assertEqual(signed_out.json()["groups"][0]["rows"], [[0, 1.0, 140.0]])   # every public group
         self.assertNotIn("pc", signed_out.json())           # nor is the whole PC's load anyone else's
         self.assertEqual(len(calls), 1)                  # kept for RESOURCES_TTL, for both views
         self.status._history[0] -= statuspage.RESOURCES_TTL
@@ -311,23 +313,24 @@ class StatusPortTest(unittest.TestCase):
             kept[0] -= statuspage.RESOURCES_TTL
         self.assertEqual(self.public.get("/status/api/resources").status_code, 503)
 
-    def test_signed_out_visitors_see_only_the_open_sites(self):
-        snap = {"time": 3.0, "series": {"nova": [[0, 1, 0, 0]], "newsmap": [[0, 1, 0, 0]]}, "apps": [
+    def test_signed_out_visitors_see_every_public_site(self):
+        """Since 2026-12-19 the page lists every public service whether or not the visitor is signed in;
+        a service that is not public (vpn here) stays off for everyone."""
+        snap = {"time": 3.0, "series": {"nova": [[0, 1, 0, 0]], "newsmap": [[0, 1, 0, 0]], "vpn": [[0, 1, 0, 0]]}, "apps": [
             {"id": i, "name": i, "status": "up"} for i in ("nova", "flights", "newsmap", "auth", "homepage",
-                                                           "partychat", "orbi", "manga", "west")]}
+                                                           "partychat", "orbi", "manga", "west", "vpn")]}
 
         async def snapshot3():
             return snap
         self.status.snapshot = snapshot3
         out = self.public.get("/status/api").json()
-        self.assertEqual(sorted(a["id"] for a in out["apps"]), ["auth", "homepage", "newsmap", "partychat"])
-        self.assertEqual(list(out["series"]), ["newsmap"])
-        self.assertEqual([g["id"] for g in out["groups"]], ["home", "newsmap", "games"])
-        for private in ("nova", "flights", "orbi", "manga", "west"):
-            self.assertNotIn(f'"{private}"', json.dumps(out))
-        full = self.local.get("/status/api").json()               # her own ports: everything public
-        self.assertEqual(len(full["apps"]), 9)
-        self.status.owner = lambda scope: True                     # signed in at the gateway
+        self.assertEqual(sorted(a["id"] for a in out["apps"]),
+                         ["auth", "flights", "homepage", "manga", "newsmap", "nova", "orbi", "partychat", "west"])
+        self.assertEqual(sorted(out["series"]), ["newsmap", "nova"])
+        self.assertNotIn('"vpn"', json.dumps(out))
+        full = self.local.get("/status/api").json()               # her own ports: the same list
+        self.assertEqual(full["apps"], out["apps"])
+        self.status.owner = lambda scope: True                     # signed in at the gateway: the same list
         self.assertEqual(len(self.public.get("/status/api").json()["apps"]), 9)
 
     def test_owner_needs_a_real_assertion(self):
