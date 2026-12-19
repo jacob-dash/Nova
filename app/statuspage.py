@@ -27,15 +27,14 @@ plumbing (VPN, vault) are left out, together with their health history. A
 service in config.json's "services" can be added or removed with "public":
 true / false; one in no group gets a row of its own. Nova's token and call
 counts and everything about automatic repair stay off this page; the signed-in
-dashboards (her own ports) still show all of it. A visitor who is not signed in
-at the gateway sees fewer still: only the sites anyone can open (mode "public" or
-"sso"); the owner, signed in (the gateway's v2 assertion on the status host), and
-her own ports on this PC see every public service.
+dashboards (her own ports) still show all of it. Every visitor, signed in or not,
+sees every public service (the owner's call, 2026-12-19; until then a signed-out
+visitor saw only the sites anyone can open).
 
 The Resources panel (CPU and memory per group over 24 h) comes from the sphere-metrics
 sampler on this PC (Infrastructure/sphere-metrics, metrics_url): its 5-minute rows are
-summed per group here, so only group totals go out, and to the owner the whole PC's CPU
-and memory. No process names, ids or private services (vpn, vault, tunnel, bridge, ...).
+summed per group here, so only group totals go out, and to the owner only (signed in at
+the gateway, or her own ports) the whole PC's CPU and memory. No process names, ids or private services (vpn, vault, tunnel, bridge, ...).
 A site's icon (/status/icons/<id>) is likewise sent only to someone shown that site.
 
 config.json: status_hostname (blank: all of this is off), status_port (8779),
@@ -99,17 +98,15 @@ METRIC_KEYS = ("events", "events_24h", "queued", "http")
 # the rest (the sign-in gateway itself: public, status_group, status_order, status_name, mode) and to
 # override a site. Public: the sites with a public https address of their own, plus what they stand
 # on (the sign-in gateway in front of all of them, the party chat relay the game clients use).
-# What a signed-out visitor of status.spherein.space is shown: only the public services anyone can
-# open without signing in (mode "public" or "sso": the homepage, the sign-in portal, NewsMap, the
-# party chat relay). The rest is for the owner, signed in at the gateway (the X-Sphere-Auth assertion
-# on the status host, see owner()), and for her own ports on this PC (audit 2026-12-09, finding 24).
-OPEN_MODES = ("public", "sso")
+# A signed-out visitor of status.spherein.space is shown every public service too (the owner, 2026-12-19:
+# the page lists everything regardless of sign-in). Until then it showed only the sites anyone can open
+# (audit 2026-12-09, finding 24). What stays the owner's (see owner()) is the whole PC's load.
 # The rows, in page order, and their titles. A group named by a service but not here comes after,
 # titled with its id. A group is as well as its worst member.
 GROUP_NAMES = (("home", "spherein.space"), ("newsmap", "NewsMap"), ("nova", "Nova"), ("flights", "Flights"),
                ("media", "Media"), ("games", "Games"), ("relays", "Relays"), ("tools", "Tools"))
 # Each row's colour in the charts. Sent with the groups a visitor is shown, not listed in status.js,
-# so the page's files name no group a signed-out visitor cannot see.
+# so the page's files name no group.
 GROUP_COLORS = {"home": "#c26b3d", "newsmap": "#3987e5", "nova": "#199e70", "flights": "#2aa7d6",
                 "media": "#d9518f", "games": "#a66bd6", "relays": "#7280e0", "tools": "#c9a227"}
 
@@ -125,7 +122,7 @@ def layout(cfg):
     """The page's services, names and rows, from the registry (sphere.config.json + config.json's services)."""
     entries = [e for e in registry.merged(cfg if isinstance(cfg, dict) else {}) if isinstance(e.get("id"), str)]
     public = frozenset(e["id"] for e in entries if e.get("public") is True)
-    signed_out = frozenset(e["id"] for e in entries if e["id"] in public and e.get("mode") in OPEN_MODES)
+    signed_out = public
     names = {e["id"]: str(e["status_name"])[:40] for e in entries if e.get("status_name")}
     titles, members = dict(GROUP_NAMES), {}
     for n, e in enumerate(entries):
@@ -387,7 +384,7 @@ class StatusPort:
         """Whether the gateway vouches for the owner on the status host: a v2 assertion naming
         status_hostname (not the Host header), no guest, sub in github_user_ids. Visitors cannot
         send one of their own: the gateway strips it. While the gateway serves this host in
-        "public" mode it adds none, and everyone gets the signed-out list."""
+        "public" mode it adds none, and nobody gets the whole PC's load."""
         token = dict(scope.get("headers") or []).get(b"x-sphere-auth", b"").decode("latin-1")
         if not token.startswith("v2.") or not self.hostname or not self.owners:
             return False
@@ -480,7 +477,7 @@ class StatusPort:
                     extra["Content-Encoding"] = "gzip"
                 response = Response(body, media_type="application/json", headers={**headers, **extra})
         elif path in (API, LOCAL_API):
-            # Signed out on status.spherein.space: the open sites only (layout.signed_out). The owner signed
+            # Signed out on status.spherein.space: every public site too (layout.signed_out). The owner signed
             # in there, and her own ports on this PC, get every public service.
             view, ids = ("full", self.public) if local or self.owner(scope) else ("open", self.signed_out)
             try:
