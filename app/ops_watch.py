@@ -113,6 +113,15 @@ def _dumps(folder: Path) -> dict:
     return out
 
 
+def read_backup_job(folder: Path):
+    """The pg-backup job's backup-status.json ({"ok", "folder", "failed", "databases": {db: {"ok", ...}}}), or None."""
+    try:
+        data = json.loads((Path(folder) / "backup-status.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    return data if isinstance(data, dict) else None
+
+
 def backup_status(folder: Path, conf: dict, now: float | None = None) -> dict:
     """{"folder", "age", "dumps", "problems": [(key, text)]} for the newest backup folder."""
     now = now or time.time()
@@ -137,7 +146,17 @@ def backup_status(folder: Path, conf: dict, now: float | None = None) -> dict:
         problems.append(("backup:stale", f"The newest database backup is {_age_text(age)} old (folder "
                                          f"{newest.name}): the nightly backup job has not finished since."))
     leftovers = sorted(f.name.split(".")[0] for f in newest.glob("*.tmp"))
-    if leftovers:
+    # The job's own report (platform/backup.yaml writes it after each run): it also names databases that were never
+    # dumped at all (no credentials), which leave no .tmp behind.
+    job = read_backup_job(folder)
+    if job and job.get("folder") == newest.name and job.get("ok") is False:
+        dbs = job.get("databases") if isinstance(job.get("databases"), dict) else {}
+        bad = sorted(name for name, d in dbs.items() if not (isinstance(d, dict) and d.get("ok")))
+        bad = bad or sorted(set(str(job.get("failed") or "").split()))
+        # Names only: alerts carry no log lines (the reasons stay in the file and the job's log).
+        problems.append(("backup:failed", f"Last night's backup job failed for: {', '.join(bad) or 'unknown'}."))
+        leftovers = sorted(set(leftovers) | set(bad))
+    elif leftovers:
         problems.append(("backup:failed", f"Last night's backup did not finish for: {', '.join(leftovers)}."))
     if len(days) >= 2:
         before = _dumps(days[-2])

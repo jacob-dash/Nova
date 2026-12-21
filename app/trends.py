@@ -30,8 +30,14 @@ Settings, all optional, under "phone_alerts" in config.json (app/phone_alerts.py
     trend_backlog_max    a backlog this big is told at once (5000)
     trend_clear_seconds  how long nothing may hold before "back to normal" (120)
 
+Restarts: sphere-metrics' /healthz lists the apps sphere-run restarted trend-many times (3+ exits in
+10 minutes) under "flapping": [{"id", "restarts_10m", "last_code", "by"}]. Each such app gets one
+"keeps restarting" message per episode and one "stable again" once it has been off that list for
+clear_seconds. While no service reports the list (sphere-metrics down), episodes are left as they are.
+
 The "skip" list and a service's "alert": false silence these too. Like the other alerts,
 nothing here names a port, path or process: service names and figures only."""
+import re
 from collections import deque
 
 DEFAULTS = {"trends": True, "trend_minutes": 10, "trend_min_growth": 50, "trend_backlog_max": 5000,
@@ -60,6 +66,18 @@ def signals(health):
     return {"backlog": backlog, "dropped": _count(db.get("dropped")), "db_up": up}
 
 
+def _flap(item):
+    """One clean sphere-metrics "flapping" entry, or None."""
+    if not isinstance(item, dict):
+        return None
+    ident, count, code = item.get("id"), item.get("restarts_10m"), item.get("last_code")
+    if not isinstance(ident, str) or not re.fullmatch(r"[a-z0-9_-]{1,40}", ident) or _count(count) is None:
+        return None
+    return {"id": ident, "restarts_10m": int(count),
+            "last_code": code if isinstance(code, int) and not isinstance(code, bool) else None,
+            "by": item.get("by") if item.get("by") in ("exit", "health") else None}
+
+
 def pick_health(body):
     """What the monitor keeps of a /healthz JSON body for this module and its page: the "db"
     figures and the build. Small, and never the whole body."""
@@ -72,6 +90,9 @@ def pick_health(body):
                       and (db[k] is None or isinstance(db[k], (bool, int, float, str)))}
     elif isinstance(db, bool):
         kept["db"] = {"up": db}
+    flapping = body.get("flapping")
+    if isinstance(flapping, list):
+        kept["flapping"] = [f for f in (_flap(item) for item in flapping[:30]) if f]
     build = body.get("build")
     if isinstance(build, dict):
         commit = build.get("commit")
@@ -86,6 +107,7 @@ class Trends:
         self.history = {}   # service id -> deque of (time, backlog, db_up)
         self.dropped = {}   # service id -> last dropped figure
         self.episodes = {}  # service id -> {"name", "since", "reasons", "clear_since", "told"}
+        self.flaps = {}     # app id (sphere-metrics target) -> {"since", "clear_since"}
 
     def num(self, key, low=0.0):
         try:
@@ -125,6 +147,7 @@ class Trends:
         if not self.on:
             return []
         lines, seen = [], set()
+        flapping, reported = {}, False
         for app in apps:
             ident = app.get("id")
             if not ident:
@@ -133,6 +156,12 @@ class Trends:
             if skipped(app):
                 self.forget(ident)
                 continue
+            listed = (app.get("health") or {}).get("flapping") if isinstance(app.get("health"), dict) else None
+            if isinstance(listed, list):
+                reported = True
+                for item in listed:
+                    if isinstance(item, dict) and item.get("id"):
+                        flapping[item["id"]] = item
             sig = signals(app.get("health"))
             if sig == {"backlog": None, "dropped": None, "db_up": None}:
                 # nothing reported (down, or not a service with these fields): no history, no verdict
@@ -157,6 +186,36 @@ class Trends:
                     lines.append(f"**{name} is back to normal** (database writes)")
         for gone in [i for i in self.history if i not in seen]:
             self.forget(gone)
+        if reported:
+            lines += self.restarts(now, flapping, skipped)
+        return lines
+
+    def restarts(self, now, flapping, skipped):
+        """Keeps-restarting / stable-again lines from the current "flapping" list."""
+        lines = []
+        for ident, item in flapping.items():
+            if skipped({"id": ident}):
+                self.flaps.pop(ident, None)
+                continue
+            episode = self.flaps.get(ident)
+            if episode:
+                episode["clear_since"] = None
+                continue
+            self.flaps[ident] = {"since": now, "clear_since": None}
+            if item.get("by") == "health":
+                why = "killed after failed health checks"
+            elif item.get("last_code") is not None:
+                why = f"last exit code {item['last_code']}"
+            else:
+                why = ""
+            lines.append(f"**{ident} keeps restarting:** {int(item.get('restarts_10m') or 0)} restarts in 10 minutes"
+                         + (f" ({why})" if why else ""))
+        for ident in [i for i in self.flaps if i not in flapping]:
+            episode = self.flaps[ident]
+            episode["clear_since"] = episode.get("clear_since") or now
+            if now - episode["clear_since"] >= self.num("trend_clear_seconds"):
+                del self.flaps[ident]
+                lines.append(f"**{ident} is stable again** (no more restarts)")
         return lines
 
     def forget(self, ident):

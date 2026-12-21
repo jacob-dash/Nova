@@ -183,9 +183,9 @@ class Alerter:
                 changed = True
                 if track["told"]:
                     up.append((ident, name, now - track["since"]))
-        lines = self.compose(now, down, up)
-        if changed:
+        if changed:   # saved before anything is sent: a crash after the send must not send it again
             self.save()
+        lines = self.compose(now, down, up)
         trend = self.trends.observe(now, apps, lambda app: self.skipped(app, services.get(app["id"])))
         self.deliver(trend, kind="trend")
         return lines + trend
