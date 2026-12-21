@@ -178,7 +178,8 @@ class Privacy(unittest.IsolatedAsyncioTestCase):
             "device code": self.keys.mint(self.host, amr=("device",)),
             "guest link": self.keys.mint(self.host, amr=("guest",)),
             "People member": self.keys.mint(self.host, amr=("guest", "member", "hwk")),
-            "API key": self.keys.mint(self.host, amr=("api",)),
+            # An API key reads /api/items in its cut-down form (tests.test_captcha_api); here it may
+            # not reach the live view or an action other than skip.
             "someone else": self.keys.mint(self.host, sub=STRANGER),
             "another site": self.keys.mint("nova.spherein.space"),
             "expired": self.keys.mint(self.host, age=300),

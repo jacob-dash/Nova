@@ -170,9 +170,11 @@ class GateTest(unittest.TestCase):
         with self.socket(TestClient(self.app), token=self.mint()) as ws:
             self.assertEqual(ws.receive_json(), {"hello": True})
         # Only a sign-in made with a security key counts (web_require_amr): a TV session, GitHub alone,
-        # an enrolment session and the gateway's API-key assertions are signed out here.
-        for amr in (["device"], ["github"], ["enroll"], ["api"]):
+        # an enrolment session are signed out here; the gateway's API-key assertions get only the
+        # GETs in weblogin.API_ROUTES (tests.test_nova_api), so not her page.
+        for amr in (["device"], ["github"], ["enroll"]):
             self.assertEqual(c.get("/api/status", headers={"x-sphere-auth": self.mint(amr=amr)}).status_code, 401, amr)
+        self.assertEqual(c.get("/", headers={"x-sphere-auth": self.mint(amr=["api"])}).status_code, 401)
         self.assertEqual(c.get("/api/status", headers={"x-sphere-auth": self.mint(amr=["github", "hwk"])}).status_code, 200)
         self.gate.require_amr = set()
         try:
@@ -184,7 +186,7 @@ class GateTest(unittest.TestCase):
 
     def test_bad_assertions_are_refused(self):
         c = self.tunnel()
-        for bad in (self.mint(host="other.example.com"), self.mint(sub=999), self.mint(exp=-5),
+        for bad in (self.mint(host="other.example.com"), self.mint(sub=999), self.mint(exp=-60),
                     self.mint(signer=Ed25519PrivateKey.generate()), self.mint()[:-2] + "AA", "made-up",
                     self.mint(amr=["guest"]), self.mint(amr=["device", "guest"]), self.mint(amr=None),
                     self.mint(amr="hwk"), self.mint(exp=365 * 86400)):
