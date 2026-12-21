@@ -94,16 +94,36 @@ async def runner(ctx):
     """Start each job when it comes due and she is free (server.run_job does the turn)."""
     import asyncio
     db = jobs(ctx)
-    db.store.db.when_ready(db.skip_missed)
+
+    def at_start():
+        for job in db.release_stale():   # under way when she stopped: told once, not run again
+            print(time.strftime("%H:%M:%S"), f"[schedule] '{job['title']}' was interrupted by a restart", flush=True)
+            try:
+                from app import discord_outbox
+                later = f" It runs next {_when(job['next'])}." if job.get("next") else ""
+                discord_outbox.post(f"**{job['title']}** was interrupted by a restart and was not run again, "
+                                    f"since it may already have acted.{later}", kind="schedule")
+            except Exception as error:
+                print(f"[schedule] could not report the interrupted run: {type(error).__name__}", flush=True)
+        db.skip_missed()
+
+    db.store.db.when_ready(at_start)
     while True:
         await asyncio.sleep(20)
         run = getattr(ctx, "run_job", None)
+        free = getattr(ctx, "can_run_job", None)
         if run is None or not db.store.db.ready:
             continue
         for job in db.due():
+            if free is not None and not free():
+                break   # she is talking or working: look again shortly
+            claimed = db.claim(job["id"])   # next time set before the turn: a restart mid-run never repeats it
+            if claimed is None:
+                continue
             try:
-                if not await run(job):
-                    break   # she is talking or working: look again shortly
+                if not await run(claimed):
+                    db.release(job["id"])
+                    break
             except Exception as error:   # recorded, so a broken job cannot come due every 20 s for ever
                 print(time.strftime("%H:%M:%S"), f"[schedule] '{job['title']}' failed: {type(error).__name__}: {error}", flush=True)
                 db.finished(job["id"], False, f"It could not run: {type(error).__name__}: {error}")
