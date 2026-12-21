@@ -185,6 +185,10 @@ def open_connection(url, schema="public"):
 def migrate(conn):
     """Apply the MIGRATIONS this database lacks, one transaction, under the advisory lock."""
     with conn.transaction():
+        # The role's lock_timeout (5 s) and the connection's 10 s statement_timeout would end the wait for
+        # another process that is migrating, or a long migration: raised for this transaction only.
+        conn.execute("SET LOCAL lock_timeout = '120s'")
+        conn.execute("SET LOCAL statement_timeout = 0")
         conn.execute("SELECT pg_advisory_xact_lock(%s)", (LOCK_KEY,))
         conn.execute("CREATE TABLE IF NOT EXISTS schema_migrations("
                      "version integer PRIMARY KEY, applied_at timestamptz NOT NULL DEFAULT now())")
@@ -223,6 +227,7 @@ def empty_memory():
 
 class Database:
     """One data folder's records: RAM cache + write-behind to PostgreSQL (see the top of this file)."""
+    REPLAY_BATCH = 500   # spooled writes per transaction on replay
 
     def __init__(self, data_dir, url, schema="public", ephemeral=False, import_legacy=None):
         self.data_dir = Path(data_dir)
@@ -231,6 +236,7 @@ class Database:
         self.ephemeral = ephemeral
         self.import_legacy = (not ephemeral) if import_legacy is None else import_legacy
         self.spool = self.data_dir / "pg-spool.jsonl"
+        self.spool_offset = self.data_dir / "pg-spool.offset"   # bytes of the spool already written by a replay
         self.rejected = self.data_dir / "pg-rejected.jsonl"
         self.lock = threading.RLock()          # the cache, the queue and the state
         self.wake = threading.Condition(self.lock)
@@ -439,10 +445,31 @@ class Database:
                 except OSError:
                     pass
 
+    def _replayed_to(self):
+        """How far an earlier replay got (a byte offset at a line end), 0 when unknown or stale."""
+        try:
+            offset = int(self.spool_offset.read_text(encoding="utf-8").strip() or 0)
+            return offset if 0 <= offset <= self.spool.stat().st_size else 0
+        except (OSError, ValueError):
+            return 0
+
+    def _mark_replayed(self, offset):
+        """Remember that the spool is written up to offset, so a replay cut short goes on from
+        there instead of writing the earlier batches a second time."""
+        tmp = self.spool_offset.with_suffix(".tmp")
+        try:
+            tmp.write_text(str(offset), encoding="utf-8")
+            os.replace(tmp, self.spool_offset)
+        except OSError as e:
+            print(f"[db] could not note the replay offset: {e}")
+
     def _replay(self, conn):
         """Write the spool to PostgreSQL in order, then switch to queued writes (and load, the
-        first time). The last step holds self.lock, so no write slips between the two."""
-        offset = 0
+        first time). The last step holds self.lock, so no write slips between the two. After each
+        batch the byte offset reached is saved (pg-spool.offset), so a connection lost half way
+        does not write the earlier batches twice on the next try."""
+        offset = self._replayed_to()
+        replayed = 0
         while True:
             ops, end = [], offset
             try:
@@ -453,13 +480,17 @@ class Database:
                         try:
                             op, args = json.loads(line)
                             if op in OPS:
-                                ops.append((op, args))
+                                ops.append((op, args, end))
                         except ValueError:
                             pass                     # a line cut short by a crash
             except FileNotFoundError:
                 pass
-            for start in range(0, len(ops), 500):
-                self._execute(conn, ops[start:start + 500])
+            step = self.REPLAY_BATCH
+            for start in range(0, len(ops), step):
+                batch = ops[start:start + step]
+                self._execute(conn, [(op, args) for op, args, _ in batch])
+                self._mark_replayed(batch[-1][2])
+            replayed += len(ops)
             with self.lock:
                 try:
                     size = self.spool.stat().st_size
@@ -468,10 +499,14 @@ class Database:
                 if size > end:
                     offset = end                     # written while replaying: go on from there
                     continue
+                try:                                 # the offset first: a stale one must never outlive its spool
+                    self.spool_offset.unlink()
+                except FileNotFoundError:
+                    pass
                 if size:
                     self.spool.unlink()
-                if ops:
-                    print(f"[db] replayed {len(ops)} spooled writes")
+                if replayed:
+                    print(f"[db] replayed {replayed} spooled writes")
                 self._spool_lines = 0
                 if not self.ready:
                     self._load(conn)
