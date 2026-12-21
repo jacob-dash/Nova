@@ -74,6 +74,21 @@ h2{font-size:1em;font-weight:600;margin:0;white-space:nowrap;overflow:hidden;tex
 .chart .edge{fill:none;stroke-width:1.25;stroke-linejoin:round}
 .chart.res{height:max(13em,20vh)}
 
+/* Other PCs: one line per machine (status, CPU, memory, GPU, drives), then the 24 h charts. */
+.pcs-total{margin-left:auto;color:var(--text-2);font-size:.9em;font-variant-numeric:tabular-nums}
+.pcs-table{display:grid;gap:2px;margin-bottom:.77em}
+.pc{display:grid;grid-template-columns:minmax(0,12em) repeat(4,minmax(0,1fr));gap:1.08em;align-items:center;padding:5px 0;border-top:1px solid var(--line);font-variant-numeric:tabular-nums}
+.pc:first-child{border-top:0}
+.pc.head{color:var(--muted);font-size:.85em;padding:0 0 2px}
+.pc .name{display:flex;align-items:center;gap:7px;min-width:0;font-weight:600}
+.pc .name span{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.pc .name small{font-weight:400;color:var(--muted);white-space:nowrap}
+.pc.down .name small,.pc .lowdisk{color:var(--bad)}
+.gauge{display:grid;gap:3px;min-width:0}
+.gauge>span{white-space:nowrap;overflow:hidden;text-overflow:ellipsis;color:var(--text-2)}
+.gauge>span b{color:var(--text);font-weight:500}
+.meter{height:4px;border-radius:2px;background:var(--none);overflow:hidden}
+.meter i{display:block;height:100%;background:var(--c,var(--accent));border-radius:2px}
 .tip{position:fixed;z-index:10;pointer-events:none;background:var(--panel-2);border:1px solid var(--ring);border-radius:6px;padding:.62em .77em;min-width:13em;box-shadow:0 6px 24px rgba(0,0,0,.5);font-size:.92em}
 .tip strong{display:block;margin-bottom:4px;font-weight:600}
 .tip div{display:flex;align-items:center;gap:7px;line-height:1.6}
@@ -99,6 +114,10 @@ h2{font-size:1em;font-weight:600;margin:0;white-space:nowrap;overflow:hidden;tex
   .chart{height:150px}
   .legend{margin-left:0}
   .res-charts{grid-template-columns:1fr}
+  .pc{grid-template-columns:minmax(0,1fr) minmax(0,1fr);gap:6px 12px}
+  .pc .name{grid-column:1/-1}
+  .pc.head{display:none}
+  .pcs-total{margin-left:0}
   .chart.res{height:130px}
 }
 html.tv body{font-size:20px;max-width:none}
@@ -112,7 +131,7 @@ html.tv .strip{height:30px}
   .row{padding:4px 0;gap:10px}
   .strip{height:18px}
   .chart{height:max(90px,calc(100vh - 375px))}
-  .res-panel{display:none}
+  .res-panel,.pcs-panel{display:none}
   .panel{padding:8px 10px}
 }
 /* Inside NewsMap (status.js EMBED): the whole frame, no header line, the chart taking the height that is left. */
@@ -123,3 +142,4 @@ html.embed .latency-panel{display:flex;flex-direction:column;min-height:0}
 html.embed .chart{flex:1;height:auto;min-height:120px}
 html.embed body{grid-template-rows:auto minmax(0,1fr) auto}
 html.embed .chart.res{flex:none;height:110px}
+html.embed .pcs-panel{display:none}

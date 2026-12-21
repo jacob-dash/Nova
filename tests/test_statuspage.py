@@ -191,8 +191,9 @@ class StatusPortTest(unittest.TestCase):
 
     def test_the_layout_comes_from_the_registry(self):
         """What the page showed when these were lists in this file (2026-12-09)."""
+        infra = {"cluster", "postgres", "valkey", "tunnel", "hostlink", "registry", "anubis"}   # STATUS_DEFAULTS
         self.assertEqual(LAYOUT.public, {"newsmap", "nova", "flights", "anime", "zenith", "music", "manga", "west",
-                                         "homepage", "auth", "orbi", "partychat"})
+                                         "homepage", "auth", "orbi", "partychat", "decepticon"} | infra)
         self.assertEqual(LAYOUT.signed_out, LAYOUT.public)   # everyone sees every public service (2026-12-19)
         self.assertEqual(LAYOUT.groups, (
             ("home", "spherein.space", ("homepage", "auth")),
@@ -200,24 +201,32 @@ class StatusPortTest(unittest.TestCase):
             ("nova", "Nova", ("nova",)),
             ("flights", "Flights", ("flights",)),
             ("media", "Media", ("west", "anime", "manga", "music")),
-            ("games", "Games", ("zenith", "orbi", "partychat"))))
+            ("games", "Games", ("zenith", "orbi", "partychat")),
+            ("tools", "Tools", ("decepticon",)),
+            ("infra", "Infrastructure", ("cluster", "postgres", "valkey", "tunnel", "hostlink", "registry", "anubis"))))
         self.assertEqual(LAYOUT.names, {"homepage": "Homepage", "auth": "Sign-in", "newsmap": "NewsMap", "nova": "Nova",
                                         "flights": "Flights", "west": "West", "anime": "Anime", "manga": "Manga",
-                                        "music": "Music", "zenith": "Noosphere", "orbi": "Orbi", "partychat": "Party chat"})
+                                        "music": "Music", "zenith": "Noosphere", "orbi": "Orbi", "partychat": "Party chat",
+                                        "decepticon": "Decepticon", "cluster": "k3s", "postgres": "PostgreSQL",
+                                        "valkey": "Valkey", "tunnel": "Tunnel", "hostlink": "Hostlink",
+                                        "registry": "Registry", "anubis": "Bot check"})
         # a config.json entry overrides its site; a private site (vpn) and the unmarked ones stay off
         moved = statuspage.layout(dict(REGISTRY, services=REGISTRY["services"] + [
             {"id": "west", "status_group": "games", "status_order": 9, "status_name": "Films"}]))
-        self.assertEqual(moved.groups[-1], ("games", "Games", ("zenith", "orbi", "partychat", "west")))
+        self.assertIn(("games", "Games", ("zenith", "orbi", "partychat", "west")), moved.groups)
         self.assertEqual(moved.names["west"], "Films")
         self.assertNotIn("vpn", LAYOUT.public)
+        # config.json can still take a default off the page
+        hidden = statuspage.layout(dict(REGISTRY, services=REGISTRY["services"] + [{"id": "registry", "public": False}]))
+        self.assertNotIn("registry", hidden.public)
 
     def test_tools_row_has_a_title_and_colour_and_signed_out_sees_every_public_site(self):
         cfg = dict(REGISTRY, services=REGISTRY["services"] + [
             {"id": "vpn", "public": True, "status_group": "tools", "status_order": 1, "status_name": "VPN"},
             {"id": "partychat", "mode": "enforce"}])
         moved = statuspage.layout(cfg)
-        self.assertIn(("tools", "Tools", ("vpn",)), moved.groups)
-        self.assertEqual(moved.groups[-1][0], "tools")   # after games, in GROUP_NAMES order
+        self.assertIn(("tools", "Tools", ("vpn", "decepticon")), moved.groups)
+        self.assertEqual([g[0] for g in moved.groups][-3:], ["games", "tools", "infra"])   # GROUP_NAMES order
         self.assertIn("tools", statuspage.GROUP_COLORS)
         # a site's mode no longer decides who sees it: signed out shows every public one
         self.assertIn("partychat", moved.signed_out)
@@ -265,12 +274,15 @@ class StatusPortTest(unittest.TestCase):
         history = {"time": 1000, "step": 300, "cpus": 16, "series": {
             "west": [[600, 0.5, 2.0, 30.0, 10.0], [900, 0.25, 1.0, 31.0, 10.0]],
             "manga": [[600, 1.5, 3.0, 20.0, 8.0], ["junk"], [900, None, 0, 0, 0]],
-            "vpn": [[600, 9.0, 9.0, 120.0, 30.0]], "tunnel": [[600, 1.0, 1.0, 80.0, 30.0]],
+            "vpn": [[600, 9.0, 9.0, 120.0, 30.0]], "discord-bridge": [[600, 1.0, 1.0, 80.0, 30.0]],
+            "k8s:sphere-data/pg-1": [[600, 0.5, 1.0, 300.0, 30.0]], "k8s:sphere-data/pg-pooler-rw": [[600, 0.25, 1.0, 20.0, 5.0]],
+            "k8s:sphere-system/cloudflared-a": [[600, 0.25, 1.0, 40.0, 5.0]],
             "_pc": [[600, 20.5, 30.0, 28000.4, 65116.0]]}}
         out = statuspage.clean_resources(history, lay=LAYOUT)
-        self.assertEqual(out["groups"], [{"id": "media", "name": "Media", "rows": [[600, 2.0, 50.0], [900, 0.25, 31.0]]}])
+        self.assertEqual(out["groups"], [{"id": "media", "name": "Media", "rows": [[600, 2.0, 50.0], [900, 0.25, 31.0]]},
+                                         {"id": "infra", "name": "Infrastructure", "rows": [[600, 1.0, 360.0]]}])
         self.assertEqual(out["pc"], {"rows": [[600, 20.5, 28000]], "total_mb": 65116})
-        for private in ("vpn", "tunnel", "manga", "west", "cpus"):
+        for private in ("vpn", "discord-bridge", "tunnel", "pg-1", "manga", "west", "cpus"):
             self.assertNotIn(private, json.dumps(out))
         self.assertEqual(statuspage.clean_resources(None, lay=LAYOUT)["groups"], [])
         # Signed out: the groups only. How busy the whole PC is, and how much memory it has, stays here.

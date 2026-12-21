@@ -12,7 +12,7 @@ const FILL = {up: 'ok', degraded: 'warn', down: 'bad'};   // a strip bucket's co
 // so it says nothing about the ones a signed-out visitor is not shown. SPARE is for a group sent without one.
 const SPARE = ['#8a9a3a', '#5f8fd6', '#2aa7b8', '#d95926'];
 const $ = id => document.getElementById(id);
-const state = {data: null, failed: false, res: null, resAt: 0, resGone: false};
+const state = {data: null, failed: false, res: null, resAt: 0, resGone: false, pcs: null, pcsAt: 0};
 const MOBILE = window.matchMedia?.('(max-width:640px)') ?? {matches: false};
 // Shown inside NewsMap (?embed): the page fills the frame with no header line, and ctrl-click anywhere on it (or Esc)
 // asks NewsMap to close it.
@@ -104,7 +104,7 @@ function renderGroups(list, data) {
   $('groups').replaceChildren(...list.map(g => {
     const single = g.members.length === 1, m0 = g.members[0];
     const head = el('div', {class: 'head'},
-      el('div', {class: 'title'}, single ? icon(m0, 'ico') : null, el('h2', {text: g.name})),
+      el('div', {class: 'title'}, single ? icon(m0, 'ico') : g.id === 'pcs' ? icon({icon: 'status/pc.svg'}, 'ico') : null, el('h2', {text: g.name})),
       single ? null : el('div', {class: 'chips'}, ...g.members.map(m =>
         el('span', {class: `chip ${m.status}`, title: `${m.name}: ${STATUS[m.status] || m.status}${num(m.latency_ms) ? `, ${ms(m.latency_ms)} ms` : ''}`},
           icon(m, 'ico'), el('span', {text: m.name}), m.status === 'up' ? null : shape(m.status)))));
@@ -300,6 +300,65 @@ function stackChart(box, times, series, {label, empty, size, fmt, text}) {
   box.replaceChildren(svg);
 }
 
+// Other PCs (app/pcs.py): the machines that run part of the stack report their whole-machine figures once a
+// minute. One line each (status, CPU, memory, GPU, drives), the totals of the ones reporting now, and 24 h of
+// CPU (a line per PC: percent of that PC) and memory (stacked, so the top edge is all of them together).
+const PC_COLORS = ['#4fb39a', '#d97757', '#5f8fd6', '#c9a227', '#a66bd6', '#d9518f', '#8a9a3a', '#2aa7d6'];
+const ago = s => s < 90 ? `${Math.round(s)} s ago` : s < 5400 ? `${Math.round(s / 60)} min ago` : s < 172800 ? `${Math.round(s / 3600)} h ago` : `${Math.round(s / 86400)} days ago`;
+const share = (used, total) => num(used) && total > 0 ? Math.max(0, Math.min(100, used / total * 100)) : null;
+
+function gauge(text, pctUsed, color) {
+  return el('div', {class: 'gauge'}, el('span', {}, ...text),
+    el('div', {class: 'meter'}, num(pctUsed) ? el('i', {style: {width: pctUsed.toFixed(1) + '%', '--c': color}}) : null));
+}
+
+function renderPcs() {
+  const v = state.pcs, panel = $('pcs');
+  if (!v || !v.pcs || !v.pcs.length) { panel.hidden = true; return; }
+  panel.hidden = false;
+  const low = 10;   // the share of a drive left free below which it shows red (the server's default)
+  const pcs = v.pcs.map((p, i) => ({...p, color: PC_COLORS[i % PC_COLORS.length]}));
+  const t = v.total || {};
+  const parts = [`${t.reporting} of ${pcs.length} reporting`];
+  if (t.cores > 0) parts.push(`CPU ${axisNum(t.cpu_cores_busy)} of ${Math.round(t.cores)} cores`);
+  if (t.mem_total_mb > 0) parts.push(`memory ${mb(t.mem_used_mb)} of ${mb(t.mem_total_mb)}`);
+  if (t.vram_total_mb > 0) parts.push(`video ${mb(t.vram_used_mb)} of ${mb(t.vram_total_mb)}`);
+  if (t.disk_total_mb > 0) parts.push(`${mb(t.disk_free_mb)} free`);
+  $('pcs-total').textContent = parts.join(' · ');
+  const head = el('div', {class: 'pc head', role: 'row'}, ...['PC', 'CPU', 'Memory', 'GPU', 'Drives'].map(h => el('span', {role: 'columnheader', text: h})));
+  $('pcs-table').replaceChildren(head, ...pcs.map(p => {
+    const status = p.fresh ? 'up' : 'down';
+    const gpus = p.gpus || [], gLoad = mean(gpus.map(g => g.util_percent));
+    const vUsed = gpus.reduce((a, g) => a + (g.vram_used_mb || 0), 0), vTotal = gpus.reduce((a, g) => a + (g.vram_total_mb || 0), 0);
+    const disks = p.disks || [], dFree = disks.reduce((a, d) => a + d.free_mb, 0), dTotal = disks.reduce((a, d) => a + d.total_mb, 0);
+    const tight = disks.filter(d => d.free_mb / d.total_mb * 100 < low).map(d => d.drive + ':');
+    return el('div', {class: `pc ${status}`, role: 'row'},
+      el('div', {class: 'name', role: 'cell'}, icon({icon: 'status/pc.svg'}, 'ico'), shape(status), el('span', {text: p.name}),
+        el('small', {text: p.fresh ? (num(p.uptime_seconds) ? `up ${ago(p.uptime_seconds).replace(' ago', '')}` : '') : `last report ${ago(p.age_seconds)}`})),
+      gauge([el('b', {text: cpuText(p.cpu_percent)}), num(p.cores) ? ` of ${p.cores} cores` : ''], p.cpu_percent, p.color),
+      gauge([el('b', {text: mb(p.mem_used_mb)}), ` of ${mb(p.mem_total_mb)}`], share(p.mem_used_mb, p.mem_total_mb), p.color),
+      gpus.length ? gauge([el('b', {text: num(gLoad) ? cpuText(gLoad) : '-'}), vTotal ? `, ${mb(vUsed)} of ${mb(vTotal)}` : ''], gLoad, p.color)
+        : el('div', {class: 'gauge'}, el('span', {text: 'none'})),
+      dTotal ? gauge([el('b', {text: mb(dFree)}), ' free', tight.length ? el('span', {class: 'lowdisk', text: ` (${tight.join(' ')} low)`}) : ''],
+        share(dTotal - dFree, dTotal), tight.length ? 'var(--bad)' : p.color) : el('div', {class: 'gauge'}, el('span', {text: '-'})));
+  }));
+  legend('pcs-legend', pcs);
+  let times = slots({time: v.time, bucket_seconds: v.step, window_seconds: v.window_seconds});
+  const rows = pcs.map(p => new Map((p.rows || []).map(r => [r[0], r])));
+  const first = times.findIndex(t => rows.some(m => m.has(t)));
+  if (first > 0) times = times.slice(Math.min(first, times.length - Math.round(7200 / v.step)));
+  const lines = pcs.map((p, i) => {
+    const vals = fillShort(times.map(t => rows[i].get(t)?.[1] ?? null));
+    return {color: p.color, name: p.name, vals, tip: k => num(vals[k]) ? cpuText(vals[k]) : 'no data'};
+  });
+  lineChart($('pcs-cpu-chart'), times, lines, {label: 'CPU of each other PC, last 24 hours', empty: 'Collecting CPU use', size: v.step,
+    fmt: x => axisNum(x) + '%'});
+  const mem = pcs.map((p, i) => ({color: p.color, name: p.name, vals: fillShort(times.map(t => rows[i].get(t)?.[2] ?? null))}));
+  $('pcs-mem-now').textContent = t.mem_used_mb > 0 ? mb(t.mem_used_mb) + ' now' : '';
+  stackChart($('pcs-mem-chart'), times, mem, {label: 'Memory used by the other PCs, stacked', empty: 'Collecting memory use', size: v.step,
+    fmt: x => x >= 1024 ? (x / 1024).toFixed(1) + ' GB' : axisNum(x) + ' MB', text: mb});
+}
+
 // Tooltip: hover with a mouse; tap or drag sideways with a finger.
 let lastTip = 'mouse';
 function showTip(event, title, lines) {
@@ -339,11 +398,12 @@ function render() {
   // over the Resources panel until the next refresh 5 s later.
   renderResources(list);
   renderLatency(list, state.data);
+  renderPcs();
   drawn = chartSizes();
 }
 
 // A chart box that changes size after it was drawn (a panel appearing, the frame resized) is drawn again at once.
-const CHARTS = ["latency-chart", "cpu-chart", "mem-chart"];
+const CHARTS = ["latency-chart", "cpu-chart", "mem-chart", "pcs-cpu-chart", "pcs-mem-chart"];
 const chartSizes = () => CHARTS.map(id => { const b = $(id); return b ? b.clientWidth + "x" + b.clientHeight : ""; }).join();
 let drawn = "", redraw = 0;
 if (window.ResizeObserver) {
@@ -369,13 +429,25 @@ async function refreshResources() {
   }
 }
 
+// The other PCs' panel: once a minute like the resources. A 404 (a server without it, or turned off) hides it.
+async function refreshPcs() {
+  if (Date.now() - state.pcsAt < 60000) return;
+  state.pcsAt = Date.now();
+  try {
+    const response = await fetch('/status/api/pcs', {cache: 'no-store', signal: timeout(8000)});
+    state.pcs = response.ok ? await response.json() : null;
+  } catch {
+    state.pcs = null;
+  }
+}
+
 function timeout(n) {
   if (AbortSignal.timeout) return AbortSignal.timeout(n);
   const c = new AbortController(); setTimeout(() => c.abort(), n); return c.signal;
 }
 
 async function refresh() {
-  const resources = refreshResources();
+  const resources = Promise.all([refreshResources(), refreshPcs()]);
   try {
     const response = await fetch('/status/api', {cache: 'no-store', signal: timeout(8000)});
     if (!response.ok) throw Error('HTTP ' + response.status);

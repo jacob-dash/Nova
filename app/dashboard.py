@@ -17,7 +17,7 @@ import httpx
 from fastapi import APIRouter
 from fastapi.responses import FileResponse
 
-from . import cluster, registry
+from . import cluster, pcs, registry
 from .sphere_kit import write_json
 from .phone_alerts import Alerter
 from .repair import CHECK_SECONDS, Repairer
@@ -39,6 +39,11 @@ SERVICE_KEYS = ("name", "url", "health_path", "port", "project", "process", "log
 # What a site in the gateway's sphere.config.json gives the service with its id (app/registry.py).
 SITE_KEYS = ("name", "url", "health_path", "task")
 HEADER_NAME = re.compile(r"[A-Za-z0-9-]{1,40}")
+# The cluster's parts (id, name, "<namespace>/<pod name prefix>", ...), see _build_services.
+PODS = (("postgres", "PostgreSQL", ("sphere-data/pg-",)), ("valkey", "Valkey", ("sphere-data/valkey-",)),
+        ("tunnel", "Tunnel", ("sphere-system/cloudflared-",)), ("registry", "Registry", ("sphere-system/registry-",)),
+        ("anubis", "Bot check", ("sphere/anubis-",)))
+POD_SCRAPES = {"tunnel": "cloudflared", "postgres": "cnpg"}
 RECONNECT_GIVE_UP = 30 * 60   # a proxy still reconnecting after this long is a fault again
 _RECONNECT_AT = re.compile(r"^(\d\d):(\d\d):(\d\d)\.\d+ .*AutoReconnect")
 monitor = None   # the running Monitor, for plugins/service_repair.py
@@ -229,7 +234,8 @@ class Monitor:
             headers         request headers for its health check, e.g. {"Host": "auth.example.com"}
                             for an app that routes by host name
 
-        The five built in below have their own readers. The web sites come from the gateway's
+        The ones built in below have their own readers (the cluster's parts share the cluster's pod list,
+        the other PCs are read from their reports, app/pcs.py). The web sites come from the gateway's
         sphere.config.json (app/registry.py: url, health_path, task), and "services" in
         config.json adds more (checked over HTTP or by port) and can set any key above on a
         site or a built-in one by using its id. Nothing else has to change for a new service
@@ -244,7 +250,8 @@ class Monitor:
                                sort_keys=True, default=str)
         except (TypeError, ValueError):
             given = None   # cannot fingerprint it: build every time
-        made_from = (str(news), _mtime(news / ".env"), self._game_key(), given, registry.mtime(self.cfg))
+        made_from = (str(news), _mtime(news / ".env"), self._game_key(), given, registry.mtime(self.cfg),
+                     pcs.board(self.cfg).known())
         if given is None or self._listed is None or self._listed[0] != made_from:
             self._listed = (made_from, self._build_services(news))
         return [{k: (dict(v) if isinstance(v, dict) else list(v) if isinstance(v, list) else v) for k, v in s.items()}
@@ -289,6 +296,19 @@ class Monitor:
                        "Infrastructure\sphere-server\k8s\scripts\hostlink.ps1. Restart it with "
                        "Stop-ScheduledTask SphereHostlink; Start-ScheduledTask SphereHostlink."),
         ]
+        # Since 2026-12-21: the cluster's parts on the status page's Infrastructure row, each judged by its own
+        # pods in the cluster check's pod list (one kubectl a minute for all of them, app/cluster.py pods_check).
+        # Never repaired on their own: the "cluster" service's repair covers the cluster.
+        # The tunnel and PostgreSQL also read their own metrics (Review 16, app/cluster.py SCRAPES).
+        for ident, name, pods in PODS:
+            listed.append(dict(id=ident, name=name, kind="pods", pods=list(pods), repair=False,
+                               scrape=POD_SCRAPES.get(ident),
+                               project=str(ROOT.parent / "sphere-server" / "k8s")))
+        # The other PCs that report here (app/pcs.py): down when one stops reporting, degraded on low disk.
+        for ident, label in pcs.board(self.cfg).known():
+            listed.append(dict(id=ident, name=label, kind="pc", repair=False,
+                               notes="Another PC that runs part of the Sphere stack; it reports through "
+                                     "pc-report. Nothing on it can be reached or repaired from here."))
         sites = {s["id"]: s for s in registry.sites(self.cfg) if SERVICE_ID.fullmatch(s["id"])}
         for service in listed:
             service.setdefault("kind", service["id"])
@@ -364,6 +384,10 @@ class Monitor:
             return await cluster.cluster_check(service)
         if kind == "hostlink":
             return await cluster.hostlink_check(service)
+        if kind == "pods":
+            return await cluster.pods_check(service)
+        if kind == "pc":
+            return pcs.board(self.cfg).check(service)
         return await self.probe(client, service)
 
     async def simple(self, client, service):
