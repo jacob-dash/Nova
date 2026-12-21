@@ -64,6 +64,33 @@ class Backups(unittest.TestCase):
         make_backup(self.dir, "2026-12-13", {"vpn": 1000}, self.now - 600)
         self.assertEqual(self.keys(ops.backup_status(self.dir, CONF, self.now)), [])
 
+    def test_job_report_names_databases_never_dumped(self):
+        # A database with no credentials leaves no .tmp: only the job's backup-status.json tells of it.
+        make_backup(self.dir, "2026-12-13", {"nova": 1000}, self.now - 600)
+        (self.dir / "backup-status.json").write_text(json.dumps({
+            "ok": False, "folder": "2026-12-13", "failed": "newapp",
+            "databases": {"nova": {"ok": True, "bytes": 1000},
+                          "newapp": {"ok": False, "error": "not backed up: no credentials"}}}), encoding="utf-8")
+        status = ops.backup_status(self.dir, CONF, self.now)
+        self.assertEqual(self.keys(status), ["backup:failed"])
+        text = dict(status["problems"])["backup:failed"]
+        self.assertIn("newapp", text)
+        self.assertNotIn("credentials", text)          # names only, no log text in alerts
+
+    def test_job_report_of_an_older_folder_or_ok_is_ignored(self):
+        make_backup(self.dir, "2026-12-13", {"nova": 1000}, self.now - 600)
+        for report in ({"ok": False, "folder": "2026-12-12", "failed": "nova", "databases": {}},
+                       {"ok": True, "folder": "2026-12-13", "failed": "", "databases": {}}):
+            (self.dir / "backup-status.json").write_text(json.dumps(report), encoding="utf-8")
+            self.assertEqual(self.keys(ops.backup_status(self.dir, CONF, self.now)), [])
+
+    def test_job_report_and_leftover_are_one_problem(self):
+        make_backup(self.dir, "2026-12-13", {"nova": 1000}, self.now - 600, tmp=["crm"])
+        (self.dir / "backup-status.json").write_text(json.dumps({
+            "ok": False, "folder": "2026-12-13", "failed": "crm",
+            "databases": {"crm": {"ok": False, "error": "x"}}}), encoding="utf-8")
+        self.assertEqual(self.keys(ops.backup_status(self.dir, CONF, self.now)), ["backup:failed"])
+
     def test_missing_database(self):
         make_backup(self.dir, "2026-12-12", {"nova": 1000, "orbi": 1000}, self.now - DAY)
         make_backup(self.dir, "2026-12-13", {"nova": 1000}, self.now - 600)
