@@ -13,6 +13,29 @@
   "claude_keep_warm_minutes": 120,
   "ollama_model": "llama3.1:8b",
   "ollama_url": "http://127.0.0.1:11434",
+  "qwen_server": "C:\\path\\to\\llama\\llama-server.exe",
+  "qwen_model": "C:\\path\\to\\Qwen3VL-4B-Instruct-Q4_K_M.gguf",
+  "qwen_mmproj": "C:\\path\\to\\mmproj-Qwen3VL-4B-Instruct-F16.gguf",
+  "qwen_ctx": 8192,
+  "qwen_idle_seconds": 600,
+  "qwen_gpu_layers": 99,
+  "qwen_beside": true,
+  "vision_model": "qwen",
+  "screen_vision": {
+    "enabled": false,
+    "base_url": "https://mcp.spherein.space/v1",
+    "model": "sphere-worker/sphere-vision",
+    "bearer_env": "SPHERE_API_KEY"
+  },
+  "qwen4_model": "C:\\path\\to\\Huihui-Qwen4-35B-A3B-abliterated.Q4_K_M.gguf",
+  "qwen4_mmproj": "C:\\path\\to\\Huihui-Qwen4-35B-A3B-abliterated.mmproj-Q8_0.gguf",
+  "qwen4_ctx": 98304,
+  "qwen4_fit_target": 2048,
+  "qwen4_idle_seconds": 0,
+  "qwen4_parallel": 2,
+  "qwen4_mtp": false,
+  "qwen4_reasoning_budget": 512,
+  "qwen4_thinking": true,
   "num_ctx": 8192,
   "temperature": 0.85,
   "think": null,
@@ -45,6 +68,21 @@
     "recall": true,
     "harvest": true
   },
+  "context": {
+    "log": true,
+    "prompt_facts": 20,
+    "prompt_fact_chars": 3000,
+    "topic_days": 14,
+    "tidy": true
+  },
+  "fast_chat": {
+    "enabled": false,
+    "model": "",
+    "max_words": 25,
+    "casual": [],
+    "work": [],
+    "no_thinking": true
+  },
   "outside_leeway": true,
   "carry_outside_caution": true,
   "free_page_reads": true,
@@ -69,6 +107,15 @@
   "mcp_lookups": false,
   "status_hostname": "",
   "status_port": 8779,
+  "pc_reports": {
+    "enabled": true,
+    "public": true,
+    "stale_seconds": 180,
+    "low_disk_percent": 10,
+    "forget_days": 7,
+    "key_check_url": "http://127.0.0.1:8700",
+    "key_check_host": "api.spherein.space"
+  },
   "captcha_hostname": "",
   "captcha_port": 8783,
   "captcha_cooldown": {
@@ -191,7 +238,15 @@
     "max_rounds": 40,
     "short_status": true,
     "stop_hotkey": "ctrl+alt+esc",
-    "yield_to_user": true
+    "yield_to_user": true,
+    "read_controls": true,
+    "controls_limit": 80,
+    "controls_seconds": 1.5,
+    "private": false,
+    "raw_clicks": "anywhere"
+  },
+  "instant_commands": {
+    "enabled": false
   },
   "telegram": {
     "token_file": "",

@@ -40,6 +40,12 @@ NO_GL = """(() => { const real = HTMLCanvasElement.prototype.getContext; window.
   HTMLCanvasElement.prototype.getContext = function (kind, ...rest) {
     return window.glOff && /webgl/.test(kind) ? null : real.call(this, kind, ...rest); }; })()"""
 
+# Her frames throw while window.broken is above 0 (each frame that throws takes one off), as a
+# graphics or rig error would. THROW_SHARED makes the ticker that moves the rig throw once.
+THROW = """(() => { const draw = PIXI.Renderer.prototype.render;
+  PIXI.Renderer.prototype.render = function (...a) { if (window.broken > 0) { window.broken--; throw new Error('frame broke'); } return draw.apply(this, a); };
+  window.THROW_SHARED = () => { let once = true; PIXI.Ticker.shared.add(() => { if (once) { once = false; throw new Error('rig broke'); } }); }; })()"""
+
 
 class AvatarRecovery(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
@@ -195,6 +201,54 @@ class AvatarRecovery(unittest.IsolatedAsyncioTestCase):
         await self.on_stage(10, "at the start")
         await page.wait_for_timeout(1500)
         self.assertLessEqual((await self.quality())["drawing"], 66)       # frames a second she is drawn at
+
+    # Gone with her graphics context alive and nothing in the log (2026-12-20, in the Market Wall):
+    # the keeper only looked for a lost context. One frame that throws ends Pixi's ticker for good
+    # (it asks for the next frame after drawing this one), and a body drawn blank looked fine.
+    async def test_a_frame_that_throws_does_not_stop_her_drawing(self):
+        page = await self.open()
+        await page.evaluate("start()")
+        await self.on_stage(10, "at the start")
+        await page.evaluate(THROW + "; window.broken = 1")
+        await page.wait_for_timeout(3000)
+        self.assertGreater((await self.quality())["drawing"], 20)
+        await page.evaluate("broken = 0; THROW_SHARED()")
+        await page.wait_for_timeout(3000)
+        self.assertGreater((await self.quality())["moving"], 20)    # the rig is moved again too
+        self.assertEqual([line for line in await self.log() if line.startswith("problem")], [])
+
+    async def test_drawing_that_keeps_failing_is_rebuilt_and_the_reason_logged(self):
+        page = await self.open()
+        await page.evaluate("start()")
+        await self.on_stage(10, "at the start")
+        await page.evaluate(THROW + "; window.broken = Infinity")
+        await self.logged("problem 1: stopped drawing: frame broke", seconds=10)
+        await page.evaluate("broken = 0")
+        await self.on_stage(20, "once her frames could be drawn again")
+        await self.logged("back after 1")
+
+    async def test_drawn_blank_with_the_context_alive_is_rebuilt(self):
+        # Her pictures gone from the card while the context stays: nothing of her reaches the canvas.
+        page = await self.open()
+        await page.evaluate("start()")
+        await self.on_stage(10, "at the start")
+        await page.evaluate("""window.blank = true; { const draw = PIXI.live2d.Live2DModel.prototype._render;
+          PIXI.live2d.Live2DModel.prototype._render = function (...a) { if (!window.blank) return draw.apply(this, a); }; }""")
+        await self.logged("problem 1: was drawn blank", seconds=25)
+        await page.evaluate("blank = false")
+        await self.on_stage(20, "once she could be drawn again")
+        await self.logged("back after 1")
+
+    async def test_out_of_sight_is_neither_stalled_nor_blank(self):
+        # Behind the Market Wall's charts she is not drawn at all, on purpose.
+        page = await self.open()
+        await page.evaluate("start()")
+        await self.on_stage(10, "at the start")
+        await page.evaluate("Avatar.setVisible(false)")
+        await page.wait_for_timeout(20000)
+        await page.evaluate("Avatar.setVisible(true)")
+        await self.on_stage(5, "shown again")
+        self.assertEqual([line for line in await self.log() if line.startswith("problem")], [])
 
     async def test_load_alone_still_shows_her(self):
         # The call view (discord/view.html) builds her once with Avatar.load and no keeper.

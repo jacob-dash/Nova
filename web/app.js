@@ -912,7 +912,7 @@ function modelRole(role) {
   const about = () => modelInfo.providers.find((p) => p.id === provider.value);
   const arrange = (saved) => {
     const claude = about().kind === 'claude';
-    for (const node of own) node.hidden = claude;
+    for (const node of own) node.hidden = claude || about().managed;   // managed: Nova runs the server
     list.replaceChildren(...(claude ? modelInfo.claude_models : []).map((m) => el('option', { value: m })));
     const local = /^https?:\/\/(127\.0\.0\.1|localhost)[:/]/.test(url.value);
     key.placeholder = saved?.has_key ? 'saved; leave empty to keep it' : local ? 'not needed for a local server' : 'paste the API key';
