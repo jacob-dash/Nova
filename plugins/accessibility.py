@@ -1,19 +1,15 @@
 """Read and operate Windows UI Automation controls by verified runtime id."""
 import json
-import re
 import sys
 import threading
 
 import _win
 
 from app import toolkit
+from app.screen_controls import DANGER as _DANGER   # the same words desktop_live's name check uses
 
 _snapshots = {}
 _lock = threading.Lock()
-# Control names that delete, buy, send or change settings when pressed: asked about, as a click on them would be.
-_DANGER = re.compile(r"\b(delete|remove|erase|discard|uninstall|format|reset|wipe|buy|pay|purchase|order|checkout|"
-                     r"subscribe|donate|transfer|send|post|publish|submit|reply|forward|sign out|log ?out|shut ?down|"
-                     r"restart|apply|install|allow|grant|confirm|agree|accept)\b", re.IGNORECASE)
 
 
 def _risk(args, ctx):

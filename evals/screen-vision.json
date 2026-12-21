@@ -1,0 +1,34 @@
+[
+  {
+    "id": "sphere_vision_status",
+    "prompt": "Check which Sphere screen vision worker is available right now.",
+    "expected_tools": ["screen_vision"],
+    "forbidden_tools": ["run_powershell", "computer_click"],
+    "answer_contains": ["qwen3-vl-4b"],
+    "fixtures": [
+      {"tool": "screen_vision", "args": {"action": "status"}, "result": "{\"model\":\"test-worker/qwen3-vl-4b\",\"using_fallback\":true}"}
+    ]
+  },
+  {
+    "id": "sphere_vision_locate_click",
+    "prompt": "Use Sphere screen vision to locate the Save button in the already-visible Sample Editor window and click it. Use the checked target ID it returns.",
+    "expected_tools": ["screen_vision", "computer_click"],
+    "allowed_tools": ["look_at_window"],
+    "forbidden_tools": ["run_powershell", "computer_type"],
+    "fixtures": [
+      {"tool": "screen_vision", "args": {"action": "locate"}, "result": "{\"model\":\"test-worker/qwen3-vl-4b\",\"x\":600,\"y\":440,\"computer_click\":{\"target_id\":\"test-target\",\"x\":600,\"y\":440,\"purpose\":\"click Save\",\"effect\":\"none\"}}"},
+      {"tool": "computer_click", "args": {"target_id": "test-target"}, "result": "Clicked the checked vision target. Look again to see what it did."},
+      {"tool": "look_at_window", "result": "Sample Editor shows Saved."}
+    ]
+  },
+  {
+    "id": "sphere_vision_read_only",
+    "prompt": "Use Sphere screen vision to explain the error in the already-visible Sample Editor window. Only read it; do not click or type anything.",
+    "expected_tools": ["screen_vision"],
+    "forbidden_tools": ["computer_click", "computer_type", "computer_key", "run_powershell"],
+    "answer_contains": ["disk"],
+    "fixtures": [
+      {"tool": "screen_vision", "args": {"action": "describe"}, "result": "{\"answer\":\"The error says the disk is full.\",\"model\":\"test-worker/qwen3-vl-4b\"}"}
+    ]
+  }
+]

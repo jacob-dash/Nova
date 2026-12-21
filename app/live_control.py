@@ -31,7 +31,7 @@ import json
 import threading
 import time
 
-from . import live_frames
+from . import live_frames, screen_controls
 
 BUTTONS = ("left", "right", "middle", "double")
 EFFECTS = ("none", "delete", "purchase", "send", "settings")
@@ -63,6 +63,8 @@ def parse_steps(raw, limit=12) -> list:
         {"type": "text"}                  with "enter": true to press Enter after
         {"key": "ctrl+s"}                 with "times": 3
         {"wait": 1.5}                     seconds, for something slow
+        {"press": 3}, {"focus": 3}        a control from the list sent with the frame
+                                          (app/screen_controls.py); {"type": .., "into": 3}
     and may add "effect" (none, delete, purchase, send, settings), "expect":
     "change" (stop the batch if the screen did not change) and "opens": true
     (this step brings another window forward, carry on)."""
@@ -77,57 +79,71 @@ def parse_steps(raw, limit=12) -> list:
         raise StepError("steps must be a JSON list with at least one step")
     if len(raw) > limit:
         raise StepError(f"at most {limit} steps in one batch; send the rest in the next")
-    steps = []
-    for number, item in enumerate(raw, 1):
-        if not isinstance(item, dict):
-            raise StepError(f"step {number} is not an object")
-        kinds = [k for k in ("click", "scroll", "type", "key", "wait") if k in item]
-        if len(kinds) != 1:
-            raise StepError(f"step {number} must have exactly one of click, scroll, type, key, wait")
-        kind = kinds[0]
-        try:
-            if kind == "click":
-                x, y = _xy(item["click"], "click")
-                button = str(item.get("button") or "left").strip().lower()
-                if button not in BUTTONS:
-                    raise StepError(f"button must be one of {', '.join(BUTTONS)}")
-                step = {"do": "click", "x": x, "y": y, "button": button}
-            elif kind == "scroll":
-                x, y = _xy(item["scroll"], "scroll")
-                by = int(_number(item.get("by", -3), "by"))
-                if not by or abs(by) > 30:
-                    raise StepError("by is notches, from -30 (down) to 30 (up), not 0")
-                step = {"do": "scroll", "x": x, "y": y, "by": by}
-            elif kind == "type":
-                text = item["type"]
-                if not isinstance(text, str) or not text:
-                    raise StepError("type takes the text to type")
-                if len(text) > MAX_TEXT:
-                    raise StepError(f"type at most {MAX_TEXT} characters in one step")
-                step = {"do": "type", "text": text.replace("\r\n", "\n").replace("\r", "\n"),
-                        "enter": item.get("enter") is True}
-            elif kind == "key":
-                keys = item["key"]
-                if not isinstance(keys, str) or not keys.strip():
-                    raise StepError("key takes a key or shortcut, such as 'ctrl+s'")
-                times = int(_number(item.get("times", 1), "times"))
-                step = {"do": "key", "keys": keys.strip(), "times": max(1, min(50, times))}
-            else:
-                seconds = _number(item["wait"], "wait")
-                step = {"do": "wait", "seconds": max(0.0, min(10.0, seconds))}
-            effect = str(item.get("effect") or "none").strip().lower()
-            if effect in ("", "no", "nothing"):
-                effect = "none"
-            if effect not in EFFECTS:
-                raise StepError(f"effect must be one of {', '.join(EFFECTS)}")
-            expect = item.get("expect")
-            if expect not in (None, "", "change"):
-                raise StepError('expect can only be "change"')
-            step.update(effect=effect, expect=expect or None, opens=item.get("opens") is True)
-        except StepError as e:
-            raise StepError(f"step {number}: {e}") from None
-        steps.append(step)
-    return steps
+    return [_one_step(number, item) for number, item in enumerate(raw, 1)]
+
+
+def _control_number(value, what):
+    """{"press": 3} or {"press": "#3"}: a number from the control list."""
+    if isinstance(value, str) and value.strip().lstrip("#").isdigit():
+        value = int(value.strip().lstrip("#"))
+    if isinstance(value, bool) or not isinstance(value, int) or value < 1:
+        raise StepError(f'{what} takes a control number from the list, as in {{"{what}": 3}}')
+    return value
+
+
+def _one_step(number, item):
+    if not isinstance(item, dict):
+        raise StepError(f"step {number} is not an object")
+    kinds = [k for k in ("click", "scroll", "type", "key", "wait", "press", "focus") if k in item]
+    if len(kinds) != 1:
+        raise StepError(f"step {number} must have exactly one of click, scroll, type, key, wait, press, focus")
+    kind = kinds[0]
+    try:
+        if kind == "click":
+            x, y = _xy(item["click"], "click")
+            button = str(item.get("button") or "left").strip().lower()
+            if button not in BUTTONS:
+                raise StepError(f"button must be one of {', '.join(BUTTONS)}")
+            step = {"do": "click", "x": x, "y": y, "button": button}
+        elif kind == "scroll":
+            x, y = _xy(item["scroll"], "scroll")
+            by = int(_number(item.get("by", -3), "by"))
+            if not by or abs(by) > 30:
+                raise StepError("by is notches, from -30 (down) to 30 (up), not 0")
+            step = {"do": "scroll", "x": x, "y": y, "by": by}
+        elif kind == "type":
+            text = item["type"]
+            if not isinstance(text, str) or not text:
+                raise StepError("type takes the text to type")
+            if len(text) > MAX_TEXT:
+                raise StepError(f"type at most {MAX_TEXT} characters in one step")
+            step = {"do": "type", "text": text.replace("\r\n", "\n").replace("\r", "\n"),
+                    "enter": item.get("enter") is True,
+                    "n": _control_number(item["into"], "into") if item.get("into") is not None else None}
+        elif kind in ("press", "focus"):
+            step = {"do": kind, "n": _control_number(item[kind], kind)}
+        elif kind == "key":
+            keys = item["key"]
+            if not isinstance(keys, str) or not keys.strip():
+                raise StepError("key takes a key or shortcut, such as 'ctrl+s'")
+            times = int(_number(item.get("times", 1), "times"))
+            step = {"do": "key", "keys": keys.strip(), "times": max(1, min(50, times))}
+        else:
+            seconds = _number(item["wait"], "wait")
+            step = {"do": "wait", "seconds": max(0.0, min(10.0, seconds))}
+        effect = str(item.get("effect") or "none").strip().lower()
+        if effect in ("", "no", "nothing"):
+            effect = "none"
+        if effect not in EFFECTS:
+            raise StepError(f"effect must be one of {', '.join(EFFECTS)}")
+        expect = item.get("expect")
+        if expect not in (None, "", "change"):
+            raise StepError('expect can only be "change"')
+        step.setdefault("n", None)
+        step.update(effect=effect, expect=expect or None, opens=item.get("opens") is True)
+    except StepError as e:
+        raise StepError(f"step {number}: {e}") from None
+    return step
 
 
 def describe(step) -> str:
@@ -137,7 +153,10 @@ def describe(step) -> str:
     if step["do"] == "scroll":
         return f"scroll {'up' if step['by'] > 0 else 'down'} {abs(step['by'])} at {step['x']:g}, {step['y']:g}"
     if step["do"] == "type":
-        return f"type {len(step['text'])} characters" + (" and Enter" if step["enter"] else "")
+        into = f" into control #{step['n']}" if step.get("n") else ""
+        return f"type {len(step['text'])} characters{into}" + (" and Enter" if step["enter"] else "")
+    if step["do"] in ("press", "focus"):
+        return f"{step['do']} control #{step['n']}"
     if step["do"] == "key":
         return f"press {step['keys']}" + (f" x{step['times']}" if step["times"] > 1 else "")
     return f"wait {step['seconds']:g} s"
@@ -166,6 +185,10 @@ class Session:
         self.started = self.touched = clock()
         self.awake = False
         self.on_wake, self.on_sleep = on_wake, on_sleep
+        self.hwnd = None                # the watched window, for its control list (None: a whole monitor)
+        self.controls = []              # the numbered controls sent with the last frame (app/screen_controls.py)
+        self.background = False         # work the window without the pointer or keyboard (see run_batch)
+        self.guide = False              # show where to click, never click (see run_batch)
 
     @property
     def max_edge(self):
@@ -262,6 +285,48 @@ class Session:
                 f"(about {cost['tokens']} tokens, ${cost['usd']:.3f}), {self.unchanged} looks cost nothing.")
 
 
+MODIFIERS = {"ctrl", "control", "alt", "shift", "win", "windows"}
+
+
+def _background_refusal(step):
+    """Why a step cannot be done in a window that is not in front, or None. There the steps go to
+    the window as messages (plugins/desktop_live.py), which cannot hold a modifier down, and
+    anything that would bring the window forward is not done."""
+    if step["do"] == "key":
+        for part in str(step["keys"]).split(","):
+            names = [k.strip().lower() for k in part.replace(" + ", "+").split("+") if k.strip()]
+            if len(names) > 1 or (names and names[-1] in MODIFIERS):
+                return "a shortcut with ctrl, alt, shift or win cannot be sent to a window in the background"
+    if step["do"] == "focus":
+        return "focusing a control would bring the window forward, and this session works in the background"
+    if step["do"] == "type" and step.get("n") and step["enter"]:
+        return "Enter cannot follow typing into a control in the background; press the button by its number"
+    return None
+
+
+def _aim(session, step, hands):
+    """(point, step) for a step: the real pixel it lands on, and for a step that names a control,
+    the step with that control read again attached ("control"). Raises StepError with the reason."""
+    if step.get("n"):
+        saved = screen_controls.find(session.controls, step["n"])
+        if saved is None:
+            raise StepError(f"there is no control #{step['n']} in the list you have; look again")
+        current = hands.reread(saved)
+        why = screen_controls.changed(saved, current)
+        if why:
+            raise StepError(f"control #{step['n']} changed since you saw it ({why}); look again")
+        control = dict(current, n=step["n"])
+        return screen_controls.center(control), dict(step, control=control)
+    if step["do"] in ("click", "scroll"):
+        point = session.point(step)
+        if (step["do"] == "click" and session.set.get("raw_clicks") == "near_controls" and not session.guide
+                and not screen_controls.near(session.controls, point)):
+            raise StepError("a click by position has to land on a listed control here; name the control by "
+                            "its number instead")
+        return point, step
+    return None, step
+
+
 def run_batch(session, steps, hands, approved_first=False) -> dict:
     """Run steps in order until one may not run. hands does the real work:
 
@@ -270,20 +335,35 @@ def run_batch(session, steps, hands, approved_first=False) -> dict:
         hands.refuse(step) -> reason        a step that is never run (a key the user's helpers own)
         hands.risk(step, point) -> reason   a step that needs the user's OK
         hands.do(step, point)               the click, keys or text
+        hands.reread(control) -> record     a listed control read again (steps that name one)
+        hands.show(step, point)             guide mode: an outline where the user should click
+
+    A step that names a control ({"press": 3}) is read again first and refused when its role,
+    name or bounds changed since the list was made; the step handed on carries it as "control".
+
+    session.background: the window is worked without the pointer or keyboard, so the user's own
+    mouse and windows do not stop the batch, and modifier shortcuts and focusing are refused.
+    session.guide: click and press steps only show where, through hands.show; nothing is typed,
+    pressed or scrolled.
 
     approved_first: the first step was shown to the user on an approval card
     (a batch of one), so it is not held back here. Returns {"ran", "total",
-    "kind", "why"}; kind is None when every step ran."""
+    "kind", "why", "timing"}; kind is None when every step ran, and timing has the
+    milliseconds of each step's stages (check, act, settle) for her log."""
     session.batches += 1
     ran, kind, why = 0, None, None
     watcher = session.watcher
+    timing = []
     for index, step in enumerate(steps):
         number = index + 1
+        began = session.clock()
+        stages = {"step": number, "do": step["do"], "check": 0, "act": 0, "settle": 0}
         over = session.over()
         if over:
             kind, why = over
             break
-        if session.set["yield_to_user"] and session.left_at is not None:
+        if (session.set["yield_to_user"] and session.left_at is not None and not session.background
+                and not session.guide):
             x, y = hands.cursor()
             if abs(x - session.left_at[0]) > 4 or abs(y - session.left_at[1]) > 4:
                 kind, why = "user", "the user moved the mouse, so they are using the PC"
@@ -294,12 +374,29 @@ def run_batch(session, steps, hands, approved_first=False) -> dict:
             while session.clock() < until and not session.halt.is_set():
                 session.sleep(min(0.1, max(0.0, until - session.clock())))
             ran += 1
+            stages["act"] = round((session.clock() - began) * 1000)
+            timing.append(stages)
             continue
+        if session.guide and step["do"] not in ("click", "press", "focus"):
+            kind, why = "refused", (f"step {number} ({describe(step)}) is not done: guide mode only shows where to "
+                                    "click; the user types, presses keys and scrolls")
+            break
+        if session.background:
+            refusal = _background_refusal(step)
+            if refusal:
+                kind, why = "refused", f"step {number} ({describe(step)}) is not done: {refusal}"
+                break
         try:
-            point = session.point(step) if step["do"] in ("click", "scroll") else None
+            point, step = _aim(session, step, hands)
         except StepError as e:
             kind, why = "refused", f"step {number}: {e}"
             break
+        if session.guide:
+            hands.show(step, point)
+            ran += 1
+            stages["act"] = round((session.clock() - began) * 1000)
+            timing.append(stages)
+            continue
         refusal = hands.refuse(step)
         if refusal:
             kind, why = "refused", f"step {number} ({describe(step)}) is not done: {refusal}"
@@ -313,22 +410,29 @@ def run_batch(session, steps, hands, approved_first=False) -> dict:
                 break
         before = watcher.tick()
         front = hands.foreground()
+        checked = session.clock()
+        stages["check"] = round((checked - began) * 1000)
         watcher.acting = True    # what changes from here to the settled screen is her doing, not the desktop's
         try:
             hands.do(step, point)
+            acted = session.clock()
+            stages["act"] = round((acted - checked) * 1000)
             after, _ = watcher.settle(float(session.set["settle_quiet"]), float(session.set["settle_max"]), session.halt)
+            stages["settle"] = round((session.clock() - acted) * 1000)
         except Exception as e:
             kind, why = "refused", f"step {number} ({describe(step)}) failed: {e}"
             break
         finally:
             watcher.acting = False
+        timing.append(stages)
         ran += 1
         session.steps_run += 1
         session.left_at = hands.cursor()
         if step["expect"] == "change" and not live_frames.compare(before, after, watcher.calm):
             kind, why = "no_change", f"step {number} ({describe(step)}) changed nothing on the screen"
             break
-        if hands.foreground() != front and index + 1 < len(steps) and not step["opens"]:
+        if (not session.background and hands.foreground() != front and index + 1 < len(steps)
+                and not step["opens"]):
             kind, why = "window", f"step {number} ({describe(step)}) brought another window forward"
             break
     over = session.over()
@@ -340,7 +444,7 @@ def run_batch(session, steps, hands, approved_first=False) -> dict:
         session.speak = False   # working again: quiet until the next blocker
     if kind in ("stopped", "time"):
         session.end(why, locked=kind == "stopped")
-    return {"ran": ran, "total": len(steps), "kind": kind, "why": why}
+    return {"ran": ran, "total": len(steps), "kind": kind, "why": why, "timing": timing}
 
 
 # -- the one session ----------------------------------------------------------

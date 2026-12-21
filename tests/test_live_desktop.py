@@ -311,7 +311,7 @@ class StepTests(unittest.TestCase):
         self.assertEqual([s["do"] for s in steps], ["click", "click", "scroll", "type", "key", "wait"])
         self.assertEqual(steps[1]["button"], "double")
         self.assertEqual(steps[3], {"do": "type", "text": "hi\nthere", "enter": True, "effect": "none",
-                                    "expect": None, "opens": False})
+                                    "expect": None, "opens": False, "n": None})
         self.assertEqual(steps[5]["expect"], "change")
         self.assertEqual(len(live_control.parse_steps([{"key": "f5"}])), 1)       # a real list is fine too
         self.assertEqual(len(live_control.parse_steps({"key": "f5"})), 1)         # and so is one bare step

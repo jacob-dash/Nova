@@ -28,9 +28,10 @@ in config.json lists them.
 The mouse, the keyboard and the checks themselves are in _input.py, which
 desktop_live.py (batches of steps, see app/live_control.py) uses too."""
 import _input
+import _uia
 import _win
 
-from app import toolkit
+from app import screen_controls, toolkit, vision_targets, uia_target
 
 MAX_TEXT = _input.MAX_TEXT
 _where = _input.where
@@ -42,6 +43,22 @@ def _declared(args):
 
 def _point(args, ctx):
     """The real screen pixel a click is aimed at, and a word on how it was read."""
+    if args.get("target_id"):
+        token = str(args["target_id"])
+        target = vision_targets.get(token)
+        region, hwnd = target["region"], target["window"]
+        if hwnd is not None:
+            now = _win.describe(hwnd)
+            if now["minimized"]:
+                raise ValueError("Vision target window is minimized; locate it again.")
+            region = (now["left"], now["top"], now["width"], now["height"])
+        elif not any(tuple(m[k] for k in ("left", "top", "width", "height")) == region for m in _win.monitors()):
+            raise ValueError("Monitor layout changed; locate the control again.")
+        image = _win.grab(*region)
+        x, y = vision_targets.verify(token, image, region, hwnd)
+        if target.get("uia"):
+            uia_target.revalidate(target["uia"], region)
+        return x, y, "at the checked vision target"
     x, y = float(args["x"]), float(args["y"])
     if args.get("window"):
         window = _win.find(str(args["window"]))
@@ -75,7 +92,8 @@ def _click_risk(args, ctx):
     if button.lower().startswith("scroll"):
         return None
     x, y, _ = _point(args, ctx)
-    return _input.click_risk(x, y, button)
+    # The window's kind first, then the name of the control the click lands on (Cancel never asks).
+    return _input.click_risk(x, y, button) or screen_controls.name_risk(_uia.at_point(x, y))
 
 
 @toolkit.tool(
@@ -87,6 +105,7 @@ def _click_risk(args, ctx):
     {
         "x": ("number", "Pixels from the left edge of the screenshot"),
         "y": ("number", "Pixels from the top edge of the screenshot"),
+        "target_id": ("string", "Optional checked target returned by screen_vision locate; overrides coordinate mapping"),
         "window": ("string", "The window whose picture the position was read from, by title or program name"),
         "monitor": ("integer", "Or the monitor whose screenshot it was read from: 1 is the leftmost"),
         "button": ("string", "Optional. left (default), right, middle, double, scroll_up or scroll_down"),
@@ -98,14 +117,10 @@ def _click_risk(args, ctx):
     approval="ask",
     risk=_click_risk,
     keywords=["click", "press", "type", "scroll", "select", "drag", "mouse", "keyboard", "cursor"],
-    guide="To work the user's PC by hand for several steps, use desktop_live "
-    "(find_tools): it runs batches and watches the screen. For one step "
-    "use computer_click, computer_type or computer_key: take a picture with "
-    "look_at_window (or look_at_screen), read the position from it, act, look "
-    "again; never guess a position. Fill in 'effect' truthfully: anything "
-    "that deletes, buys, sends a message or changes a system setting needs the "
-    "user's OK, which they are asked for; if they say no, stop. Never type a "
-    "password or a card number. Prefer a purpose-built tool when there is one.",
+    guide="For batches find desktop_live; for Sphere vision targeting find screen_vision and use its target_id. "
+    "Otherwise read positions from look_at_window or look_at_screen; never guess. Act, then look again. "
+    "Set effect honestly: deleting, buying, sending and settings require approval; stop if refused. "
+    "Never type passwords or card numbers. Prefer purpose-built tools.",
 )
 def computer_click(args, ctx):
     x, y, frame = _point(args, ctx)
@@ -113,10 +128,14 @@ def computer_click(args, ctx):
     window = _win.window_at(x, y)
     if button in ("scroll_up", "scroll_down"):
         notches = max(1, min(30, int(args.get("amount") or 3)))
+        if args.get("target_id"):
+            vision_targets.consume(str(args["target_id"]))
         _input.scroll_at(x, y, notches if button == "scroll_up" else -notches)
         return f"Scrolled {button[7:]} {notches} notches over {_where(window)}."
     if button not in _input.BUTTON_FLAGS:
         return f"Error: unknown button '{button}'."
+    if args.get("target_id"):
+        vision_targets.consume(str(args["target_id"]))
     _input.click_at(x, y, button)
     return (f"Clicked ({button}) {frame} at {args['x']:g}, {args['y']:g}, which is screen pixel {x}, {y}, "
             f"in {_where(window)}. Look again to see what it did.")
