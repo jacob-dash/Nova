@@ -166,3 +166,63 @@ def sensitive(window: dict):
         if re.search(pattern, text):
             return danger
     return None
+
+
+# ------------------------------------------------------------ background ----
+# desktop_live's background sessions (plugins/desktop_live.py) see and work one window without
+# bringing it forward: the capture is the window's own drawing (PrintWindow), and input goes to it
+# as window messages (_input.post_*), never through the pointer or the keyboard.
+user32.PrintWindow.argtypes = [wintypes.HWND, wintypes.HDC, wintypes.UINT]
+user32.GetDC.restype = wintypes.HDC
+user32.GetDC.argtypes = [wintypes.HWND]
+user32.ReleaseDC.argtypes = [wintypes.HWND, wintypes.HDC]
+_gdi = ctypes.windll.gdi32
+_gdi.CreateCompatibleDC.restype = wintypes.HDC
+_gdi.CreateCompatibleDC.argtypes = [wintypes.HDC]
+_gdi.CreateCompatibleBitmap.restype = wintypes.HBITMAP
+_gdi.CreateCompatibleBitmap.argtypes = [wintypes.HDC, ctypes.c_int, ctypes.c_int]
+_gdi.SelectObject.restype = wintypes.HGDIOBJ
+_gdi.SelectObject.argtypes = [wintypes.HDC, wintypes.HGDIOBJ]
+_gdi.DeleteObject.argtypes = [wintypes.HGDIOBJ]
+_gdi.DeleteDC.argtypes = [wintypes.HDC]
+_gdi.GetDIBits.argtypes = [wintypes.HDC, wintypes.HBITMAP, wintypes.UINT, wintypes.UINT, ctypes.c_void_p,
+                           ctypes.c_void_p, wintypes.UINT]
+
+
+def root_at(x: int, y: int):
+    """(the window right under a real screen pixel, the top-level window it belongs to)."""
+    hwnd = user32.WindowFromPoint(wintypes.POINT(int(x), int(y)))
+    return hwnd, (user32.GetAncestor(hwnd, 2) if hwnd else None)
+
+
+def print_window(hwnd):
+    """(picture, left, top): the window as it draws itself, even when other windows cover it,
+    cut to its visible frame. Raises RuntimeError when Windows will not draw it."""
+    from PIL import Image
+
+    outer = wintypes.RECT()
+    user32.GetWindowRect(hwnd, ctypes.byref(outer))
+    width, height = outer.right - outer.left, outer.bottom - outer.top
+    if width < 8 or height < 8:
+        raise RuntimeError("the watched window is minimized or closed")
+    screen = user32.GetDC(None)
+    memory = _gdi.CreateCompatibleDC(screen)
+    bitmap = _gdi.CreateCompatibleBitmap(screen, width, height)
+    old = _gdi.SelectObject(memory, bitmap)
+    try:
+        if not user32.PrintWindow(hwnd, memory, 2):   # PW_RENDERFULLCONTENT: windows drawn by the GPU too
+            raise RuntimeError("the window would not draw itself")
+        header = (ctypes.c_uint32 * 10)(40, width, (-height) & 0xFFFFFFFF, 1 | (32 << 16), 0, 0, 0, 0, 0, 0)
+        pixels = ctypes.create_string_buffer(width * height * 4)
+        if not _gdi.GetDIBits(memory, bitmap, 0, height, pixels, header, 0):
+            raise RuntimeError("the window's picture could not be read")
+    finally:
+        _gdi.SelectObject(memory, old)
+        _gdi.DeleteObject(bitmap)
+        _gdi.DeleteDC(memory)
+        user32.ReleaseDC(None, screen)
+    image = Image.frombuffer("RGB", (width, height), pixels.raw, "raw", "BGRX", 0, 1)
+    shown = describe(hwnd)   # the frame without the invisible resize border
+    box = (shown["left"] - outer.left, shown["top"] - outer.top,
+           shown["left"] - outer.left + shown["width"], shown["top"] - outer.top + shown["height"])
+    return image.crop(box), shown["left"], shown["top"]

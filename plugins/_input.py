@@ -202,3 +202,98 @@ def press(keys, repeat=1):
             _send(*[_key(m) for m in mods], _key(key), _key(key, True), *[_key(m, True) for m in reversed(mods)])
             time.sleep(0.05)
     return ", ".join(name for name, _, _ in parsed)
+
+
+# ------------------------------------------------------------ background ----
+# A desktop_live session in the background (plugins/desktop_live.py) works one window that is not
+# in front: clicks, scrolling, typing and plain keys are posted to it as window messages. The
+# pointer never moves and the keyboard is never used. A click or scroll goes only where the
+# window under the point belongs to that window; a modifier shortcut is never sent (a message
+# cannot hold ctrl down, so it would arrive as a plain key).
+class _GuiThreadInfo(ctypes.Structure):
+    _fields_ = [("size", wintypes.DWORD), ("flags", wintypes.DWORD), ("active", wintypes.HWND),
+                ("focus", wintypes.HWND), ("capture", wintypes.HWND), ("menu", wintypes.HWND),
+                ("move", wintypes.HWND), ("caret", wintypes.HWND), ("rect", wintypes.RECT)]
+
+
+_win.user32.PostMessageW.argtypes = [wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM]
+_win.user32.ScreenToClient.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.POINT)]
+_win.user32.GetGUIThreadInfo.argtypes = [wintypes.DWORD, ctypes.POINTER(_GuiThreadInfo)]
+POSTED_BUTTONS = {"left": (0x201, 0x202, 0x203, 0x1), "double": (0x201, 0x202, 0x203, 0x1),
+                  "right": (0x204, 0x205, 0x206, 0x2), "middle": (0x207, 0x208, 0x209, 0x10)}
+
+
+def _post(hwnd, message, wparam=0, lparam=0):
+    if not _win.user32.PostMessageW(hwnd, message, wparam, lparam):
+        raise RuntimeError("Windows would not pass the input to that window")
+
+
+def _owned(target, x, y):
+    """The window under the point, which must belong to the target window."""
+    under, root = _win.root_at(x, y)
+    if not under or root != target:
+        raise RuntimeError("another window is over that spot, so it cannot be worked in the background")
+    return under
+
+
+def _focus_of(target):
+    pid = wintypes.DWORD()
+    thread = _win.user32.GetWindowThreadProcessId(target, ctypes.byref(pid))
+    info = _GuiThreadInfo(size=ctypes.sizeof(_GuiThreadInfo))
+    if thread and _win.user32.GetGUIThreadInfo(thread, ctypes.byref(info)) and info.focus:
+        if _win.user32.GetAncestor(info.focus, 2) == target:
+            return info.focus
+    raise RuntimeError("no box in that window has the keyboard; type into a control by its number instead")
+
+
+def post_click(target, x, y, button="left"):
+    under = _owned(target, x, y)
+    point = wintypes.POINT(int(x), int(y))
+    _win.user32.ScreenToClient(under, ctypes.byref(point))
+    where = ((point.y & 0xFFFF) << 16) | (point.x & 0xFFFF)
+    down, up, double, held = POSTED_BUTTONS[button]
+    _post(under, 0x200, 0, where)   # WM_MOUSEMOVE: some controls light up before they take a click
+    _post(under, down, held, where)
+    _post(under, up, 0, where)
+    if button == "double":
+        _post(under, double, held, where)
+        _post(under, up, 0, where)
+
+
+def post_scroll(target, x, y, notches):
+    under = _owned(target, x, y)
+    where = ((int(y) & 0xFFFF) << 16) | (int(x) & 0xFFFF)   # WM_MOUSEWHEEL takes screen positions
+    _post(under, 0x20A, ((120 * int(notches)) & 0xFFFF) << 16, where)
+
+
+def _post_key(hwnd, vk):
+    scan = _win.user32.MapVirtualKeyW(vk, 0) & 0xFF
+    extended = (1 << 24) if vk in EXTENDED else 0
+    _post(hwnd, 0x100, vk, 1 | (scan << 16) | extended)
+    if vk == 0x0D:
+        _post(hwnd, 0x102, 0x0D, 1 | (scan << 16))
+    _post(hwnd, 0x101, vk, 1 | (scan << 16) | extended | (1 << 30) | (1 << 31))
+
+
+def post_text(target, text, enter=False):
+    focus = _focus_of(target)
+    for ch in text:
+        if ch == "\n":
+            _post_key(focus, 0x0D)
+            continue
+        units = ch.encode("utf-16-le")
+        for i in range(0, len(units), 2):
+            _post(focus, 0x102, int.from_bytes(units[i:i + 2], "little"), 1)
+    if enter:
+        _post_key(focus, 0x0D)
+
+
+def post_keys(target, keys, repeat=1):
+    parsed = combos(keys)
+    if any(mods or key in MODIFIERS.values() for _, mods, key in parsed):
+        raise RuntimeError("a shortcut with ctrl, alt, shift or win cannot be sent to a window in the background")
+    focus = _focus_of(target)
+    for _ in range(max(1, min(50, int(repeat)))):
+        for _, _, key in parsed:
+            _post_key(focus, key)
+    return ", ".join(name for name, _, _ in parsed)

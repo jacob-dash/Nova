@@ -65,6 +65,11 @@ DEFAULTS = {
     "short_status": True,        # she speaks at the start, on a blocker and at the end only
     "stop_hotkey": "ctrl+alt+esc",
     "yield_to_user": True,       # a batch stops when the user moves the mouse
+    "read_controls": True,       # a watched window's UI Automation controls go beside each frame, numbered
+    "controls_limit": 80,        # at most this many of them
+    "controls_seconds": 1.5,     # reading them gives up after this long (the frame goes without the list)
+    "private": False,            # paint over every text field in frames (password fields always are)
+    "raw_clicks": "anywhere",    # or "near_controls": a click by position must land on a listed control
 }
 
 

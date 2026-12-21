@@ -100,6 +100,7 @@ SOURCE_WHEN = {
 # is in exactly one of SOURCES, SOURCE_WHEN, OWN_RESULTS and PATH_SOURCES (tests/test_taint.py), and a
 # tool in none of them, such as a new plugin nobody sorted yet, counts as a source (fail closed).
 OWN_RESULTS = {
+    "screen_vision",  # a desktop observation, as look_at_screen; no action proposals are executed
     "trigger_manage",   # its results carry owner-written text and numbers only (app/triggers.py)
     "anime_site", "app_bookmark", "approval_rules", "background_task", "briefing_schedule", "bug_hunt",
     "canary_manage", "cancel_reminder", "case_report", "computer_click", "computer_key", "computer_type",
@@ -188,6 +189,7 @@ ACTING_WHEN = {
 # Tools that change nothing that lasts beyond her own notes. Every tool is in exactly one of ACTING,
 # ACTING_WHEN and HARMLESS (tests/test_taint.py); a tool in none of them is held like ACTING.
 HARMLESS = {
+    "screen_vision",
     "ask_email", "blackbird_account_search", "browser_control", "capture_public_page", "car_rental", "case_report",
     "check_calendar", "check_email", "coding_agents", "crawl_site", "crypto_wallet_lookup", "daily_briefing",
     "discord_archive", "discord_public_search", "discord_user_lookup", "dnssec_observe", "domain_email_search",
@@ -545,12 +547,19 @@ def interacting(name: str, args) -> bool:
         return False   # refused by the tool itself before anything runs
 
 
+def _harmless_open(args) -> bool:
+    from .tools import harmless_open   # showing a folder: runs nothing, sends nothing
+    return harmless_open(args)
+
+
 def caution(name: str, args, seen=(), sources=(), said="", free_reads=False) -> str | None:
     """In a wary turn (outside text from an earlier turn is still in view): why this
     call must have the owner's OK first, or None when it may run as usual.
     sources, said: the leeway (see excused); left out, there is none."""
     if name == "open":
         target = str((args or {}).get("target") or "").strip().strip('"').lower()
+        if _harmless_open(args):
+            return None   # only shows a folder: nothing runs, nothing is sent
         if not target.startswith(("http://", "https://")):
             return CAUTION
     elif acts(name, args) and not excused(name, sources, said, args):
@@ -569,8 +578,10 @@ def refusal(name: str, args, seen=(), sources=(), said="", free_reads=False) -> 
     sources, said: the leeway (see excused); left out, there is none."""
     if name == "open":
         target = str((args or {}).get("target") or "").strip().strip('"').lower()
+        if _harmless_open(args):
+            return None   # only shows a folder: nothing runs, nothing is sent
         if not target.startswith(("http://", "https://")):
-            return HELD   # files and programs are not opened; a link may be, see below
+            return HELD   # files and programs are not opened; a folder or a link may be, see below
     elif acts(name, args) and not excused(name, sources, said, args):
         return HELD
     value = unseen_value(name, args, seen, said, free_reads)
