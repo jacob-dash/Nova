@@ -178,6 +178,32 @@ class Memory:
             self.mem["usage_recent"].append(row)
             self.db.submit("usage", self.db.uid(), now, str(model), *row[1:])
 
+    def usage_month(self):
+        """Totals for this calendar month (local time), the same fields as usage_totals plus "month"
+        ("YYYY-MM"). RAM keeps only the last USAGE_RECENT_DAYS of rows, so the part of the month older
+        than that is read from PostgreSQL once per month and load (it can't change), then kept.
+        Raises Unavailable while the database is down and that part is not known yet."""
+        today = datetime.now().date()
+        start = datetime.combine(today.replace(day=1), datetime.min.time()).timestamp()
+        with self.lock:
+            cut = float(self.mem.get("usage_cut") or 0.0)
+            recent = [r for r in self.mem["usage_recent"] if r[0] >= start]
+        key = (start, cut)
+        cached = getattr(self, "_month_base", None)
+        if not cached or cached[0] != key:
+            older = []
+            if cut > start:
+                older = [tuple(r) for r in self.db.query(
+                    "SELECT extract(epoch FROM ts)::float8, input, output, cache_write, cache_read, cost, covered "
+                    "FROM usage WHERE ts >= to_timestamp(%s) AND ts < to_timestamp(%s)", (start, cut))]
+            cached = self._month_base = (key, _usage_agg(older))
+        (calls, inp, outp, written, read, cost, unpriced, first,
+         sub_calls, covered, sub_tokens) = (v or 0 for v in _add_agg(cached[1], _usage_agg(recent)))
+        return {"month": today.strftime("%Y-%m"), "calls": calls, "input": inp + written + read, "output": outp,
+                "cache_write": written, "cache_read": read, "cost": cost, "unpriced_calls": unpriced,
+                "since": first or None, "subscription_calls": sub_calls, "subscription_tokens": sub_tokens,
+                "subscription_value": covered}
+
     def usage_totals(self):
         """Running totals, for today (since local midnight) and for all time."""
         midnight = datetime.combine(datetime.now().date(), datetime.min.time()).timestamp()

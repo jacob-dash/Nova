@@ -70,6 +70,12 @@ OPEN = ("waiting", "checking")
 FINISHED = ("solved", "expired", "blocked", "cancelled", "lost")
 RETRYABLE = ("expired", "lost", "cancelled")
 PORTAL_LOGIN = "/.sphere/login"
+# api.spherein.space (board card "API: captcha desk"): what the gateway may ask for a key's owner
+# (amr "api"; "write" too for the POST). Queue counts, the per-site figures and skipping one open
+# check; never the page, the live view, done/later/retry/cancel, nor a check's address, job or doing.
+# Checked with sphere_auth.amr_allows; an "api" assertion counts for nothing else, whatever
+# captcha_require_amr says.
+API_ROUTES = ("/api/stats", "/api/items", "POST /api/items/*/skip")
 
 # --------------------------------------------------------------- detection ----
 # Frames that are a check when they are visible on the page.
@@ -473,6 +479,18 @@ class Desk:
             live.owner = True
         self._finish(item_id, "cancelled", "Cancelled by the owner")
 
+    def skip(self, item_id):
+        """Give up one open check (api.spherein.space): the job is told "cancelled", like a cancel
+        from the page. A check that already ended is left as it is."""
+        row = self.item(item_id)
+        if not row or row["state"] not in OPEN:
+            return {"state": row["state"] if row else "lost", "skipped": False}
+        live = self._live.get(item_id)
+        if live:
+            live.owner = True
+        self._finish(item_id, "cancelled", "Skipped through the API")
+        return {"state": "cancelled", "skipped": True}
+
     def later(self, item_id):
         """Put a waiting item's expiry off by LATER_MS, up to LATER_CAP_MS after it was added."""
         row = self.item(item_id)
@@ -579,9 +597,21 @@ class Desk:
         for s in sorted(sites.values(), key=lambda s: (-s["checks"], -s["last_ms"]))[:40]:
             times = sorted(s.pop("times"))
             s["median_minutes"] = round(times[len(times) // 2] / 60000, 1) if times else None
+            s["median_seconds"] = round(times[len(times) // 2] / 1000) if times else None
             s["last_at"] = iso(s.pop("last_ms"))
             out.append(s)
-        return {"days": days, "sites": out}
+        # Today: since local midnight on this PC.
+        t = time.localtime()
+        midnight = int(time.mktime((t.tm_year, t.tm_mon, t.tm_mday, 0, 0, 0, 0, 0, -1)) * 1000)
+        today = {"since": iso(midnight), "checks": 0, "solved": 0, "gave_up": 0, "blocked": 0, "waiting": 0}
+        for r in rows:
+            if r["added_ms"] < midnight:
+                continue
+            today["checks"] += 1
+            key = ("solved" if r["state"] == "solved" else "blocked" if r["state"] == "blocked"
+                   else "waiting" if r["state"] in OPEN else "gave_up")
+            today[key] += 1
+        return {"days": days, "sites": out, "today": today}
 
     async def run(self):
         """Upkeep for as long as Nova runs (started by plugins/browser_control.py)."""
@@ -641,19 +671,30 @@ class Desk:
             return await app(scope, receive, send)
         return asgi
 
-    def vouched(self, headers):
-        """The gateway vouches (v2, this name, no guest, a security-key sign-in) for an owner."""
+    def _owner(self, headers):
+        """The verified assertion (v2, this name, no guest) when it is for an owner, else None."""
         token = headers.get("x-sphere-auth") or ""
         if not self.hostname or not self.owners or not token.startswith("v2."):
-            return False
+            return None
         try:
             who = sphere_auth.identity(token, None, guests=False, expect_host=self.hostname)
         except Exception:
+            return None
+        sub = str((who or {}).get("sub") or "")
+        return who if sub.isdigit() and int(sub) in self.owners else None
+
+    def vouched(self, headers):
+        """The gateway vouches (v2, this name, no guest, a security-key sign-in) for an owner.
+        An API-key assertion is never a sign-in here (api_vouched decides what it may do)."""
+        who = self._owner(headers)
+        if not who or sphere_auth.is_api(who):
             return False
-        if not who or (self.require_amr and not self.require_amr & {str(a) for a in who.get("amr") or ()}):
-            return False
-        sub = str(who.get("sub") or "")
-        return sub.isdigit() and int(sub) in self.owners
+        return not self.require_amr or bool(self.require_amr & {str(a) for a in who.get("amr") or ()})
+
+    def api_vouched(self, headers, method, path):
+        """The gateway calling for an owner's API key, on a request in API_ROUTES."""
+        who = self._owner(headers)
+        return bool(who) and sphere_auth.is_api(who) and sphere_auth.amr_allows(who, method, path, API_ROUTES)
 
     async def asgi(self, scope, receive, send):
         if self._app is None:
@@ -713,6 +754,11 @@ def build_app(desk, verify=None):
 
     async def listing(request):
         open_, done = desk.items()
+        if request.scope.get("sphere_api"):
+            # The API: open checks only, and never their address, job or what it was doing.
+            return j({"time": iso(now_ms()), "open": [
+                {"id": r["id"], "site": r["site"], "kind": r["kind"], "state": r["state"],
+                 "added_at": iso(r["added_ms"]), "expires_at": iso(deadline(r))} for r in open_]})
         return j({"open": [_view(r, desk) for r in open_], "recent": [_view(r, desk) for r in done],
                   "expire_minutes": EXPIRE_MS // 60000})
 
@@ -725,8 +771,10 @@ def build_app(desk, verify=None):
         if not row:
             return j({"error": "That check is not in the queue."}, 404)
         what = request.path_params["what"]
-        if what not in ("done", "cancel", "later", "retry"):
+        if what not in ("done", "cancel", "later", "retry", "skip"):
             return j({"error": "Nothing here."}, 404)
+        if what == "skip":
+            return j(desk.skip(item_id))
         if what == "retry":
             answer = await desk.retry(item_id)
             return j(answer, 409 if "error" in answer else 200)
@@ -793,6 +841,9 @@ def build_app(desk, verify=None):
                 response = j({"error": "Use the page's own buttons for that."}, 403)   # a write must come from the page itself
             else:
                 return await app(scope, receive, send)
+        elif desk.api_vouched(hdrs, method, path):
+            # The API gateway (no Origin: it is no browser page) on one of API_ROUTES.
+            return await app(dict(scope, sphere_api=True), receive, send)
         elif method in ("GET", "HEAD") and "text/html" in hdrs.get("accept", ""):
             response = RedirectResponse("/login", status_code=303, headers=headers)
         else:

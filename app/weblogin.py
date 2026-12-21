@@ -16,8 +16,9 @@ header is not consulted), lives at most about 60 seconds, carries an amr list
 without "guest" (Nova has no guest access), and sub is in github_user_ids. It
 must also name a sign-in made with a security key ("hwk" in amr; web_require_amr
 in config.json lists what counts, [] for any): the gateway asks for that already
-("requireAmr"), and here it keeps out a TV or enrolment session and the "api"
-assertions the gateway makes for its API keys should its config ever change. The
+("requireAmr"), and here it keeps out a TV or enrolment session. The "api"
+assertions the gateway makes for its API keys (api.spherein.space, scope nova) count
+only on the few GETs in API_ROUTES, whatever web_require_amr says. The
 gateway strips one a visitor sends. /login sends the browser on to the portal
 (/.sphere/login), and signing out is done at the portal.
 
@@ -43,6 +44,11 @@ LOCAL_ONLY_PATHS = ("/mcp", "/api/weblogin")
 # without credentials when the page is saved to its home screen. /healthz: {"ok": true, "boot": ...} for monitors.
 PUBLIC_PATHS = ("/healthz", "/manifest.json", "/icons/icon-192.png", "/icons/icon-512.png",
                 "/icons/apple-touch-icon.png", "/icons/favicon-32.png")
+# What the gateway's api.spherein.space may read for an API key with scope "nova" (amr ["api"], no
+# security key): these GETs, exact paths, any query. The gateway picks the fields it passes on
+# (no chat, memory, mail or prompt text). Everything else, and every socket, still needs "hwk",
+# whatever web_require_amr says. Checked with sphere_auth.amr_allows.
+API_ROUTES = ("/api/status", "/api/usage", "/api/plan-usage", "/api/t3/jobs", "/api/schedule", "/api/brief/text")
 # Scripts only from her own files: an injected <script> or inline handler does not
 # run. PixiJS 6 compiles shaders with new Function and the Cubism core uses
 # WebAssembly, hence the two eval allowances; nothing else needs them.
@@ -86,8 +92,10 @@ class Gate:
     def origin(self):
         return f"https://{self.hostname}"
 
-    def vouched(self, headers):
-        """Whether the gateway vouches (v2, for this name, not a guest) for an allowed account."""
+    def vouched(self, headers, method=None, path=None):
+        """Whether the gateway vouches (v2, for this name, not a guest) for an allowed account.
+        An API-key assertion (amr has "api") counts only for a method and path in API_ROUTES;
+        without them (a websocket) it never does."""
         if not self.hostname:
             return False
         token = headers.get(sphere_auth.HEADER) or ""
@@ -96,7 +104,12 @@ class Gate:
         # Pinned to her own name (not the Host header); guests and tokens without amr are refused.
         who = sphere_auth.identity(token, None, guests=False, expect_host=self.hostname)
         sub = str(who.get("sub") or "") if who else ""
-        if not who or (self.require_amr and not self.require_amr & {str(a) for a in who.get("amr") or ()}):
+        if not who:
+            return False
+        if sphere_auth.is_api(who):
+            if method is None or not sphere_auth.amr_allows(who, method, path or "", API_ROUTES):
+                return False
+        elif self.require_amr and not self.require_amr & {str(a) for a in who.get("amr") or ()}:
             return False
         return sub.isdigit() and int(sub) in self.allowed
 
@@ -121,7 +134,7 @@ class Gate:
         if request.headers.get("host", "").lower() != self.hostname or (origin is not None and origin != self.origin):
             return JSONResponse({"error": "forbidden"}, status_code=403, headers=HEADERS)
         path, method = request.url.path, request.method
-        signed_in = self.vouched(request.headers)
+        signed_in = self.vouched(request.headers, method, path)
         if path == "/login" and method in ("GET", "HEAD"):
             return RedirectResponse("/" if signed_in else PORTAL_LOGIN, status_code=303, headers=HEADERS)
         if path in LOCAL_ONLY_PATHS:
