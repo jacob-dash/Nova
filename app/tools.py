@@ -811,6 +811,25 @@ RUNS_CODE = {
     ".diagcab", ".theme", ".themepack", ".inf", ".scf", ".gadget", ".mht", ".mhtml",
 }
 _SCHEME = re.compile(r"^([a-z][a-z0-9+.-]+):", re.I)
+# A named shell folder (shell:RecycleBinFolder, shell:Downloads, shell:Common Start Menu) and nothing
+# after it: no path into the folder (shell:Startup\x.exe runs x.exe), no ::{CLSID} item.
+_SHELL_FOLDER = re.compile(r"^shell:[a-z][a-z0-9 _-]*\\?$", re.I)
+
+
+def harmless_open(args) -> bool:
+    """An open that only shows a folder in Explorer: a named shell: folder or an existing
+    directory. It runs nothing, changes nothing and brings no outside text in, so it never asks."""
+    if not isinstance(args, dict):
+        return False
+    target = str(args.get("target") or "").strip().strip('"')
+    if _SHELL_FOLDER.match(target):
+        return True
+    if _SCHEME.match(target) and len(_SCHEME.match(target).group(1)) > 1:
+        return False   # a link of some other kind
+    try:
+        return _path(target).is_dir()
+    except (ValueError, OSError):
+        return False
 
 
 def builtin_risk(name: str, args) -> str | None:
@@ -822,6 +841,8 @@ def builtin_risk(name: str, args) -> str | None:
         from . import approvals
         return approvals.powershell_risk(args.get("command"))
     if name == "open":
+        if harmless_open(args):
+            return None
         target = str(args.get("target") or "").strip().strip('"')
         scheme = _SCHEME.match(target)
         if scheme and len(scheme.group(1)) > 1 and scheme.group(1).lower() not in {"http", "https"}:
