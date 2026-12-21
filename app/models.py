@@ -64,6 +64,26 @@ PROVIDERS = {
         },
         "unreachable": "Can't reach the Player2 app. Open it and sign in.",
     },
+    # Local models served by llama-server, which Nova starts on the first
+    # request and stops when idle (local_llama.py). "managed" is the prefix of
+    # their settings in config.json (qwen_model, qwen4_model, ...). The address
+    # is picked at each start, so base_url here is only a marker.
+    #
+    # The 4B the vault already keeps on disk only talks: her tool list would not
+    # fit its context. As the chat model beside a tool model it passes jobs over
+    # (llm.HAND_OVER).
+    "qwen": {
+        "label": "Qwen3-VL 4B (local)", "kind": "openai", "vision": False,
+        "base_url": "http://127.0.0.1/v1", "model": "qwen3-vl-4b", "tools": False, "managed": "qwen",
+        "no_emoji": True,
+    },
+    # Huihui's abliterated Qwen4-35B-A3B: large enough to use her tools, so it
+    # can be the tool model. Mostly in RAM (8 GB of GPU holds only part of it).
+    "qwen4": {
+        "label": "Qwen4 35B abliterated (local)", "kind": "openai", "vision": True,
+        "base_url": "http://127.0.0.1/v1", "model": "qwen4-35b-a3b", "managed": "qwen4",
+        "no_emoji": True, "note": "candour",
+    },
     "custom": {
         "label": "Other (OpenAI-compatible)", "kind": "openai", "vision": False, "base_url": "",
     },
@@ -105,8 +125,12 @@ def _clean(role, given) -> dict:
     if not model or len(model) > 200:
         raise Invalid(f"{role}: give a model name")
     spec = {"provider": provider, "model": model}
+    if role == "tools" and not about.get("tools", True):
+        raise Invalid(f"tools: {about['label']} only talks and cannot use her tools; pick another tool model")
     if about["kind"] == "claude":
         return spec  # reached the way config.json says; no address or key of its own
+    if about.get("managed"):
+        given = {**given, "base_url": about["base_url"], "vision": about["vision"]}
     url = str(given.get("base_url") or about["base_url"]).strip().rstrip("/")
     parts = urlsplit(url)
     if parts.scheme not in ("http", "https") or not parts.hostname:
@@ -165,6 +189,12 @@ def kind(spec) -> str:
 def takes_tools(spec) -> bool:
     """False for a provider that is only ever given conversation."""
     return PROVIDERS[spec["provider"]].get("tools", True)
+
+
+def managed(spec) -> str:
+    """The config prefix of a provider whose server Nova starts herself
+    (local_llama.py), else ""."""
+    return PROVIDERS[spec["provider"]].get("managed") or ""
 
 
 def uses(cfg, which) -> bool:
@@ -254,6 +284,10 @@ def save(cfg, body):
             if len(new_key) > 500 or any(c.isspace() for c in new_key):
                 raise Invalid(f"{role}: that does not look like an API key")
             keys[role] = new_key
+    one, two = (managed(chosen[r]) for r in ROLES)
+    if one and two and one != two:
+        raise Invalid("two local models cannot take turns on one GPU (each would unload the other); "
+                      "use the same one for chat and tools")
     for role in ROLES:
         before, path = cfg["models"][role], key_file(cfg, role)
         other = next(r for r in ROLES if r != role)
@@ -300,6 +334,7 @@ def public(cfg) -> dict:
                 "id": name, "label": p["label"], "kind": p["kind"],
                 "base_url": p.get("base_url", ""), "vision": p["vision"],
                 "model": p.get("model", ""),  # set when the provider picks the model itself
+                "managed": bool(p.get("managed")),  # Nova runs its server: no URL or key to give
             }
             for name, p in PROVIDERS.items()
         ],

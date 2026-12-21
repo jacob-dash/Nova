@@ -433,7 +433,13 @@ const Avatar = (() => {
   const WATCH_MS = 1000;                         // how often keep() looks at her (see there)
   // contextWaitMs: how long a lost graphics context may stay lost before she is built again.
   // calmMs: how long without trouble before she goes back up a level (below).
-  const timing = { contextWaitMs: 6000, loadWaitMs: 45000, calmMs: 10 * 60000, calmMostMs: 60 * 60000 };
+  // stallMs: how long her page may be painted with none of her frames drawn before she is rebuilt.
+  // checkMs: how often a drawn frame is checked for her (shows); blankChecks: how many checks in a
+  // row may find nothing of her before she is rebuilt.
+  const timing = {
+    contextWaitMs: 6000, loadWaitMs: 45000, calmMs: 10 * 60000, calmMostMs: 60 * 60000,
+    stallMs: 3000, checkMs: 5000, blankChecks: 3,
+  };
 
   // -------------------------------------------------------- graphics ----
   // How hard she is on the graphics card. Level 0 is her full look. Every time the card takes her
@@ -457,6 +463,10 @@ const Avatar = (() => {
   let built = null;                  // the LOAD entry the body on stage was built with
   let calm = null, calmMs = 0, raisedAt = 0;
   let frames = 0, rate = 0;          // frames drawn since the keeper last looked; frames a second then
+  let moved = 0, moving = 0;         // the same for the shared ticker, which moves the rig
+  let countedOn = null;              // the shared ticker whose ticks are counted (Pixi may be fetched again)
+  let frameError = null;             // the first error a frame threw since she was built
+  let check = false, seen = null;    // check: the next frame looks for her; seen: what it found
   let onLevel = () => {};            // told (level, why) at each change
 
   const resolutionAt = (level) => Math.min(window.devicePixelRatio || 1, LOAD[level].resolution);
@@ -517,6 +527,36 @@ const Avatar = (() => {
     });
   }
 
+  // Is any of her on the frame just drawn? A grid of single pixels across the part of her bounds
+  // that is on the stage, read before the frame is shown (the page behind her is see-through, so
+  // a pixel of her has some alpha). Her pictures can go from the graphics card with the context
+  // left alive: she was then drawn as nothing, and nothing noticed. Off the stage counts as not there.
+  function shows(renderer) {
+    if (!model) return true;
+    try {
+      const gl = renderer.gl, res = renderer.resolution, W = renderer.view.width, H = renderer.view.height;
+      const b = model.getBounds();
+      const x0 = Math.max(0, b.x * res), x1 = Math.min(W, (b.x + b.width) * res);
+      const y0 = Math.max(0, b.y * res), y1 = Math.min(H, (b.y + b.height) * res);
+      if (!(x1 - x0 >= 4 && y1 - y0 >= 4)) return false;
+      const bound = gl.getParameter(gl.FRAMEBUFFER_BINDING), pixel = new Uint8Array(4);
+      gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+      try {
+        for (let i = 1; i < 6; i++) {
+          for (let j = 1; j < 6; j++) {
+            gl.readPixels(Math.floor(x0 + (x1 - x0) * i / 6), Math.floor(H - (y0 + (y1 - y0) * j / 6)), 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, pixel);
+            if (pixel[3]) return true;
+          }
+        }
+      } finally {
+        gl.bindFramebuffer(gl.FRAMEBUFFER, bound);
+      }
+      return gl.isContextLost();     // a lost context reads as empty: that is the keeper's other check
+    } catch {
+      return true;                   // could not tell
+    }
+  }
+
   // What PIXI.Application would set up, by hand. Application first asks Pixi whether WebGL works,
   // and Pixi keeps the first answer for the life of the page: a "no" while the graphics card had
   // no context to give made every later attempt fail without trying. A renderer made directly
@@ -527,7 +567,12 @@ const Avatar = (() => {
       backgroundAlpha: 0, antialias: want.antialias, autoDensity: true, resolution: resolutionAt(load),
     });
     const root = new PIXI.Container(), ticker = new PIXI.Ticker();
-    ticker.add(() => { renderer.render(root); frames++; }, null, PIXI.UPDATE_PRIORITY.LOW);
+    // Pixi asks for the next frame only after this one is drawn: a frame that threw used to end
+    // her drawing for good, with her graphics context alive and nothing to say so.
+    ticker.add(() => {
+      try { renderer.render(root); frames++; } catch (e) { frameError ||= e; return; }
+      if (check) { check = false; seen = shows(renderer); }
+    }, null, PIXI.UPDATE_PRIORITY.LOW);
     return {
       renderer, ticker, stage: root,
       destroy() {
@@ -576,7 +621,8 @@ const Avatar = (() => {
     try { model?.destroy(); } catch { /* half built */ }
     try { pixi?.destroy(); } catch { /* half built */ }
     try { PIXI.utils.clearTextureCache(); } catch { /* Pixi itself never arrived */ }   // a picture that failed is remembered as failed otherwise
-    model = pixi = fitter = zones = press = built = null;
+    model = pixi = fitter = zones = press = built = frameError = seen = null;
+    check = false;
     doing = 'idle';
     const old = document.getElementById('avatar');
     const fresh = old.cloneNode(false);
@@ -628,6 +674,10 @@ const Avatar = (() => {
     // contextWaitMs needs nothing: Pixi and the Live2D renderer set themselves up on it again.
     async keep(url, onProblem = () => {}, onBack = () => {}, onLoad = () => {}) {
       let tries = 0, turn = 0, up = false, lostSince = 0, slowFor = 0, looked = performance.now();
+      // painted: the page itself got a frame since the last look (not so behind the Market Wall's
+      // charts, nor in a hidden window). stalledFor: ms her page was painted without her.
+      // blank: checks in a row that found nothing of her. sawHer: a check found her since she was built.
+      let painted = 0, stalledFor = 0, blank = 0, sinceCheck = Infinity, sawHer = false;
       onLevel = onLoad;
       const again = (why, card = false) => {
         if (healing) return;
@@ -641,6 +691,7 @@ const Avatar = (() => {
         clearTimeout(healing);
         healing = null;
         const mine = ++turn;
+        stalledFor = blank = 0; sinceCheck = Infinity; sawHer = false;
         try {
           if (pixi || tries) discard();
           await libraries();
@@ -661,8 +712,11 @@ const Avatar = (() => {
       const look = () => {
         const now = performance.now(), seconds = (now - looked) / 1000;
         looked = now;
-        rate = frames / Math.max(seconds, 0.001);
-        frames = 0;
+        const drew = frames, rig = moved, page = painted;
+        rate = drew / Math.max(seconds, 0.001);
+        moving = rig / Math.max(seconds, 0.001);
+        frames = moved = painted = 0;
+        requestAnimationFrame(() => { painted++; });
         if (!up || healing || !pixi) return;
         if (pixi.renderer.gl.isContextLost()) {
           lostSince ||= now;
@@ -670,7 +724,24 @@ const Avatar = (() => {
           return;
         }
         lostSince = 0;
-        if (tries) { onBack(tries); tries = 0; }
+        // Out of sight she is not drawn on purpose; the checks below are for when she should be seen.
+        const watched = drawing && !document.hidden && page > 0;
+        if (watched && !drew) {
+          stalledFor += seconds * 1000;
+          if (stalledFor >= timing.stallMs) {
+            return again(`stopped drawing${frameError ? `: ${String(frameError.message || frameError).slice(0, 120)}` : ''}`);
+          }
+        } else stalledFor = 0;
+        // The ticker that moves her rig stops the same way when one of its listeners throws: she froze.
+        if (watched && drew && !rig) { PIXI.Ticker.shared.stop(); PIXI.Ticker.shared.start(); }
+        if (seen !== null) {
+          if (seen) { blank = 0; sawHer = true; } else blank++;
+          seen = null;
+          if (blank >= timing.blankChecks) return again('was drawn blank', true);
+        }
+        if (watched && drew && (sinceCheck += seconds * 1000) >= timing.checkMs) { sinceCheck = 0; check = true; }
+        // Back once she is seen on the frame; out of sight, once her context is alive.
+        if (tries && (sawHer || !watched)) { onBack(tries); tries = 0; }
         // Frames that keep coming late while she is on show: the first step down, no further.
         // Next to none at all means the browser is not showing the page, which is not the card.
         const late = drawing && !document.hidden && rate >= 5 && rate < LOAD[load].fps / 2;
@@ -690,6 +761,7 @@ const Avatar = (() => {
       return {
         level: load, fps: LOAD[load].fps, resolution: pixi?.renderer.resolution ?? 0,
         antialias: built ? built.antialias : LOAD[load].antialias, texture: edge, drawing: Math.round(rate),
+        moving: Math.round(moving),
       };
     },
 
@@ -724,7 +796,9 @@ const Avatar = (() => {
       fit();
       fitter = new ResizeObserver(() => { resize(); fit(); });
       fitter.observe(stage);
-      model.internalModel.on('beforeModelUpdate', update);
+      // An error in one update must not stop the shared ticker, which moves her (see keep).
+      model.internalModel.on('beforeModelUpdate', () => { try { update(); } catch (e) { frameError ||= e; } });
+      if (countedOn !== PIXI.Ticker.shared) { countedOn = PIXI.Ticker.shared; countedOn.add(() => { moved++; }); }
       warm();
       run();                                // she may have gone out of sight while she loaded
       canvas.addEventListener('pointermove', onPointerMove);
