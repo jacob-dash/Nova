@@ -37,8 +37,15 @@ summed per group here, so only group totals go out, and to the owner only (signe
 the gateway, or her own ports) the whole PC's CPU and memory. No process names, ids or private services (vpn, vault, tunnel, bridge, ...).
 A site's icon (/status/icons/<id>) is likewise sent only to someone shown that site.
 
+Since 2026-12-21 the page also has an Infrastructure row (the cluster and its parts: PostgreSQL, Valkey,
+the tunnel connectors, the image registry, the bot check, the hostlink tunnel; STATUS_DEFAULTS) and the
+Other PCs: the machines that run part of the stack report their load here (app/pcs.py). Their row and
+their panel (/status/api/pcs: per PC CPU, memory, GPU, drives and the totals) are shown to everyone (the
+owner's call). The one route on this port that takes anything in is theirs: POST REPORT, a few hundred
+bytes of numbers and a label, only with a sphere API key the gateway accepts (pcs.Board.handle).
+
 config.json: status_hostname (blank: all of this is off), status_port (8779),
-metrics_url (http://127.0.0.1:8890).
+metrics_url (http://127.0.0.1:8890), pc_reports (app/pcs.py).
 """
 import asyncio
 import gzip
@@ -53,7 +60,7 @@ from typing import NamedTuple
 
 from starlette.responses import FileResponse, Response
 
-from . import dashboard, registry
+from . import dashboard, pcs, registry
 
 # The public page is its own (web/status/); Nova's signed-in dashboard keeps dashboard.*.
 PAGE = "status/index.html"
@@ -66,6 +73,7 @@ PAGES = {
     # TV browsers: big text and remote-control navigation, shared with Nova's pages.
     "/tv.js": ("tv.js", "text/javascript; charset=utf-8"),
     "/status/logo.svg": ("status/logo.svg", "image/svg+xml"),
+    "/status/pc.svg": ("status/pc.svg", "image/svg+xml"),
     "/status/favicon-32.png": ("status/favicon-32.png", "image/png"),
     "/status/apple-touch-icon.png": ("status/apple-touch-icon.png", "image/png"),
     "/status/icon-192.png": ("status/icon-192.png", "image/png"),
@@ -87,6 +95,7 @@ ICON_IDS = {"/" + path: ident for ident, path in ICONS.items()}
 API = "/api/dashboard"
 LOCAL_API = "/status/api"   # what the page asks for; API stays for pages loaded before it
 RESOURCES = "/status/api/resources"
+PCS = "/status/api/pcs"        # the other PCs' panel (app/pcs.py Board.view)
 RESOURCES_TTL = 60          # the sampler writes a 1-minute row; asking more often gains nothing
 # What may go out, field by field (see clean). Keep in step with web/dashboard.js.
 TOP_KEYS = ("time", "interval", "bucket_seconds", "window_seconds")
@@ -104,11 +113,25 @@ METRIC_KEYS = ("events", "events_24h", "queued", "http")
 # The rows, in page order, and their titles. A group named by a service but not here comes after,
 # titled with its id. A group is as well as its worst member.
 GROUP_NAMES = (("home", "spherein.space"), ("newsmap", "NewsMap"), ("nova", "Nova"), ("flights", "Flights"),
-               ("media", "Media"), ("games", "Games"), ("relays", "Relays"), ("tools", "Tools"))
+               ("media", "Media"), ("games", "Games"), ("relays", "Relays"), ("tools", "Tools"),
+               ("infra", "Infrastructure"), ("pcs", "Other PCs"))
 # Each row's colour in the charts. Sent with the groups a visitor is shown, not listed in status.js,
 # so the page's files name no group.
 GROUP_COLORS = {"home": "#c26b3d", "newsmap": "#3987e5", "nova": "#199e70", "flights": "#2aa7d6",
-                "media": "#d9518f", "games": "#a66bd6", "relays": "#7280e0", "tools": "#c9a227"}
+                "media": "#d9518f", "games": "#a66bd6", "relays": "#7280e0", "tools": "#c9a227",
+                "infra": "#8f8a80", "pcs": "#4fb39a"}
+# Status fields for services that are not web sites of their own (the cluster's parts, app/dashboard.py PODS)
+# or whose site entry has none. config.json's services (or the site's own entry) win over any of these.
+STATUS_DEFAULTS = {
+    "cluster": {"public": True, "status_group": "infra", "status_order": 1, "status_name": "k3s"},
+    "postgres": {"public": True, "status_group": "infra", "status_order": 2, "status_name": "PostgreSQL"},
+    "valkey": {"public": True, "status_group": "infra", "status_order": 3, "status_name": "Valkey"},
+    "tunnel": {"public": True, "status_group": "infra", "status_order": 4, "status_name": "Tunnel"},
+    "hostlink": {"public": True, "status_group": "infra", "status_order": 5, "status_name": "Hostlink"},
+    "registry": {"public": True, "status_group": "infra", "status_order": 6, "status_name": "Registry"},
+    "anubis": {"public": True, "status_group": "infra", "status_order": 7, "status_name": "Bot check"},
+    "decepticon": {"public": True, "status_group": "tools", "status_name": "Decepticon"},
+}
 
 
 class Layout(NamedTuple):
@@ -121,6 +144,9 @@ class Layout(NamedTuple):
 def layout(cfg):
     """The page's services, names and rows, from the registry (sphere.config.json + config.json's services)."""
     entries = [e for e in registry.merged(cfg if isinstance(cfg, dict) else {}) if isinstance(e.get("id"), str)]
+    named = {e["id"] for e in entries}
+    entries = [{**STATUS_DEFAULTS.get(e["id"], {}), **e} for e in entries]
+    entries += [{"id": i, **d} for i, d in STATUS_DEFAULTS.items() if i not in named]
     public = frozenset(e["id"] for e in entries if e.get("public") is True)
     signed_out = public
     names = {e["id"]: str(e["status_name"])[:40] for e in entries if e.get("status_name")}
@@ -156,7 +182,10 @@ def live_layout():
 STATUSES = ("up", "degraded", "down", "unknown")
 # The checks' own wording (app/dashboard.py); anything else becomes PROBLEM.
 DETAILS = ("Healthy", "Responding", "No response", "Port open", "Reports it is not ok", "Connected",
-           "Not running", "Not set up (game_link)", "Running, not on a server", "Joining", "Idle, game closed")
+           "Not running", "Not set up (game_link)", "Running, not on a server", "Joining", "Idle, game closed",
+           "Tunnel task running", "All pods ready", "Some pods not ready", "No pod ready",   # app/cluster.py
+           "Connector without edge connections", "Connections near the limit", "WAL archiving failing",
+           "Reporting", "Not reporting", "Low disk space")                                   # app/pcs.py
 PROBLEM = "Reports a problem"
 HEADERS = {
     # "private" keeps Cloudflare from turning this into max-age=14400 for the browser
@@ -211,7 +240,8 @@ def _pick(source, keys, length=40):
 
 def _detail(text):
     text = str(text or "")
-    return text if text in DETAILS or re.fullmatch(r"HTTP \d{3}|Reconnecting \(\d{1,3} min\)", text) else PROBLEM if text else None
+    return (text if text in DETAILS or re.fullmatch(r"HTTP \d{3}|Reconnecting \(\d{1,3} min\)|All \d{1,4} pods ready", text)
+            else PROBLEM if text else None)
 
 
 def _series(series, public):
@@ -232,6 +262,10 @@ def groups(ids, lay=None):
         placed.update(here)
         if here:
             out.append({"id": ident, "name": name, "members": here})
+    machines = [m for m in ids if pcs.is_pc(m) and m not in placed]
+    if machines:
+        placed.update(machines)
+        out.append({"id": "pcs", "name": dict(GROUP_NAMES)["pcs"], "members": machines})
     out += [{"id": m, "name": None, "members": [m]} for m in ids if m not in placed]
     return out
 
@@ -241,6 +275,8 @@ def clean(snapshot, public=None, lay=None):
     public: the ids to show (default: every public one of the layout)."""
     lay = lay or live_layout()
     public = lay.public if public is None else public
+    if pcs.board().public:   # the other PCs come and go with their reports (app/pcs.py), not from the registry
+        public = public | {str(a.get("id")) for a in snapshot.get("apps") or [] if isinstance(a, dict) and pcs.is_pc(a.get("id"))}
     out = _pick(snapshot, TOP_KEYS)
     apps = []
     for app in snapshot.get("apps") or []:
@@ -253,6 +289,8 @@ def clean(snapshot, public=None, lay=None):
         row["name"] = lay.names.get(ident) or _value(str(app.get("name") or ident))
         if ident in ICONS:
             row["icon"] = ICONS[ident]
+        elif pcs.is_pc(ident):
+            row["icon"] = "status/pc.svg"
         if row.get("status") not in STATUSES:
             row["status"] = "unknown"
         row["detail"] = _detail(app.get("detail"))
@@ -275,11 +313,15 @@ def _numbers(row, n):
 # "k8s:sphere/<pod base name>" (a StatefulSet's pods as "<name>-0", "<name>-1", ...). Pod names that
 # are not the service id; every other service's pods carry its id.
 POD_NAMES = {"auth": "gateway"}
+# The cluster's own parts (Infrastructure row): which of the sampler's series are theirs.
+POD_SERIES = {"cluster": r"k3s", "postgres": r"k8s:sphere-data/pg-(\d+|pooler-rw)", "valkey": r"k8s:sphere-data/valkey",
+              "tunnel": r"k8s:sphere-system/cloudflared-[a-z]", "registry": r"k8s:sphere-system/registry",
+              "hostlink": r"k8s:sphere-system/hostlink", "anubis": r"k8s:sphere/anubis"}
 
 
 def _member_rows(series, ident):
     """All rows of one service: its Windows process tree plus its pods in the cluster."""
-    pod = re.compile(r"k8s:sphere/" + re.escape(POD_NAMES.get(ident, ident)) + r"(-\d+)?")
+    pod = re.compile(POD_SERIES.get(ident) or r"k8s:sphere/" + re.escape(POD_NAMES.get(ident, ident)) + r"(-\d+)?")
     keys = [ident] + sorted(k for k in series if isinstance(k, str) and pod.fullmatch(k))
     return [row for k in keys for row in (series.get(k) or []) if isinstance(series.get(k), list)]
 
@@ -326,6 +368,7 @@ class StatusPort:
         except (TypeError, ValueError):
             self.port = 8779
         self.snapshot = snapshot or dashboard.snapshot
+        pcs.board(cfg)           # made from this config before anything asks for it
         self.layout = layout(cfg)
         self.public = self.layout.public
         self.signed_out = self.layout.signed_out
@@ -400,7 +443,7 @@ class StatusPort:
     def local(path):
         """The same public page on her other ports, at /status (for the Stream Wall's tile, which
         frames it; the status port itself refuses to be framed)."""
-        return path in ("/status", LOCAL_API, RESOURCES) or (path.startswith("/status/") and path in PAGES)
+        return path in ("/status", LOCAL_API, RESOURCES, PCS, pcs.REPORT) or (path.startswith("/status/") and path in PAGES)
 
     def _fetch_resources(self):
         with urllib.request.urlopen(f"{self.metrics_url}/api/history?since=24h&step=5m", timeout=4) as r:
@@ -432,6 +475,22 @@ class StatusPort:
                 self._resources[view] = kept
             return kept[1], kept[2]
 
+    async def report(self, scope, receive, headers):
+        """POST REPORT: one of the other PCs' reporters (app/pcs.py). The body is read up to its limit only."""
+        if scope.get("method") != "POST":
+            return Response("Not found", status_code=404, headers=headers)
+        asked = {k.decode("latin-1").lower(): v.decode("latin-1") for k, v in scope.get("headers") or []}
+        body, more = b"", True
+        while more and len(body) <= pcs.MAX_BODY:
+            message = await receive()
+            if message["type"] != "http.request":
+                break
+            body += message.get("body", b"")
+            more = message.get("more_body", False)
+        status, answer = await pcs.board().handle(asked, body)
+        return Response(json.dumps(answer), status_code=status, media_type="application/json",
+                        headers={**headers, "Cache-Control": "no-store"})
+
     async def answer(self, scope, receive, send, local=False):
         if scope["type"] == "websocket":
             await send({"type": "websocket.close", "code": 1008})
@@ -443,6 +502,8 @@ class StatusPort:
         headers = LOCAL_HEADERS if local else HEADERS
         if not local and host != self.hostname:
             response = Response("Unknown host", status_code=421, headers=headers)
+        elif path == pcs.REPORT:
+            response = await self.report(scope, receive, headers)
         elif scope.get("method") not in ("GET", "HEAD"):
             response = Response("Read-only", status_code=405, headers={**headers, "Allow": "GET, HEAD"})
         elif path in PAGES and PAGES[path][0] == PAGE:
@@ -465,6 +526,13 @@ class StatusPort:
                 tag = '"' + hashlib.md5(f"{about.st_mtime}-{about.st_size}".encode(), usedforsecurity=False).hexdigest() + '"'
                 if tag in [part.strip().removeprefix("W/") for part in asked.split(",")]:
                     response = Response(status_code=304, headers={**headers, "ETag": tag})
+        elif path == PCS:
+            board = pcs.board()
+            if not board.public:
+                response = Response("Not found", status_code=404, headers=headers)
+            else:
+                body = json.dumps(board.view(), separators=(",", ":")).encode("utf-8")
+                response = Response(body, media_type="application/json", headers={**headers, "Cache-Control": "no-store"})
         elif path == RESOURCES:
             body, packed = await self.resources(full=local or self.owner(scope))
             if body is None:
