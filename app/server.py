@@ -42,7 +42,7 @@ from . import captcha, instant_commands, live_control, recall, usermodel, wake
 from . import trigger_sources, triggers
 from . import t3_digest
 from . import context_budget
-from .sphere_kit import health, write_json
+from .sphere_kit import build_info, health, write_json
 
 ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_AVATAR = "model/hiyori/Hiyori.model3.json"
@@ -78,6 +78,7 @@ from .research_api import router as research_router
 app.include_router(research_router)
 
 BOOT = str(time.time())  # a page loaded before this server started reloads itself
+BUILD = build_info()  # read once here: a commit made while she runs is not the code that runs
 UI_FILE = ROOT / "data" / "ui.json"  # the look chosen under the gear, shared by every window
 # voice_volume: the page's own slider, 0 to 100. silent_replies / silent_mode: "Silent replies" under
 # the gear; the mode is "popup" (each reply in a note at the top centre of the main screen) or "off" (no voice).
@@ -1548,7 +1549,7 @@ async def healthz():
     "db" is her PostgreSQL link. ok stays true while it is down: she keeps talking and alerting
     from RAM and spools her writes (app/db.py), and a restart would not bring it back."""
     db = memory.status()
-    return JSONResponse(health(True, boot=BOOT, db={k: db[k] for k in ("state", "ready", "spooled")}),
+    return JSONResponse(health(True, boot=BOOT, build=BUILD, db={k: db[k] for k in ("state", "ready", "spooled")}),
                         headers={"Cache-Control": "no-store"})
 
 

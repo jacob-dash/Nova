@@ -150,6 +150,16 @@ class Drift(unittest.TestCase):
         self.assertIsNone(ops.image_commit("registry.sphere:5000/anime:20261211-044307-nogit"))
         self.assertIsNone(ops.image_commit("ghcr.io/techarohq/anubis@sha256:abc"))
 
+    def test_image_commit_with_a_digest(self):
+        # Deploys are pinned by digest since Review 16; the tag before it still names the commit.
+        digest = "@sha256:" + "4a" * 32
+        self.assertEqual(ops.image_commit("registry.sphere:5000/west:20261221-205857-e73c43a8d5" + digest),
+                         ("e73c43a8d5", False))
+        self.assertEqual(ops.image_commit("registry.sphere:5000/newsmap:20261221-211349-793026aacb-dirty" + digest),
+                         ("793026aacb", True))
+        self.assertIsNone(ops.image_commit("registry.sphere:5000/homepage:20261216-044753-nogit" + digest))
+        self.assertIsNone(ops.image_commit("registry.sphere:5000/gateway" + digest))
+
     def test_workloads_take_the_first_own_image(self):
         doc = {"items": [
             {"metadata": {"name": "newsmap"}, "spec": {"template": {"spec": {"containers": [
