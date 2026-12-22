@@ -76,7 +76,7 @@ WINDOWS_REPOS = {
 # sphere-metrics series that are not one app: the whole PC and the cluster totals.
 MEMORY_SKIP = {"_pc", "k3s", "k8s", "metrics"}
 DATE_DIR = re.compile(r"^\d{4}-\d{2}-\d{2}$")
-TAG_COMMIT = re.compile(r":\d{8}-\d{6}-([0-9a-f]{7,40})(-dirty)?$")
+TAG_COMMIT = re.compile(r":\d{8}-\d{6}-([0-9a-f]{7,40})(-dirty)?(?:@sha256:[0-9a-f]{64})?$")
 
 
 def settings(cfg) -> dict:
@@ -240,7 +240,7 @@ def restore_text(result, status: dict, now: float | None = None) -> str:
 # ---- deploy drift ----------------------------------------------------------------------------------
 
 def image_commit(image: str):
-    """(short commit, dirty) from a registry.sphere:5000/<app>:<stamp>-<commit>[-dirty] tag, else None."""
+    """(short commit, dirty) from a registry.sphere:5000/<app>:<stamp>-<commit>[-dirty][@sha256:<digest>] image, else None."""
     m = TAG_COMMIT.search(image or "")
     return (m.group(1), bool(m.group(2))) if m else None
 
