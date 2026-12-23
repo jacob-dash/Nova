@@ -150,14 +150,18 @@ async def thread_track(args, ctx):
 
 @toolkit.tool(
     "thread_untrack",
-    "Stop relaying a tracked 4chan thread. The Discord channel is kept unless delete_channel is true.",
+    "Stop relaying a tracked 4chan thread and block it, so the thread scout never picks it (or its next edition) "
+    "again. A thread the scout picked by itself also loses its channel; the channel of one the user tracked is "
+    "kept unless delete_channel is true.",
     {
-        "name": ("string", "The tracked channel's name, such as buyfags"),
+        "name": ("string", "The tracked channel's name such as buyfags, or the thread's number or link"),
         "delete_channel": ("boolean", "Optional. Also delete the Discord channel; only when the user says so"),
     },
     required=["name"],
     approval="ask",
-    keywords=["untrack", "stop tracking"],
+    keywords=["untrack", "stop tracking", "block thread", "block that thread", "don't want that thread"],
+    guide="When the user does not want a tracked thread any more, or says to block it, use thread_untrack. If it is "
+    "not clear which one they mean, list them with thread_tracker first.",
 )
 async def thread_untrack(args, ctx):
     if getattr(ctx, "web", False):
@@ -168,4 +172,5 @@ async def thread_untrack(args, ctx):
     except SetupError as e:
         return f"Not stopped: {e}"
     return f"Stopped tracking #{out['id']}" + (" and deleted the channel." if out.get("channel_deleted") else
-                                                "; the channel is kept.")
+                                                "; the channel is kept.") + (
+        " It is blocked, so it won't be picked again." if out.get("blocked") else "")
