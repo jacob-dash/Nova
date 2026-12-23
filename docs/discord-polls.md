@@ -54,7 +54,8 @@ message, with the question and context repeated, so the agent does not have to a
 ## Deploying
 - `discord/build.bat` builds the bridge; the running one must be stopped for its last step (the
   copy), so keep a `nova-bridge.before-polls.exe` first. Nova herself needs no restart.
-- The Node fallback (`bridge.mjs`, used only where the Rust bridge is not built) has no polls.
+- The Node fallback (`bridge.mjs`, used only where the Rust bridge is not built) has no polls: a T3 request's
+  poll that nobody posted within 90 seconds goes out as a post to reply to. A poll an agent queued itself waits.
 
 ## Polls for what a thread waits on in T3 Code (added 2026-12-14)
 An approval card or a question card in T3 Code is asked as a poll too, without the agent doing

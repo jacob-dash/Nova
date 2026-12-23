@@ -390,7 +390,9 @@ function pieces(text, room = MESSAGE_ROOM) {
 /** Post text in a channel, in as many messages as it takes. */
 async function post(channel, text) {
   // Nobody is pinged by anything she posts, @everyone included.
-  for (const piece of pieces(text)) await channel.send({ content: piece, allowedMentions: { parse: [] } });
+  // No link previews (flags 4, SUPPRESS_EMBEDS, here and wherever changing text is posted): Discord's servers
+  // fetch every link to build one, so a link a web page talked her into writing would deliver its data.
+  for (const piece of pieces(text)) await channel.send({ content: piece, flags: 4, allowedMentions: { parse: [] } });
 }
 
 /** Show her as typing in a channel until the returned function is called.
@@ -729,7 +731,7 @@ let sherlockDrained = Promise.resolve();      // settles when the queue has run 
 
 /** Post what a lookup found. It can hold any profile text, so nobody is pinged. */
 async function postLookup(channel, text) {
-  for (const piece of pieces(text)) await channel.send({ content: piece, allowedMentions: { parse: [] } });
+  for (const piece of pieces(text)) await channel.send({ content: piece, flags: 4, allowedMentions: { parse: [] } });
 }
 
 /** Queue one !sherlock or !maigret lookup (words: what lookup.py is given;
@@ -836,7 +838,7 @@ async function sendPicture(channel, file, words = '') {
   if (!inside || !/\.(png|jpe?g|webp)$/i.test(real) || !fs.existsSync(real)) {
     throw new Error('that is not a picture in the images or screenshots folder');
   }
-  await channel.send({ ...(words ? { content: words.slice(0, MESSAGE_ROOM) } : {}), files: [{ attachment: real, name: path.basename(real) }] });
+  await channel.send({ ...(words ? { content: words.slice(0, MESSAGE_ROOM), flags: 4 } : {}), files: [{ attachment: real, name: path.basename(real) }] });
 }
 
 // ---- pictures the owner shows her: image attachments on a DM message. Each is
@@ -2352,7 +2354,7 @@ async function main(test = null, helper = null, lines = null) {
     }
     try {
       // Lookup content can contain arbitrary profile, SSID or document text.
-      for (const piece of pieces(answer)) await channel.send({ content: piece, allowedMentions: { parse: [] } });
+      for (const piece of pieces(answer)) await channel.send({ content: piece, flags: 4, allowedMentions: { parse: [] } });
     } catch (e) { log(`could not post in the ${shared ? 'channel (is she allowed to write there?)' : 'DM'}:`, e.message); }
   }
 

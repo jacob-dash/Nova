@@ -288,6 +288,28 @@ class PollTests(unittest.TestCase):
                       self.posts()[0])
         self.assertEqual(self.run_(t3_polls.look(self.data))["posts"], 0)
 
+    def test_polls_no_bridge_posts_are_asked_as_a_post_instead(self):
+        # 2026-12-19: the Rust bridge was gone and bridge.mjs, which has no polls, ran for days; the
+        # requests were asked nowhere.
+        self.waits("t2", QUESTIONS_ID, "user_input", QUESTIONS_ITEM)
+        self.run_(t3_polls.look(self.data))
+        self.assertEqual(self.run_(t3_polls.look(self.data))["posts"], 0, "the bridge gets a moment to post them")
+        with patch.object(t3_polls, "POST_WAIT", 0):
+            self.assertEqual(self.run_(t3_polls.look(self.data))["posts"], 1)
+            self.assertEqual(self.run_(t3_polls.look(self.data))["posts"], 0)
+        self.assertEqual(len(list(discord_polls.folder(self.data).glob("*.withdrawn"))), 3, "a later bridge must not ask it too")
+        self.assertIn("Reply to this message", self.posts()[0])
+
+    def test_polls_that_were_posted_wait_for_their_choice(self):
+        self.waits("t1", APPROVAL_ID, "approval", APPROVAL_ITEM)
+        self.run_(t3_polls.look(self.data))
+        file = self.polls()[0]["file"]
+        file.write_text(json.dumps(json.loads(file.read_text(encoding="utf-8")) | {"posted": 1, "message": "900"}), encoding="utf-8")
+        with patch.object(t3_polls, "POST_WAIT", 0):
+            self.assertEqual(self.run_(t3_polls.look(self.data))["posts"], 0)
+            file.unlink()   # chosen: the bridge cleared it, and Nova has yet to take the answer
+            self.assertEqual(self.run_(t3_polls.look(self.data))["posts"], 0)
+
     def test_no_second_post_when_the_agent_watcher_posted_its_needs_you(self):
         free = {"type": "user_input_request", "requestId": QUESTIONS_ID, "questions": [
             {"id": "q1", "header": "Name", "question": "What should it be called?", "options": []}]}

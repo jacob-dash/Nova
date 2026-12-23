@@ -19,6 +19,7 @@ from fastapi.responses import FileResponse
 
 from . import cluster, pcs, registry
 from .sphere_kit import write_json
+from .bridge_watch import BridgeWatch
 from .phone_alerts import Alerter
 from .repair import CHECK_SECONDS, Repairer
 from .trends import pick_health
@@ -157,7 +158,8 @@ class Monitor:
         self.lock = asyncio.Lock()
         self.path = Path(cfg.get("dashboard_history") or ROOT / "data" / "dashboard-history.json")
         self.repair = Repairer(cfg, cfg.get("service_repair_state") or ROOT / "data" / "service-repair.json")
-        self.alerts = Alerter(cfg, cfg.get("phone_alerts_state") or ROOT / "data" / "phone-alerts.json")
+        self.alerts = Alerter(cfg, cfg.get("phone_alerts_state") or ROOT / "data" / "phone-alerts.json",
+                              bridge=BridgeWatch(ROOT / "data"))
         self.repair.on_event = self.alerts.repair_event
         self.pings = set()
         self.slow_stats = {}   # app id -> (when read, its SLOW_STATS figures), see probe()
