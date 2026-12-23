@@ -255,7 +255,9 @@ and sent as one digest after, except `critical` ids), `max_per_hour` (a
 flapping service is muted for an hour after this many), `repairs`, and
 `heartbeat_url`, an https URL pinged every minute for an outside watcher such
 as healthchecks.io that alerts you when the pings stop, the one failure this
-PC cannot report itself. Messages carry service names and states only.
+PC cannot report itself. The ping is also held while alerts cannot reach
+you: one has waited 5 minutes unposted, or no Discord bridge is running. You get
+a DM when the backup bridge takes over. Messages carry service names and states only.
 
 Anything in Nova can send you a DM the same way: `app/discord_outbox.post(text)`
 leaves a file in `data/discord/outbox/` that the Discord bridge posts and

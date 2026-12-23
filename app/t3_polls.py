@@ -42,6 +42,7 @@ from . import discord_outbox, discord_polls, t3_live
 LOOK_EVERY = 30            # seconds between looks at what waits
 TICK = 5                   # seconds between looks for the owner's choices
 REPLY_GRACE = 60           # a request that cannot be a poll: the agent watcher's "Needs you" post gets this long to come first
+POST_WAIT = 90             # a poll the bridge has not posted by then is not going to be (bridge.mjs has no polls)
 GIVE_UP = 600              # a choice that cannot be passed to T3 Code for this long is given up on
 KEEP_NOTED = 7 * 86400
 DEFAULT_OFFER = ["accept", "acceptForSession", "decline"]   # an approval that lists no choices of its own
@@ -96,6 +97,15 @@ def due(data_dir) -> bool:
     if _hint["pending"] is None or time.time() - _hint["at"] > 120 or _hint["pending"]:
         return True
     return bool(load(data_dir)["requests"])
+
+
+def _unposted(file: Path) -> bool:
+    """Still queued: the bridge writes "posted" into a poll's file once it is in the DM, and
+    removes the file once it is answered."""
+    try:
+        return not json.loads(file.read_text(encoding="utf-8")).get("posted")
+    except (OSError, ValueError, AttributeError):
+        return False
 
 
 # ---------------------------------------------------------------- planning ----
@@ -196,10 +206,12 @@ async def look(data_dir, new: bool = True) -> dict:
                 did["asked"].append(ref)
         if entry["mode"] == "polls" and not entry.get("done"):
             failed = discord_polls.folder(data_dir) / "failed"
-            if any((failed / made["file"]).exists() for made in entry["polls"].values()):
-                # The bridge would not post one of its polls (an older bridge, or Discord refused the text):
-                # the request is asked as a post to reply to instead, at once.
-                print(f"[t3 polls] the bridge refused a poll for request {ref}; asking by a post to reply to")
+            refused = any((failed / made["file"]).exists() for made in entry["polls"].values())
+            if refused or (now - entry["at"] >= POST_WAIT and not entry["answers"] and all(
+                    _unposted(discord_polls.folder(data_dir) / made["file"]) for made in entry["polls"].values())):
+                # The bridge would not post one of its polls (an older bridge, or Discord refused the text),
+                # or none that posts polls is running: the request is asked as a post to reply to instead, at once.
+                print(f"[t3 polls] the bridge {'refused' if refused else 'did not post'} a poll for request {ref}; asking by a post to reply to")
                 for made in entry["polls"].values():
                     discord_polls.withdraw(discord_polls.folder(data_dir) / made["file"])
                 entry.update(mode="reply", polls={}, answers={}, at=now - REPLY_GRACE)

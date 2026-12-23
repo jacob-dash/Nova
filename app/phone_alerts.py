@@ -25,7 +25,8 @@ Settings, all optional, under "phone_alerts" in config.json:
     heartbeat_url      an https URL pinged every "heartbeat_seconds" (60), for an
                        outside watcher such as healthchecks.io that alerts when
                        the pings stop: the one thing this PC cannot report is
-                       itself being off
+                       itself being off. Held while alerts cannot reach the
+                       owner (app/bridge_watch.py)
     trends, trend_*    early warnings from the figures services report in their
                        /healthz (database write backlog, dropped writes, database
                        away): see app/trends.py
@@ -96,7 +97,7 @@ def span(seconds) -> str:
 
 
 class Alerter:
-    def __init__(self, cfg, path, *, send=None, clock=time.time, local_minute=None):
+    def __init__(self, cfg, path, *, send=None, clock=time.time, local_minute=None, bridge=None):
         raw = cfg.get("phone_alerts")
         self.opt = {**DEFAULTS, **(raw if isinstance(raw, dict) else {} if raw is None else {"enabled": bool(raw)})}
         self.opt["enabled"] = self.opt["enabled"] is not False
@@ -109,6 +110,7 @@ class Alerter:
         self.muted = {}       # service id -> muted until
         self.held = []        # lines kept back during quiet hours
         self.pinged = 0.0
+        self.bridge = bridge  # a bridge_watch.BridgeWatch, or None
         self.trends = Trends(self.opt)   # in memory only: a restart starts its windows again
         self.load()
 
@@ -129,6 +131,8 @@ class Alerter:
                     self.track[ident] = {"fault": str(track.get("fault") or "down"), "since": float(track.get("since") or 0),
                                          "told": True, "name": str(track.get("name") or ident)}
             self.held = [str(x) for x in saved.get("held") or []][-50:]
+            if self.bridge:
+                self.bridge.told = saved.get("backup_bridge") is True
         except (OSError, ValueError, TypeError, AttributeError):
             pass
 
@@ -136,7 +140,8 @@ class Alerter:
         try:
             self.path.parent.mkdir(parents=True, exist_ok=True)
             told = {i: t for i, t in self.track.items() if t.get("told")}
-            write_json(self.path, {"told": told, "held": self.held[-50:]})
+            write_json(self.path, {"told": told, "held": self.held[-50:],
+                                   "backup_bridge": bool(self.bridge and self.bridge.told)})
         except OSError:
             pass
 
@@ -188,7 +193,11 @@ class Alerter:
         lines = self.compose(now, down, up)
         trend = self.trends.observe(now, apps, lambda app: self.skipped(app, services.get(app["id"])))
         self.deliver(trend, kind="trend")
-        return lines + trend
+        route = self.bridge.observe(now) if self.bridge else []
+        if route:
+            self.save()
+            self.deliver(route, kind="bridge")
+        return lines + trend + route
 
     def compose(self, now, down, up):
         lines, critical = [], set(self.opt.get("critical") or [])
@@ -268,6 +277,8 @@ class Alerter:
         parts = urlsplit(url)
         if parts.scheme != "https" or not parts.hostname:
             return None
+        if self.bridge and self.bridge.blocked(now):
+            return None   # nothing here can reach the owner: let the outside watcher do it
         self.pinged = now
         return url
 
