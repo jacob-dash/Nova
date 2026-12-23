@@ -1,6 +1,7 @@
-// status.spherein.space: one row per group of services (app/statuspage.py GROUPS), each
-// with its members' own icons, a 24 h health strip and its response time. A group is as
-// well as its worst member, and the row names the member that is not up. Polls the
+// status.spherein.space: one line per group of services (app/statuspage.py GROUPS): a 24 h health
+// strip, uptime and response time. A group is as well as its worst member, and the line names the
+// members that are not up; opening it lists every member with a strip of its own, so a new app adds
+// to a count and not to the page. Resources and Other PCs are closed until asked for. Polls the
 // cleaned /api/dashboard every 5 s, and once a minute the CPU and memory history (Resources panel);
 // nothing here can change anything.
 'use strict';
@@ -12,7 +13,15 @@ const FILL = {up: 'ok', degraded: 'warn', down: 'bad'};   // a strip bucket's co
 // so it says nothing about the ones a signed-out visitor is not shown. SPARE is for a group sent without one.
 const SPARE = ['#8a9a3a', '#5f8fd6', '#2aa7b8', '#d95926'];
 const $ = id => document.getElementById(id);
-const state = {data: null, failed: false, res: null, resAt: 0, resGone: false, pcs: null, pcsAt: 0};
+const state = {data: null, failed: false, res: null, resAt: 0, resGone: false, pcs: null, pcsAt: 0, pick: null};
+const MERGE = 3;   // 5-minute slots per strip bar: 96 bars read as a day, 288 as a blur
+// What this browser has open: group ids, and the panels by element id.
+const OPEN_KEY = 'sphere-status.open';
+const open = new Set((() => { try { return JSON.parse(localStorage.getItem(OPEN_KEY)) || []; } catch { return []; } })());
+function setOpen(id, on) {
+  if (on) open.add(id); else open.delete(id);
+  try { localStorage.setItem(OPEN_KEY, JSON.stringify([...open])); } catch { /* storage blocked */ }
+}
 const MOBILE = window.matchMedia?.('(max-width:640px)') ?? {matches: false};
 // Shown inside NewsMap (?embed): the page fills the frame with no header line, and ctrl-click anywhere on it (or Esc)
 // asks NewsMap to close it.
@@ -70,52 +79,77 @@ function model(data) {
   });
 }
 
-function statusText(g) {
-  if (state.failed) return 'Unknown';
-  if (g.members.length === 1) return STATUS[g.status] || g.status;
+// The members that are not up, for the line under a group's name; empty when all is well.
+function trouble(g) {
+  if (state.failed) return '';
   const bad = g.members.filter(m => m.status !== 'up');
-  if (!bad.length) return 'Up';
-  if (bad.length === g.members.length && new Set(bad.map(m => m.status)).size === 1) return `All ${STATUS[bad[0].status].toLowerCase()}`;
+  if (!bad.length) return '';
+  if (bad.length === g.members.length && new Set(bad.map(m => m.status)).size === 1) {
+    const s = STATUS[bad[0].status];
+    return bad.length === 1 ? s : `All ${s.toLowerCase()}`;
+  }
   return bad.map(m => `${m.name} ${STATUS[m.status].toLowerCase()}`).join(', ');
 }
 
 const icon = (m, cls) => m.icon ? el('img', {class: cls, src: m.icon, alt: '', width: 16, height: 16, loading: 'lazy'}) : el('i', {class: `${cls} blank`});
 
-function strip(g, times, size) {
-  const n = times.length;
-  const svg = el('svg:svg', {class: 'strip', viewBox: `0 0 ${n} 1`, preserveAspectRatio: 'none', role: 'img', 'aria-label': `${g.name} health, last 24 hours`});
-  times.forEach((t, i) => {
-    const s = worst(g.members.map(m => bucketStatus(m.rows.get(t))).filter(Boolean).concat('up'));
-    const any = g.members.some(m => bucketStatus(m.rows.get(t)));
-    svg.append(el('svg:rect', {x: i + 0.1, y: 0, width: 0.8, height: 1, fill: `var(--${any ? FILL[s] : 'none'})`}));
+// One bar per MERGE slots, as bad as its worst check; the tooltip says how many checks that was.
+function strip(name, members, times, size) {
+  const bars = [];
+  for (let end = times.length; end > 0; end -= MERGE) bars.unshift(times.slice(Math.max(0, end - MERGE), end));
+  const n = bars.length;
+  const cells = bars.map(ts => members.map(m => {
+    const c = [0, 0, 0], took = [];
+    for (const t of ts) { const r = m.rows.get(t); if (r) { for (let k = 0; k < 3; k++) c[k] += r[k + 1]; took.push(r[4]); } }
+    return {status: c[2] ? 'down' : c[1] ? 'degraded' : c[0] ? 'up' : null, up: c[0], all: c[0] + c[1] + c[2], ms: mean(took)};
+  }));
+  const svg = el('svg:svg', {class: 'strip', viewBox: `0 0 ${n} 1`, preserveAspectRatio: 'none', role: 'img', 'aria-label': `${name} health, last 24 hours`});
+  cells.forEach((cell, i) => {
+    const seen = cell.map(c => c.status).filter(Boolean);
+    svg.append(el('svg:rect', {x: i + 0.12, y: 0, width: 0.76, height: 1, fill: `var(--${seen.length ? FILL[worst(seen)] : 'none'})`}));
   });
   scrub(svg, e => {
     const box = svg.getBoundingClientRect(), i = Math.max(0, Math.min(n - 1, Math.floor((e.clientX - box.left) / box.width * n)));
-    showTip(e, `${g.name}  ${clock(times[i])} - ${clock(times[i] + size)}`, g.members.map(m => {
-      const r = m.rows.get(times[i]), s = bucketStatus(r);
-      return [s || 'neutral', m.name, !s ? 'no data' : `${STATUS[s]}${num(r[4]) ? ` · ${ms(r[4])} ms` : ''}`];
-    }));
+    const lines = cells[i].map((c, k) => [c.status || 'neutral', members[k].name, !c.status ? 'no data'
+      : c.status === 'up' ? (num(c.ms) ? `${ms(c.ms)} ms` : 'Up') : `${STATUS[c.status]}, ${c.all - c.up} of ${c.all} checks`]);
+    // A long group shows only the members with something to say.
+    const bad = lines.filter(l => l[0] === 'down' || l[0] === 'degraded'), rest = lines.length - bad.length;
+    showTip(e, `${name}  ${clock(bars[i][0])} - ${clock(bars[i].at(-1) + size)}`, lines.length <= 4 ? lines
+      : bad.length ? bad.concat(rest ? [['up', `${rest} others`, 'fine']] : []) : cells[i].some(c => c.status) ? [['up', `All ${lines.length}`, 'Up']] : [['neutral', 'No data', '']]);
   }, hideTip);
   return svg;
 }
 
+const figures = (up, took) => [
+  el('div', {class: 'pct', title: 'Uptime, last 24 hours'}, el('b', {text: pct(up)})),
+  el('div', {class: 'ms', title: 'Response time now'}, num(took) && !state.failed ? el('b', {text: ms(took)}) : null, num(took) && !state.failed ? el('small', {text: ' ms'}) : null)];
+
+function memberRow(m, times, size) {
+  return el('div', {class: `row member ${m.status}`},
+    el('div', {class: 'head'}, shape(m.status), icon(m, 'ico'), el('span', {class: 'name', text: m.name}),
+      m.status === 'up' || state.failed ? null : el('span', {class: 'why', text: STATUS[m.status] || m.status})),
+    strip(m.name, [m], times, size), ...figures(uptime([...m.rows.values()]), m.latency_ms));
+}
+
 function renderGroups(list, data) {
   const times = slots(data), size = data.bucket_seconds || 300;
+  // The lines are made again on every poll: put the keyboard (or remote) focus back where it was.
+  const focused = document.activeElement?.getAttribute?.('data-group');
+  let refocus = null;
   $('groups').replaceChildren(...list.map(g => {
-    const single = g.members.length === 1, m0 = g.members[0];
-    const head = el('div', {class: 'head'},
-      el('div', {class: 'title'}, single ? icon(m0, 'ico') : g.id === 'pcs' ? icon({icon: 'status/pc.svg'}, 'ico') : null, el('h2', {text: g.name})),
-      single ? null : el('div', {class: 'chips'}, ...g.members.map(m =>
-        el('span', {class: `chip ${m.status}`, title: `${m.name}: ${STATUS[m.status] || m.status}${num(m.latency_ms) ? `, ${ms(m.latency_ms)} ms` : ''}`},
-          icon(m, 'ico'), el('span', {text: m.name}), m.status === 'up' ? null : shape(m.status)))));
-    const text = statusText(g);
-    return el('article', {class: `row ${g.status}`, style: {'--c': g.color}},
-      head,
-      el('div', {class: 'now', title: text}, shape(g.status), el('span', {text})),
-      strip(g, times, size),
-      el('div', {class: 'pct', title: 'uptime, last 24 hours'}, el('b', {text: pct(g.uptime)})),
-      el('div', {class: 'ms'}, el('b', {text: state.failed ? '-' : ms(g.latency)}), el('small', {text: ' ms'})));
+    const many = g.members.length > 1, on = many && open.has(g.id), why = trouble(g);
+    const label = [shape(g.status), el('span', {class: 'name', text: g.name}),
+      many ? el('span', {class: 'count', text: String(g.members.length)}) : null, why ? el('span', {class: 'why', text: why, title: why}) : null];
+    const head = many ? el('button', {class: 'head', type: 'button', 'aria-expanded': String(on), 'data-group': g.id}, ...label) : el('div', {class: 'head'}, ...label);
+    if (many) {
+      head.addEventListener('click', () => { setOpen(g.id, !open.has(g.id)); render(); });
+      if (focused === g.id) refocus = head;
+    }
+    return el('article', {class: 'group'},
+      el('div', {class: `row ${g.status}`}, head, strip(g.name, g.members, times, size), ...figures(g.uptime, g.latency)),
+      ...(on ? g.members.map(m => memberRow(m, times, size)) : []));
   }), el('div', {class: 'axis'}, ...['-24h', '-18h', '-12h', '-6h', 'now'].map(t => el('span', {text: t}))));
+  refocus?.focus({preventScroll: true});
 }
 
 function renderOverall(list) {
@@ -134,6 +168,21 @@ function niceMax(v) {
   return (f <= 1 ? 1 : f <= 2 ? 2 : f <= 2.5 ? 2.5 : f <= 5 ? 5 : 10) * step;
 }
 
+// The time labels under a chart: round hours, as many as fit between the two ends.
+function timeLabels(svg, times, size, {L, pw, y, tv, sc}) {
+  const n = times.length, span = (times[n - 1] - times[0]) || 1, gap = pw / Math.max(1, n - 1);
+  const wide = (tv ? 100 : 64 * sc), hours = [1, 2, 3, 4, 6, 8, 12].find(h => h * 3600 / size * gap >= wide) || 12;
+  svg.append(el('svg:text', {x: L, y, 'text-anchor': 'start', text: clock(times[0])}));
+  // From local midnight, so the labels are 12, 3, 6, 9 here and not those hours in UTC.
+  const zero = new Date(times[0] * 1000).setHours(0, 0, 0, 0) / 1000, every = hours * 3600;
+  for (let t = zero + Math.ceil((times[0] - zero) / every) * every; t < times[n - 1]; t += every) {
+    const x = L + (t - times[0]) / span * pw;
+    if (x - L < wide * 1.5 || L + pw - x < wide) continue;
+    svg.append(el('svg:text', {x, y, 'text-anchor': 'middle', text: clock(t)}));
+  }
+  svg.append(el('svg:text', {x: L + pw, y, 'text-anchor': 'end', text: 'now'}));
+}
+
 const legend = (id, list) => $(id).replaceChildren(...list.map(g => el('span', {style: {'--c': g.color}}, el('i'), el('span', {text: g.name}))));
 // The page text grows with the window (status.css); chart margins and label spacing follow it. 1 at 13px.
 const textScale = () => Math.max(1, (parseFloat(getComputedStyle(document.body).fontSize) || 13) / 13);
@@ -141,12 +190,21 @@ const axisNum = v => v >= 10 || !v ? String(Math.round(v)) : v >= 1 ? v.toFixed(
 
 function renderLatency(list, data) {
   const times = slots(data);
-  const lines = list.map(g => {
+  const lines = list.filter(g => g.members.some(m => times.some(t => num(m.rows.get(t)?.[4])))).map(g => {
     const vals = times.map(t => mean(g.members.map(m => m.rows.get(t)?.[4])));
     const peaks = times.map(t => Math.max(-1, ...g.members.map(m => m.rows.get(t)?.[5]).filter(num)));
-    return {color: g.color, name: g.name, vals, tip: i => num(vals[i]) ? `${ms(vals[i])} ms${peaks[i] >= 0 ? ` (max ${ms(peaks[i])})` : ''}` : 'no data'};
+    return {id: g.id, color: g.color, name: g.name, vals, tip: i => num(vals[i]) ? `${ms(vals[i])} ms${peaks[i] >= 0 ? ` (max ${ms(peaks[i])})` : ''}` : 'no data'};
   });
-  legend('latency-legend', list);
+  // A group in the legend is a switch: it keeps its line and fades the rest.
+  if (!lines.some(l => l.id === state.pick)) state.pick = null;
+  const focused = document.activeElement?.getAttribute?.('data-line');
+  $('latency-legend').replaceChildren(...lines.map(l => {
+    const b = el('button', {type: 'button', class: state.pick && state.pick !== l.id ? 'off' : null, style: {'--c': l.color},
+      'aria-pressed': String(state.pick === l.id), 'data-line': l.id}, el('i'), el('span', {text: l.name}));
+    b.addEventListener('click', () => { state.pick = state.pick === l.id ? null : l.id; render(); });
+    return b;
+  }));
+  if (focused) [...$('latency-legend').children].find(b => b.getAttribute('data-line') === focused)?.focus({preventScroll: true});
   lineChart($('latency-chart'), times, lines, {label: 'Response time per group, last 24 hours', empty: 'Collecting response times',
     size: data.bucket_seconds || 300, fmt: axisNum});
 }
@@ -167,21 +225,15 @@ function lineChart(box, times, lines, {label, empty, size, fmt}) {
     svg.append(el('svg:line', {class: k ? 'grid' : 'base', x1: L, x2: L + pw, y1: y, y2: y}),
       el('svg:text', {x: L - 6, y: y + lift, 'text-anchor': 'end', text: fmt(v)}));
   }
-  const perHour = Math.max(1, Math.round(3600 / size)), gap = pw / Math.max(1, times.length - 1);
-  const step = perHour * ([1, 2, 3, 4, 6, 8, 12].find(h => h * perHour * gap >= (tv ? 100 : 64 * sc)) || 12);
-  for (let i = 0; i < times.length; i += step) {
-    if (X(times.length - 1) - X(i) < (tv ? 80 : 48 * sc)) break;
-    svg.append(el('svg:text', {x: X(i), y: H - 4 * sc, 'text-anchor': i ? 'middle' : 'start', text: clock(times[i])}));
-  }
-  svg.append(el('svg:text', {x: X(times.length - 1), y: H - 4 * sc, 'text-anchor': 'end', text: 'now'}));
-  for (const {color, vals} of lines) {
+  timeLabels(svg, times, size, {L, pw, y: H - 4 * sc, tv, sc});
+  for (const {id, color, vals} of lines) {
     let d = '', pen = false;
     vals.forEach((v, i) => {
       if (!num(v)) { pen = false; return; }
       // A segment starts with a zero-length stroke, so a lone point still shows as a (round-capped) dot.
       d += `${pen ? 'L' : 'M'}${X(i).toFixed(1)} ${Y(v).toFixed(1)}${pen ? '' : 'h0'}`; pen = true;
     });
-    if (d) svg.append(el('svg:path', {class: 'series', d, stroke: color}));
+    if (d) svg.append(el('svg:path', {class: 'series', d, stroke: color, 'stroke-opacity': id && state.pick && state.pick !== id ? .12 : null}));
   }
   const cross = el('svg:line', {class: 'cross', y1: T, y2: T + ph, x1: L, x2: L, visibility: 'hidden'});
   const hit = el('svg:rect', {x: L, y: T, width: pw, height: ph, fill: 'transparent'});
@@ -228,9 +280,10 @@ function renderResources(list) {
   const series = k => groups.map(g => ({color: g.color, name: g.name, vals: fillShort(times.map(t => g.rows.get(t)?.[k] ?? null))}));
   legend('res-legend', groups);
   const last = r.pc?.rows?.at(-1);     // the whole PC's figures are sent to the owner only
-  $('res-pc').textContent = last ? `whole PC now: ${cpuText(last[1])} CPU, ${mb(last[2])} of ${mb(r.pc.total_mb)} memory` : '';
   const cpu = series(1), mem = series(2);
   const now = s => { const v = s.map(x => x.vals.at(-1)).filter(num); return v.length ? v.reduce((a, b) => a + b, 0) : null; };
+  $('res-pc').textContent = [num(now(cpu)) && `${cpuText(now(cpu))} CPU`, num(now(mem)) && `${mb(now(mem))} memory`,
+    last && `whole PC ${cpuText(last[1])}, ${mb(last[2])} of ${mb(r.pc.total_mb)}`].filter(Boolean).join(' · ');
   $('cpu-now').textContent = num(now(cpu)) ? cpuText(now(cpu)) + ' now' : '';
   $('mem-now').textContent = num(now(mem)) ? mb(now(mem)) + ' now' : '';
   stackChart($('cpu-chart'), times, cpu, {label: 'CPU of the public sites, stacked by group', empty: 'Collecting CPU use', size: r.step,
@@ -261,15 +314,7 @@ function stackChart(box, times, series, {label, empty, size, fmt, text}) {
     svg.append(el('svg:line', {class: k ? 'grid' : 'base', x1: L, x2: L + pw, y1: y, y2: y}),
       el('svg:text', {x: L - 6, y: y + lift, 'text-anchor': 'end', text: fmt(v)}));
   }
-  const span = (times[n - 1] - times[0]) || 1, gap = pw / (n - 1);
-  const hours = [1, 2, 3, 4, 6, 8, 12].find(h => h * 3600 / size * gap >= (tv ? 100 : 64 * sc)) || 12;
-  for (let t = Math.ceil(times[0] / (hours * 3600)) * hours * 3600; t < times[n - 1]; t += hours * 3600) {
-    const x = L + (t - times[0]) / span * pw;
-    if (L + pw - x < (tv ? 80 : 48 * sc) || x - L < (tv ? 110 : 70 * sc)) continue;
-    svg.append(el('svg:text', {x, y: H - 4 * sc, 'text-anchor': 'middle', text: clock(t)}));
-  }
-  svg.append(el('svg:text', {x: L, y: H - 4 * sc, 'text-anchor': 'start', text: clock(times[0])}),
-    el('svg:text', {x: L + pw, y: H - 4 * sc, 'text-anchor': 'end', text: 'now'}));
+  timeLabels(svg, times, size, {L, pw, y: H - 4 * sc, tv, sc});
   // Each run of slots with data becomes one closed shape per band (its top edge forward, the band below back).
   const runs = [];
   for (let i = 0; i < n; i++) if (has[i]) { const s = i; while (i + 1 < n && has[i + 1]) i++; runs.push([s, i]); }
@@ -319,7 +364,7 @@ function renderPcs() {
   const low = 10;   // the share of a drive left free below which it shows red (the server's default)
   const pcs = v.pcs.map((p, i) => ({...p, color: PC_COLORS[i % PC_COLORS.length]}));
   const t = v.total || {};
-  const parts = [`${t.reporting} of ${pcs.length} reporting`];
+  const parts = pcs.length > 1 || !t.reporting ? [`${t.reporting} of ${pcs.length} reporting`] : [];
   if (t.cores > 0) parts.push(`CPU ${axisNum(t.cpu_cores_busy)} of ${Math.round(t.cores)} cores`);
   if (t.mem_total_mb > 0) parts.push(`memory ${mb(t.mem_used_mb)} of ${mb(t.mem_total_mb)}`);
   if (t.vram_total_mb > 0) parts.push(`video ${mb(t.vram_used_mb)} of ${mb(t.vram_total_mb)}`);
@@ -342,7 +387,7 @@ function renderPcs() {
       dTotal ? gauge([el('b', {text: mb(dFree)}), ' free', tight.length ? el('span', {class: 'lowdisk', text: ` (${tight.join(' ')} low)`}) : ''],
         share(dTotal - dFree, dTotal), tight.length ? 'var(--bad)' : p.color) : el('div', {class: 'gauge'}, el('span', {text: '-'})));
   }));
-  legend('pcs-legend', pcs);
+  legend('pcs-legend', pcs.length > 1 ? pcs : []);
   let times = slots({time: v.time, bucket_seconds: v.step, window_seconds: v.window_seconds});
   const rows = pcs.map(p => new Map((p.rows || []).map(r => [r[0], r])));
   const first = times.findIndex(t => rows.some(m => m.has(t)));
@@ -400,6 +445,13 @@ function render() {
   renderLatency(list, state.data);
   renderPcs();
   drawn = chartSizes();
+}
+
+// The two panels open and close as <details>; a closed one's charts have no size, and are drawn when it opens (the
+// observer below).
+for (const id of ['resources', 'pcs']) {
+  $(id).open = open.has(id);
+  $(id).addEventListener('toggle', () => setOpen(id, $(id).open));
 }
 
 // A chart box that changes size after it was drawn (a panel appearing, the frame resized) is drawn again at once.

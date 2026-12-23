@@ -1,4 +1,4 @@
-// status.spherein.space's Other PCs panel (web/status/status.js renderPcs), drawn into a fake DOM.
+// status.spherein.space's page (web/status/status.js): the group lines and the Other PCs panel, drawn into a fake DOM.
 // Run: node --test tests/status_pcs_ui.test.mjs
 import test from 'node:test';
 import assert from 'node:assert/strict';
@@ -17,7 +17,8 @@ class Element {
   append(...nodes) { this.children.push(...nodes); }
   replaceChildren(...nodes) { this.children = nodes; this._text = ''; }
   setAttribute(k, v) { this.attrs[k] = v; }
-  addEventListener() {}
+  addEventListener(type, fn) { (this.on ??= {})[type] = fn; }
+  getAttribute(k) { return this.attrs[k] ?? null; }
   getBoundingClientRect() { return {left: 0, top: 0, width: 900, height: 300}; }
   closest() { return null; }
   find(pred) { return [this, ...this.children.filter(c => typeof c !== 'string').flatMap(c => c.find(pred))].filter(pred); }
@@ -86,4 +87,35 @@ test('no PCs, or a server without the route: the panel stays hidden', async () =
   dom = load({'/status/api': snapshot, '/status/api/pcs': {...pcsView, pcs: []}});
   await settle();
   assert.equal(dom.pcs.hidden, true);
+});
+
+const media = {time: T, bucket_seconds: 300, window_seconds: 86400,
+  apps: [{id: 'west', name: 'West', status: 'up', latency_ms: 4}, {id: 'manga', name: 'Manga', status: 'down'}, {id: 'valkey', name: 'Valkey', status: 'up'}],
+  groups: [{id: 'media', name: 'Media', members: ['west', 'manga'], color: '#d9518f'}, {id: 'infra', name: 'Infrastructure', members: ['valkey']}],
+  series: {west: [[start, 20, 0, 0, 4, 5]], manga: [[start, 18, 0, 2, 5, 9]], valkey: [[start, 20, 0, 0, null, null]]}};
+
+test('a group is one line that names what is wrong; opening it lists the members', async () => {
+  const dom = load({'/status/api': media});
+  await settle();
+  const names = () => dom.groups.find(n => n.attrs.class === 'name').map(n => n.textContent);
+  assert.deepEqual(names(), ['Media', 'Infrastructure']);
+  assert.match(dom.groups.textContent, /Manga down/);
+  assert.match(dom.overall.textContent, /Manga down/);
+  const head = dom.groups.find(n => n.attrs['data-group'] === 'media')[0];
+  assert.equal(head.attrs['aria-expanded'], 'false');
+  head.on.click();
+  assert.deepEqual(names(), ['Media', 'West', 'Manga', 'Infrastructure']);
+  assert.equal(dom.groups.find(n => n.attrs['data-group'] === 'media')[0].attrs['aria-expanded'], 'true');
+  assert.equal(dom.groups.find(n => n.attrs['data-group'] === 'infra').length, 0);   // one member: nothing to open
+});
+
+test('a strip bar is as bad as its worst check, and only groups with response times are in the chart', async () => {
+  const dom = load({'/status/api': media});
+  await settle();
+  const strips = dom.groups.find(n => n.attrs.class === 'strip');
+  assert.equal(strips[0].children.length, 96);
+  assert.equal(strips[0].children.at(-1).attrs.fill, 'var(--bad)');
+  assert.equal(strips[1].children.at(-1).attrs.fill, 'var(--ok)');
+  assert.equal(strips[1].children[0].attrs.fill, 'var(--none)');
+  assert.equal(dom['latency-legend'].textContent, 'Media');
 });

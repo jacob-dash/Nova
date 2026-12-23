@@ -19,8 +19,6 @@ h2{font-size:1em;font-weight:600;margin:0;white-space:nowrap;overflow:hidden;tex
 .bar{display:flex;align-items:center;gap:16px;padding:2px 2px 0;flex-wrap:wrap}
 .overall{display:flex;align-items:center;gap:8px;font-size:1.15em;font-weight:600;min-width:0}
 .overall .shape{width:.7em;height:.7em}
-.key{margin-left:auto;display:flex;gap:12px;color:var(--text-2);font-size:.9em;align-items:center}
-.key>span{display:flex;align-items:center;gap:5px}
 .shape{display:inline-block;width:.62em;height:.62em;flex-shrink:0;background:var(--none);border-radius:50%}
 .shape.up{background:var(--ok)}
 .shape.degraded{background:var(--warn);border-radius:0;clip-path:polygon(50% 0,100% 100%,0 100%)}
@@ -28,35 +26,41 @@ h2{font-size:1em;font-weight:600;margin:0;white-space:nowrap;overflow:hidden;tex
 .panel{background:var(--panel);border:1px solid var(--ring);border-radius:6px;padding:var(--pad);min-width:0}
 .panel-head{display:flex;align-items:baseline;gap:12px;margin-bottom:6px;flex-wrap:wrap}
 
-/* One row per group: name and members, status, 24 h strip, uptime, response time. */
-.groups{display:grid;gap:2px;padding:6px var(--pad)}
-.row{display:grid;grid-template-columns:minmax(0,19em) 10em minmax(0,1fr) 4.6em 4.6em;align-items:center;gap:1.08em;padding:7px 0;border-top:1px solid var(--line);min-width:0}
-.row:first-child{border-top:0}
-.head{display:grid;gap:4px;min-width:0}
-.title{display:flex;align-items:center;gap:7px;min-width:0}
-.title h2{position:relative;padding-left:10px}
-.title h2::before{content:"";position:absolute;left:0;top:.3em;width:3px;height:.9em;border-radius:2px;background:var(--c)}
-.title .ico+h2{padding-left:0}
-.title .ico+h2::before{display:none}
+/* One line per group: name (and what is wrong), 24 h strip, uptime, response time. Its members are the same line, indented. */
+.groups{--name:19em;--fig:4.6em;--col:1.08em;padding:4px var(--pad) 8px}
+.group{border-top:1px solid var(--line)}
+.group:first-child{border-top:0}
+.row{display:grid;grid-template-columns:minmax(0,var(--name)) minmax(0,1fr) var(--fig) var(--fig);align-items:center;gap:var(--col);min-height:2.9em;min-width:0}
+.head{display:flex;align-items:center;gap:.7em;min-width:0;text-align:left}
+.name{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+button.head{appearance:none;font:inherit;color:inherit;background:none;border:0;padding:0;margin:0;align-self:stretch;cursor:pointer}
+.group>.row:first-child .name{font-weight:600}
+button.head::after{content:"";order:1;width:.4em;height:.4em;flex-shrink:0;border:solid var(--muted);border-width:0 1.5px 1.5px 0;transform:rotate(-45deg);transition:transform .12s}
+button.head[aria-expanded=true]::after{transform:rotate(45deg)}
+button.head:hover .name{color:var(--accent-2)}
+:focus-visible{outline:2px solid var(--accent);outline-offset:2px;border-radius:4px}
+.count{color:var(--muted);font-size:.9em;font-variant-numeric:tabular-nums}
+.why{order:2;color:var(--bad);font-size:.92em;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;min-width:0;flex:1}
+.row.degraded .why{color:var(--warn)}
+.row.unknown .why{color:var(--muted)}
+.row.member{min-height:2.3em;color:var(--text-2)}
+.row.member .head{padding-left:1.3em}
+.row.member .strip{height:1em}
+.row.member:last-child{margin-bottom:.5em}
 .ico{width:1.23em;height:1.23em;border-radius:.3em;flex-shrink:0;display:block}
 .ico.blank{background:var(--axis)}
-.chips{display:flex;flex-wrap:wrap;gap:4px 10px;color:var(--text-2);font-size:.92em}
-.chip{display:inline-flex;align-items:center;gap:5px;white-space:nowrap}
-.chip.down{color:var(--bad)}
-.chip.degraded{color:var(--warn)}
-.chip.unknown{color:var(--muted)}
-.now{display:flex;align-items:center;gap:6px;color:var(--text-2);min-width:0}
-.now span{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
-.row.down .now{color:var(--bad)}
-.row.degraded .now{color:var(--warn)}
-.strip{width:100%;height:1.7em;display:block;touch-action:pan-y}
+.strip{width:100%;height:1.55em;display:block;touch-action:pan-y}
 .pct,.ms{text-align:right;font-variant-numeric:tabular-nums;white-space:nowrap}
 .pct b,.ms b{font-weight:500}
 .ms small{color:var(--muted)}
-.axis{display:flex;justify-content:space-between;color:var(--muted);font-size:.85em;margin:2px calc((4.6em * 2 + 2.16em) / .85) 0 calc((19em + 10em + 2.16em) / .85)}
+.axis{display:flex;justify-content:space-between;color:var(--muted);margin:2px calc(2*(var(--fig) + var(--col))) 0 calc(var(--name) + var(--col))}
+.axis span{font-size:.85em}
 
 .legend{margin-left:auto;display:flex;flex-wrap:wrap;gap:4px 12px;color:var(--text-2);font-size:.9em}
 .legend>span{display:flex;align-items:center;gap:5px}
+.legend button{appearance:none;font:inherit;color:inherit;background:none;border:0;padding:2px 0;cursor:pointer;display:flex;align-items:center;gap:5px;transition:opacity .12s}
+.legend button:hover{color:var(--text)}
+.legend button.off{opacity:.45}
 .legend i,.swatch{display:inline-block;width:.77em;height:3px;border-radius:2px;background:var(--c)}
 .chart{height:max(13em,22vh);position:relative}
 .chart svg{display:block}
@@ -74,12 +78,22 @@ h2{font-size:1em;font-weight:600;margin:0;white-space:nowrap;overflow:hidden;tex
 .chart .edge{fill:none;stroke-width:1.25;stroke-linejoin:round}
 .chart.res{height:max(13em,20vh)}
 
+/* Resources and Other PCs: closed they are one line, the name and the figures now. */
+.total{margin-left:auto;color:var(--text-2);font-size:.92em;font-variant-numeric:tabular-nums}
+summary.panel-head{margin:0;cursor:pointer;list-style:none;align-items:center}
+summary.panel-head::-webkit-details-marker{display:none}
+summary.panel-head::after{content:"";width:.4em;height:.4em;margin:0 .3em;border:solid var(--muted);border-width:0 1.5px 1.5px 0;transform:rotate(-45deg);transition:transform .12s}
+details[open]>summary.panel-head{margin-bottom:.8em}
+details[open]>summary.panel-head::after{transform:rotate(45deg)}
+summary.panel-head:hover h2{color:var(--accent-2)}
+.res-panel>.legend{margin:0 0 .6em}
+
 /* Other PCs: one line per machine (status, CPU, memory, GPU, drives), then the 24 h charts. */
-.pcs-total{margin-left:auto;color:var(--text-2);font-size:.9em;font-variant-numeric:tabular-nums}
 .pcs-table{display:grid;gap:2px;margin-bottom:.77em}
-.pc{display:grid;grid-template-columns:minmax(0,12em) repeat(4,minmax(0,1fr));gap:1.08em;align-items:center;padding:5px 0;border-top:1px solid var(--line);font-variant-numeric:tabular-nums}
+.pc{display:grid;grid-template-columns:minmax(0,17em) repeat(4,minmax(0,1fr));gap:1.08em;align-items:center;padding:5px 0;border-top:1px solid var(--line);font-variant-numeric:tabular-nums}
 .pc:first-child{border-top:0}
-.pc.head{color:var(--muted);font-size:.85em;padding:0 0 2px}
+.pc.head{color:var(--muted);padding:0 0 2px}
+.pc.head span{font-size:.85em}
 .pc .name{display:flex;align-items:center;gap:7px;min-width:0;font-weight:600}
 .pc .name span{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .pc .name small{font-weight:400;color:var(--muted);white-space:nowrap}
@@ -95,42 +109,43 @@ h2{font-size:1em;font-weight:600;margin:0;white-space:nowrap;overflow:hidden;tex
 .tip div span{color:var(--text-2)}
 .tip div b{margin-left:auto;padding-left:12px;font-weight:500;font-variant-numeric:tabular-nums}
 
-@media(max-width:900px){
-  .row{grid-template-columns:minmax(0,12em) 9em minmax(0,1fr) 4.4em 4.4em;gap:10px}
-  .axis{margin:2px calc(4.4em * 2 + 20px) 0 calc(12em + 9em + 20px)}
-}
-/* Phones: name and status on one line, strip under them, members under that. */
+@media(max-width:900px){.groups{--name:13em;--fig:4.4em;--col:10px}}
+/* Phones: name and figures on one line, the strip under them. */
 @media(max-width:640px){
   body{font-size:14px}
-  .key{margin-left:0}
-  .row{grid-template-columns:minmax(0,1fr) auto auto;grid-template-areas:"head pct ms" "now now now" "strip strip strip";gap:6px 12px;padding:10px 0}
-  .head{grid-area:head}
-  .row.up .now{display:none}
-  .now{grid-area:now}
-  .strip{grid-area:strip;height:20px}
+  .row{grid-template-columns:minmax(0,1fr) auto auto;grid-template-areas:"head pct ms" "strip strip strip";gap:4px 12px;padding:8px 0 10px}
+  .row>.head{grid-area:head;min-height:2.2em;flex-wrap:wrap;row-gap:0}
+  .why{flex:1 0 100%;white-space:normal}
+  .strip,.row.member .strip{grid-area:strip;height:16px}
+  .row.member{padding:2px 0 8px}
+  .row.member .why{flex:1 0 auto}
+  .row.member .head{padding-left:0}
+  .row.member .strip{height:10px}
   .pct{grid-area:pct}
-  .ms{grid-area:ms}
-  .axis{margin:2px 0 0}
+  .ms{grid-area:ms;min-width:3.6em}
+  .axis{margin:0}
+  .legend button{padding:6px 0}
+  .total{flex:1;text-align:right}
   .chart{height:150px}
   .legend{margin-left:0}
   .res-charts{grid-template-columns:1fr}
   .pc{grid-template-columns:minmax(0,1fr) minmax(0,1fr);gap:6px 12px}
   .pc .name{grid-column:1/-1}
   .pc.head{display:none}
-  .pcs-total{margin-left:0}
   .chart.res{height:130px}
 }
 html.tv body{font-size:20px;max-width:none}
 html.tv .chart text{font-size:16px}
 html.tv .ico{width:24px;height:24px}
-html.tv .strip{height:30px}
+html.tv .strip{height:26px}
 /* Short, wide windows (the Stream Wall's tile): everything on one screen. */
 @media(max-height:620px) and (min-width:641px){
   body{font-size:13px;gap:6px;padding:6px 8px}
   .groups{padding:2px var(--pad)}
-  .row{padding:4px 0;gap:10px}
-  .strip{height:18px}
-  .chart{height:max(90px,calc(100vh - 375px))}
+  .row{min-height:26px}
+  .strip{height:15px}
+  .axis{margin-top:0}
+  .chart{height:max(110px,calc(100vh - 385px))}
   .res-panel,.pcs-panel{display:none}
   .panel{padding:8px 10px}
 }
@@ -140,6 +155,6 @@ html.embed body{font-size:13px;max-width:none;padding:10px 14px 14px}
 html.embed .bar{display:none}
 html.embed .latency-panel{display:flex;flex-direction:column;min-height:0}
 html.embed .chart{flex:1;height:auto;min-height:120px}
-html.embed body{grid-template-rows:auto minmax(0,1fr) auto}
+html.embed body{grid-template-rows:auto minmax(16em,1fr) auto}   /* the frame scrolls once a group or Resources is open */
 html.embed .chart.res{flex:none;height:110px}
 html.embed .pcs-panel{display:none}
