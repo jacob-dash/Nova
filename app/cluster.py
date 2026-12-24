@@ -23,7 +23,8 @@ NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 DISTRO = "sphere"
 PODS_EVERY = 60        # seconds between pod lists
 TASKS_EVERY = 30       # seconds between task looks
-_cache = {}            # key -> (when, value)
+KEEP_LAST = 300        # seconds a look that ran out of time may answer with the last good one
+_cache = {}            # key -> (when, value); ("good", key) -> the last look that got an answer
 
 
 async def _cmd(args, timeout):
@@ -48,19 +49,36 @@ async def _cached(key, every, make):
     return value
 
 
+def _good(key, value):
+    _cache["good", key] = (time.monotonic(), value)
+    return value
+
+
+def _last_good(key, otherwise):
+    """For a look that ran out of time. A PC at 100 % CPU takes over 10 s to start schtasks.exe, which says
+    nothing about the cluster (2026-12-23: six parts shown down during Rust builds, every pod ready). An answer
+    that did come, good or bad, always counts; only silence is bridged, and only for KEEP_LAST."""
+    hit = _cache.get(("good", key))
+    return hit[1] if hit and time.monotonic() - hit[0] < KEEP_LAST else otherwise
+
+
 async def task_state(name):
     """'Running', 'Ready', 'Disabled', ... or 'missing'."""
+    key = ("task", name)
+
     async def look():
         try:
             code, out, _ = await _cmd(["schtasks", "/Query", "/TN", name, "/FO", "CSV", "/NH"], 10)
-        except (OSError, TimeoutError):
+        except TimeoutError:
+            return _last_good(key, "unknown")
+        except OSError:
             return "unknown"
         if code != 0:
-            return "missing"
+            return _good(key, "missing")
         rows = list(csv.reader(io.StringIO(out.decode("utf-8", "replace"))))
         states = [r[2] for r in rows if len(r) >= 3]
-        return "Running" if "Running" in states else (states[0] if states else "unknown")
-    return await _cached(("task", name), TASKS_EVERY, look)
+        return _good(key, "Running" if "Running" in states else (states[0] if states else "unknown"))
+    return await _cached(key, TASKS_EVERY, look)
 
 
 # A pod that failed and whose owner makes a new one in its place (a Deployment's ReplicaSet, a Job): after the
@@ -109,13 +127,15 @@ async def pods():
         try:
             code, out, err = await _cmd(["wsl.exe", "-d", DISTRO, "-u", "root", "-e", "k3s", "kubectl", "get", "pods",
                                          "-A", "-o", "json", "--request-timeout=15s"], 25)
-        except (OSError, TimeoutError) as e:
+        except TimeoutError as e:
+            return _last_good("pods", {"error": f"{type(e).__name__}: {e}"[:160]})
+        except OSError as e:
             return {"error": f"{type(e).__name__}: {e}"[:160]}
         if code != 0:
             text = (err or out).decode("utf-8", "replace").replace("\x00", "").strip()
-            return {"error": (text.splitlines() or ["kubectl failed"])[-1][:160]}
+            return _good("pods", {"error": (text.splitlines() or ["kubectl failed"])[-1][:160]})
         try:
-            return summarize_pods(json.loads(out))
+            return _good("pods", summarize_pods(json.loads(out)))
         except ValueError as e:
             return {"error": f"unreadable pod list: {e}"[:160]}
     return await _cached("pods", PODS_EVERY, look)
@@ -211,7 +231,9 @@ async def _get_local(port, path):
     try:
         writer.write(f"GET {path} HTTP/1.0\r\nHost: 127.0.0.1\r\n\r\n".encode())
         await writer.drain()
-        raw = await asyncio.wait_for(reader.read(1 << 20), 5)
+        # To the end (HTTP/1.0: the server closes): read(n) returns the first piece that arrived, and a page cut
+        # short has no ha_connections, which made the Tunnel row flap between up and degraded.
+        raw = await asyncio.wait_for(reader.read(), 5)
     finally:
         writer.close()
     head, _, body = raw.partition(b"\r\n\r\n")

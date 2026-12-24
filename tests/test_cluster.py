@@ -122,6 +122,50 @@ class ClusterTests(unittest.TestCase):
         self.assertEqual((r["status"], r["detail"]), ("down", "Not running"))
         self.assertFalse([c for c in calls if c[0] == "wsl.exe"])
 
+    # 2026-12-23: Rust builds had the PC at 100 % CPU, schtasks took over 10 s, and the status page showed the
+    # cluster, PostgreSQL, Valkey, tunnel, registry and bot check as down while every pod was ready.
+    def after_a_good_look(self, later, elapsed):
+        """The statuses of all three checks: a good look, then `later` answers `elapsed` seconds on."""
+        healthy = {"items": PODS["items"][:1]}
+        good, _ = fake_cmd({"SphereCluster": "Running", "SphereHostlink": "Running"}, pods=healthy)
+        valkey = {"id": "valkey", "name": "Valkey", "pods": ["sphere/gateway-"]}
+        clock = [1000.0]
+
+        def look(run):
+            with patch.object(cluster, "_cmd", run), patch.object(cluster.time, "monotonic", lambda: clock[0]):
+                return [asyncio.run(f(s))["status"] for f, s in (
+                    (cluster.cluster_check, {"id": "cluster", "name": "k3s"}),
+                    (cluster.hostlink_check, {"id": "hostlink", "name": "Hostlink"}),
+                    (cluster.pods_check, valkey))]
+        self.assertEqual(look(good), ["up"] * 3)
+        clock[0] += elapsed
+        return look(later)
+
+    def slow(self, *programs):
+        good, _ = fake_cmd({"SphereCluster": "Running", "SphereHostlink": "Running"}, pods={"items": PODS["items"][:1]})
+
+        async def run(args, timeout):
+            if args[0] in programs:
+                raise TimeoutError(f"{args[0]} took over {timeout} s")
+            return await good(args, timeout)
+        return run
+
+    def test_a_slow_pc_keeps_the_last_answer(self):
+        for programs in (("schtasks",), ("wsl.exe",), ("schtasks", "wsl.exe")):
+            with self.subTest(programs):
+                cluster._cache.clear()
+                self.assertEqual(self.after_a_good_look(self.slow(*programs), 90), ["up"] * 3)
+
+    def test_the_last_answer_is_not_kept_for_good(self):
+        self.assertEqual(self.after_a_good_look(self.slow("schtasks", "wsl.exe"), cluster.KEEP_LAST + 1), ["down"] * 3)
+
+    def test_a_real_failure_after_a_good_look_shows_at_once(self):
+        stopped, _ = fake_cmd({"SphereCluster": "Ready", "SphereHostlink": "Ready"})
+        self.assertEqual(self.after_a_good_look(stopped, 90), ["down"] * 3)
+        cluster._cache.clear()
+        refused, _ = fake_cmd({"SphereCluster": "Running", "SphereHostlink": "Running"}, kubectl_code=1)
+        self.assertEqual(self.after_a_good_look(refused, 90), ["down", "up", "down"])
+
     def test_hostlink_follows_its_task(self):
         run, _ = fake_cmd({"SphereHostlink": "Running"})
         self.assertEqual(self.check(run, "hostlink")["status"], "up")
@@ -195,6 +239,23 @@ class ScrapeTests(unittest.TestCase):
         self.assertEqual(r["metrics"]["edge_connections"], 8)
         self.assertEqual(r["metrics"]["request_errors"], 14)
         self.assertEqual({c[1] for c in calls if c[0] == "local"}, {20251, 20252})
+
+    def test_metrics_that_arrive_in_pieces_are_read_whole(self):
+        async def go():
+            async def serve(reader, writer):
+                await reader.readuntil(b"\r\n\r\n")
+                writer.write(b"HTTP/1.0 200 OK\r\n\r\nfirst 1\n")
+                await writer.drain()
+                await asyncio.sleep(0.05)          # the rest comes later: one read() would miss it
+                writer.write(CF_A)
+                await writer.drain()
+                writer.close()
+            server = await asyncio.start_server(serve, "127.0.0.1", 0)
+            try:
+                return await cluster._get_local(server.sockets[0].getsockname()[1], "/metrics")
+            finally:
+                server.close()
+        self.assertEqual(asyncio.run(go()), b"first 1\n" + CF_A)
 
     def test_a_connector_without_edge_connections_is_degraded(self):
         r, _ = self.run_check(TUNNEL)                     # b reports 0 connections
