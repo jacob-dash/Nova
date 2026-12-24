@@ -1,6 +1,7 @@
 """Leases on her local models (app/local_llama.py): another program uses one without it being unloaded under it, and
 without it ever stopping another model. No model is started; a fake process stands in."""
 import asyncio
+import itertools
 import tempfile
 import time
 import unittest
@@ -40,8 +41,9 @@ class LeaseTest(unittest.TestCase):
             p.start()
             self.addCleanup(p.stop)
 
-    def lease(self, prefix="qwen4", wait=5):
-        return asyncio.run(ll.lease(self.cfg, prefix, wait))
+    def lease(self, prefix="qwen4", wait=5, ident=None):
+        self.ident = ident or f"{next(IDS):032x}"
+        return asyncio.run(ll.lease(self.cfg, prefix, self.ident, wait))
 
     def idle(self, s, idle=600):
         """One round of the real idle watcher, long after the last use."""
@@ -59,16 +61,26 @@ class LeaseTest(unittest.TestCase):
         s = ll.server("qwen4")
         self.assertEqual(got["port"], int(s.url.rsplit(":", 1)[1]))
         self.assertTrue(self.idle(s))
-        self.assertTrue(ll.end_lease(got["lease"]))
-        self.assertFalse(ll.end_lease(got["lease"]))
+        self.assertTrue(ll.end_lease(self.ident))
+        self.assertFalse(ll.end_lease(self.ident))
         self.assertLess(time.monotonic() - s.last_used, 5)   # given back: the idle time starts now
         self.assertFalse(self.idle(s))
 
     def test_a_forgotten_lease_ends_by_itself(self):
         _, got = self.lease()
         s = ll.server("qwen4")
-        s.leases[got["lease"]] = (time.monotonic() - 1, True)
+        s.leases[self.ident] = (time.monotonic() - 1, True)
         self.assertFalse(self.idle(s))
+
+    def test_the_same_id_is_the_same_lease_and_one_given_back_is_never_granted(self):
+        self.assertEqual(self.lease(ident="a" * 32)[0], 200)
+        self.assertEqual(self.lease(ident="a" * 32)[0], 200)
+        self.assertEqual(ll.server("qwen4").leased(), ["a" * 32])
+        ll.end_lease("a" * 32)
+        ll.end_lease("b" * 32)                                # before it was ever granted
+        for ident in ("a" * 32, "b" * 32):
+            self.assertEqual(self.lease(ident=ident)[0], 410)
+        self.assertEqual(ll.server("qwen4").leased(), [])
 
     def test_one_slot_stays_hers(self):
         self.assertEqual(self.lease()[0], 200)
@@ -118,6 +130,7 @@ class LeaseTest(unittest.TestCase):
         self.assertEqual((seen, ll.server("qwen4").leased()), ([True], []))
 
 
+IDS = itertools.count(1)
 WATCH = ll.Server._watch
 
 if __name__ == "__main__":

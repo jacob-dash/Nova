@@ -206,8 +206,9 @@ class Server:
                 self.leases.pop(ident, None)
         return list(self.leases)
 
-    def hold(self, others=False) -> str:
-        ident = secrets.token_hex(8)
+    def hold(self, ident=None) -> str:
+        """ident: another program's lease, by the id it chose. None: a request she lends out herself."""
+        others, ident = ident is not None, ident or secrets.token_hex(8)
         self.leases[ident] = (time.monotonic() + LEASE_SECONDS, others)
         return ident
 
@@ -405,21 +406,35 @@ def available(cfg) -> list:
     return out
 
 
-async def lease(cfg, prefix, wait=0.0) -> tuple:
-    """(status, answer): 200 {"lease", "port"}; 202 {"state": "loading" | "chatting"}, ask again; 404 no such model;
-    409 it would stop another model; 429 every slot for others is taken; 503 it cannot be loaded."""
+GIVEN_BACK = {}   # lease id -> when: one given back before it was granted is never granted afterwards
+
+
+def _given_back(ident) -> bool:
+    for old, at in list(GIVEN_BACK.items()):
+        if time.monotonic() - at > 120:
+            GIVEN_BACK.pop(old, None)
+    return ident in GIVEN_BACK
+
+
+async def lease(cfg, prefix, ident, wait=0.0) -> tuple:
+    """ident is the asking program's own id for this lease, so it can give it back even when this answer was lost; asked
+    for again it is the same lease. (status, answer): 200 {"port"}; 202 {"state": "loading" | "chatting"}, ask again; 404 no such model;
+    410 this id was given back; 409 it would stop another model; 429 every slot for others is taken; 503 it cannot be loaded."""
     import asyncio
     if prefix not in {m["name"] for m in available(cfg)}:
         return 404, {"error": "no such local model"}
     s, until, failed = server(prefix), time.monotonic() + min(60.0, max(0.0, wait)), []
     while True:
+        if _given_back(ident):
+            return 410, {"error": "That lease was given back."}
         s.leased()
-        if sum(others for _, others in s.leases.values()) >= max(1, int(_get(cfg, prefix, "parallel", 1)) - 1):
+        if ident not in s.leases and sum(others for _, others in s.leases.values()) >= max(1, int(_get(cfg, prefix, "parallel", 1)) - 1):
             return 429, {"error": "The model is busy with other requests."}
         state = "chatting" if _chatting > 0 and not beside(cfg, prefix) else "loading"
         if state == "loading":
             if s.running() and not (s.loading and s.loading.is_alive()) and not s.lock.locked():
-                return 200, {"lease": s.hold(others=True), "port": int(s.url.rsplit(":", 1)[1])}
+                s.hold(ident)
+                return 200, {"port": int(s.url.rsplit(":", 1)[1])}
             if failed:
                 return (409 if isinstance(failed[0], Taken) else 503), {"error": str(failed[0])}
             if not (s.loading and s.loading.is_alive()):
@@ -438,6 +453,7 @@ async def lease(cfg, prefix, wait=0.0) -> tuple:
 
 
 def end_lease(ident) -> bool:
+    GIVEN_BACK[ident] = time.monotonic()
     return any(s.give_back(ident) for s in list(SERVERS.values()))
 
 

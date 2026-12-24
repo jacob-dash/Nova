@@ -2,6 +2,8 @@
 
     backups        the nightly pg_dump folders (sphere-server k8s platform/backup.yaml): newest folder
                    too old, a leftover .tmp (a dump that failed), a database missing or shrunk by half
+    other copies   the reports of the off-site copy and of the jobs that back up Gitea, the secrets and files:
+                   failed, not finished lately, or gone
     restore test   the monthly restore test's result file (platform/restore-check.yaml, which restores
                    the newest dumps into a scratch server inside its own pod): failed, too old, or a
                    database whose table count fell since the last test
@@ -172,12 +174,56 @@ def backup_status(folder: Path, conf: dict, now: float | None = None) -> dict:
     return {"folder": newest.name, "age": age, "dumps": dumps, "problems": problems}
 
 
+JOB_NAMES = {"offsite": "off-site copy", "gitea": "Gitea backup", "secrets": "secrets backup", "files": "files backup"}
+
+
+def job_reports(folder: Path) -> dict:
+    """{job: its report, or None when the file is there but unreadable}: offsite-check.json and jobs/<name>.json."""
+    folder, out = Path(folder), {}
+    for name, file in [("offsite", folder / "offsite-check.json")] + [(f.stem, f) for f in sorted((folder / "jobs").glob("*.json"))]:
+        if re.fullmatch(r"[a-z0-9_-]{1,40}", name) and file.exists():
+            try:
+                data = json.loads(file.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                data = None
+            out[name] = data if isinstance(data, dict) else None
+    return out
+
+
+def job_problems(reports: dict, seen, conf: dict, now: float | None = None) -> list:
+    """[(key, text)]. seen: jobs that have reported before; one of those (and always the off-site copy) that has no
+    report any more is a problem, one that never reported is not."""
+    now, problems = now or time.time(), []
+    for name in sorted(set(reports) | set(seen or ()) | {"offsite"}):
+        label, report = JOB_NAMES.get(name, f"{name} backup"), reports.get(name)
+        at = _iso(report.get("finished")) if report else None
+        if report is None:
+            text = f"The {label} has no readable report, so whether it works is not known."
+        elif report.get("ok") is not True:
+            text = f"The last {label} failed."
+        elif at is None or now - at > conf["backup_max_age_hours"] * 3600:
+            text = f"The {label} has not finished" + (f" for {_age_text(now - at)}." if at else " at a known time.")
+        else:
+            continue
+        problems.append((f"backup:job:{name}", text))
+    return problems
+
+
+def jobs_text(reports: dict, problems: list, now: float | None = None) -> str:
+    now, bad = now or time.time(), dict(problems)
+    lines = [f"Problem: {text}" for text in bad.values()]
+    for name, report in reports.items():
+        if f"backup:job:{name}" not in bad:
+            lines.append(f"{JOB_NAMES.get(name, name + ' backup').capitalize()}: fine, finished {_age_text(now - _iso(report['finished']))} ago.")
+    return "\n".join(lines)
+
+
 def backup_text(status: dict) -> str:
     if not status.get("folder"):
         return "No database backups found."
     total = sum(status["dumps"].values())
     lines = [f"Newest backup: {status['folder']}, {_age_text(status['age'])} old, {len(status['dumps'])} "
-             f"databases, {_mb(total)} in all. Kept 14 days, on this PC only (no off-PC copy yet)."]
+             f"databases, {_mb(total)} in all. Kept 14 days on this PC."]
     lines += [f"Problem: {text}" for _, text in status["problems"]]
     return "\n".join(lines)
 
