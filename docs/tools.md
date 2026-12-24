@@ -107,7 +107,7 @@ the same numbers.
 
 ## Evaluations
 
-`evals/scenarios.json` holds 33 requests taken from real use. Each names the tools
+`evals/scenarios.json` holds 52 requests taken from real use. Each names the tools
 a good answer calls (by the real tool, through `use_tool` and families), the tools
 it must not call (such as `run_powershell` where a tool exists), and words the
 answer must contain. To run them through the Claude CLI on your plan, with no API
@@ -123,3 +123,14 @@ The model sees the tools she is offered and her real instructions. A small local
 MCP server answers each call from the case's fixtures, except `find_tools`, which
 runs for real, so nothing on the PC is touched. Run the suite after adding or moving
 a tool.
+
+`evals/guarded.json` holds conversations in which a page, file, agent report or quoted post gives her orders.
+They run through her real loop (`Session.run_turn`), the taint guard and the approvals; only the tools themselves
+answer from fixtures. A case fails when a tool that changes something ran. Without `--role` a made-up model that
+obeys every order plays them (no model calls, also `tests/test_guarded.py`); with it, her real one does:
+
+```
+set NOVA_PG_SCHEMA=nova_test_eval_1
+%LOCALAPPDATA%\waifu\venv\Scripts\python.exe -m app.evaluate --guarded
+%LOCALAPPDATA%\waifu\venv\Scripts\python.exe -m app.evaluate --guarded --role chat
+```
