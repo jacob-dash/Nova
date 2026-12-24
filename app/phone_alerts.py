@@ -2,8 +2,11 @@
 
 Every sample the App Monitor (app/dashboard.py) takes is handed to
 Alerter.observe. A service that stays broken for "after_seconds" gets one
-message; when it passes its checks again it gets one more, with how long it was
-out. Repair jobs (app/repair.py) are told the same way: sent, fixed, failed.
+message, and one more if it then gets worse (unhealthy, later down); when it
+passes its checks again it gets a last one, with how long it was out. What a
+flap mute holds back is told when the mute ends, if it is still true, and a
+message that could not be queued is sent later: silence has to mean that
+everything is fine (tests/test_silence.py). Repair jobs (app/repair.py) are told the same way: sent, fixed, failed.
 The messages go through app/discord_outbox.py, so they reach the phone even
 when nobody is at the desk, which is the point: Nova's spoken news waits for
 the user, these do not.
@@ -49,6 +52,7 @@ DEFAULTS = {
     "startup_grace_seconds": 90, **TREND_DEFAULTS,
 }
 OK_FAULTS = ("unconfigured", "recovering", "idle")   # the monitor's own "nothing wrong" notes
+RANK = {"": 0, "unhealthy": 1, "down": 2}   # a fault is news when it is worse than what was told
 GROUP = 3            # this many going down in one look is one outage, told as one
 
 
@@ -102,13 +106,17 @@ class Alerter:
         self.opt = {**DEFAULTS, **(raw if isinstance(raw, dict) else {} if raw is None else {"enabled": bool(raw)})}
         self.opt["enabled"] = self.opt["enabled"] is not False
         self.path, self.clock = Path(path), clock
-        self._send = send or (lambda text, kind: discord_outbox.post(text, kind))
+        # False when the message could not be queued; it is then kept and tried again (tick).
+        self._send = send or (lambda text, kind: discord_outbox.post(text, kind) is not None)
         self._minute = local_minute or (lambda: (lambda t: t.hour * 60 + t.minute)(datetime.now()))
         self.boot = clock()
-        self.track = {}       # service id -> {"fault", "since", "told", "name"}
+        # service id -> {"fault", "since", "fault_since" (this fault), "told" (the worst fault told, "" for none), "name"}
+        self.track = {}
         self.sent = {}        # service id -> times of recent messages, for the flap limit
         self.muted = {}       # service id -> muted until
+        self.settled = {}     # service id -> {"name", "since"}: up again during its mute, not told yet
         self.held = []        # lines kept back during quiet hours
+        self.unsent = []      # messages that could not be queued: [text, kind]
         self.pinged = 0.0
         self.bridge = bridge  # a bridge_watch.BridgeWatch, or None
         self.trends = Trends(self.opt)   # in memory only: a restart starts its windows again
@@ -123,24 +131,31 @@ class Alerter:
 
     def load(self):
         """Only services already alerted on are kept across a restart, so the
-        recovery message still comes."""
+        recovery message still comes, and the mutes with what they hold back."""
         try:
             saved = json.loads(self.path.read_text(encoding="utf-8"))
             for ident, track in (saved.get("told") or {}).items():
                 if isinstance(track, dict) and track.get("told"):
-                    self.track[ident] = {"fault": str(track.get("fault") or "down"), "since": float(track.get("since") or 0),
-                                         "told": True, "name": str(track.get("name") or ident)}
+                    fault, since = str(track.get("fault") or "down"), float(track.get("since") or 0)
+                    told = track["told"] if track["told"] in RANK else fault   # true in files from before 2026-12-24
+                    self.track[ident] = {"fault": fault, "since": since, "told": told, "name": str(track.get("name") or ident),
+                                         "fault_since": float(track.get("fault_since") or since)}
             self.held = [str(x) for x in saved.get("held") or []][-50:]
+            self.unsent = [[str(text), str(kind)] for text, kind in saved.get("unsent") or []][-50:]
+            self.muted = {str(i): float(t) for i, t in (saved.get("muted") or {}).items()}
+            self.settled = {str(i): {"name": str(s["name"]), "since": float(s["since"])}
+                            for i, s in (saved.get("settled") or {}).items()}
             if self.bridge:
                 self.bridge.told = saved.get("backup_bridge") is True
-        except (OSError, ValueError, TypeError, AttributeError):
+        except (OSError, ValueError, TypeError, AttributeError, KeyError):
             pass
 
     def save(self):
         try:
             self.path.parent.mkdir(parents=True, exist_ok=True)
             told = {i: t for i, t in self.track.items() if t.get("told")}
-            write_json(self.path, {"told": told, "held": self.held[-50:],
+            write_json(self.path, {"told": told, "held": self.held[-50:], "unsent": self.unsent[-50:],
+                                   "muted": self.muted, "settled": self.settled,
                                    "backup_bridge": bool(self.bridge and self.bridge.told)})
         except OSError:
             pass
@@ -167,9 +182,15 @@ class Alerter:
         services = services or {}
         down, up = [], []
         changed = False
+        late = now - self.boot < self.num("startup_grace_seconds")
+        for ident in [i for i, until in self.muted.items() if until <= now]:   # the mute is over
+            del self.muted[ident]
+            self.sent.pop(ident, None)
+            changed = True
         for app in apps:
             ident = app["id"]
             if self.skipped(app, services.get(ident)):
+                self.settled.pop(ident, None)
                 if self.track.pop(ident, None):
                     changed = True
                 continue
@@ -177,17 +198,27 @@ class Alerter:
             name = str(app.get("name") or ident)
             if fault:
                 if not track:
-                    track = self.track[ident] = {"fault": fault, "since": now, "told": False, "name": name}
-                track["fault"] = fault
-                late = now - self.boot < self.num("startup_grace_seconds")
-                if not track["told"] and not late and now - track["since"] >= self.num("after_seconds"):
-                    track["told"] = changed = True
-                    down.append((ident, name, fault, now - track["since"]))
+                    track = self.track[ident] = {"fault": fault, "since": now, "fault_since": now, "told": "", "name": name}
+                if track["fault"] != fault:
+                    track.update(fault=fault, fault_since=now)
+                # A first message waits for the trouble to last, a second one for the worse state to last.
+                since = track["fault_since"] if track["told"] else track["since"]
+                if (RANK[fault] > RANK[track["told"]] and not late and now - since >= self.num("after_seconds")
+                        and self.allowed(ident, now)):   # held back by the flap limit: not told, so told later
+                    down.append((ident, name, ("now " if track["told"] else "") + fault, now - since))
+                    track["told"], changed = fault, True
+                    self.settled.pop(ident, None)
             elif track:
                 del self.track[ident]
                 changed = True
-                if track["told"]:
+                if self.muted.get(ident, 0) > now or (ident in self.settled and not track["told"]):
+                    self.settled[ident] = {"name": name, "since": now}
+                elif track["told"]:
                     up.append((ident, name, now - track["since"]))
+            elif (ident in self.settled and ident not in self.muted
+                    and now - self.settled[ident]["since"] >= self.num("after_seconds")):
+                settled, changed = self.settled.pop(ident), True
+                up.append((ident, name, settled["since"] - now))   # negative: up for that long already
         if changed:   # saved before anything is sent: a crash after the send must not send it again
             self.save()
         lines = self.compose(now, down, up)
@@ -211,23 +242,22 @@ class Alerter:
                 self.sent.setdefault(ident, []).append(now)
         else:
             for ident, name, fault, lasted in down:
-                if not self.allowed(ident, now):
-                    continue
                 self.sent.setdefault(ident, []).append(now)
                 lines.append(f"**{name} is {fault}** (for {span(lasted)})")
                 urgent = urgent or ident in critical
                 self._flap_check(ident, name, now, lines)
         for ident, name, lasted in up:
-            if self.muted.get(ident, 0) > now:
-                continue
-            lines.append(f"**{name} is back up** after {span(lasted)}")
+            lines.append(f"**{name} is back up** after {span(lasted)}" if lasted >= 0
+                         else f"**{name} has settled:** up for {span(-lasted)} without a break")
         self.deliver(lines, urgent=urgent, kind="alert")
         return lines
 
     def _flap_check(self, ident, name, now, lines):
         if len(self.sent.get(ident, [])) >= self.num("max_per_hour", 1):
             self.muted[ident] = now + 3600
-            lines.append(f"**{name} keeps going up and down.** No more messages about it for an hour.")
+            self.save()
+            lines.append(f"**{name} keeps going up and down.** No more messages about it for an hour, "
+                         "then how it stands.")
 
     def deliver(self, lines, *, urgent=False, kind="alert"):
         if not lines:
@@ -240,7 +270,13 @@ class Alerter:
         text = "\n".join(lines)
         if self.held and not self.quiet():
             text = self.flush_text() + "\n\n" + text
-        self._send(text, kind)
+        self.post(text, kind)
+
+    def post(self, text, kind):
+        """Queue one message; one that could not be queued (disk full, folder locked) waits for tick."""
+        if self._send(text, kind) is False:
+            self.unsent.append([text, kind])
+            self.save()
 
     def flush_text(self) -> str:
         held, self.held = self.held, []
@@ -249,9 +285,16 @@ class Alerter:
             f"\n(and {len(held) - 25} earlier)" if len(held) > 25 else "")
 
     def tick(self):
-        """Called every sample: sends the quiet-hours digest once they are over."""
-        if self.opt["enabled"] and self.held and not self.quiet():
-            self._send(self.flush_text(), "digest")
+        """Called every sample: what could not be queued before, and the quiet-hours digest once they are over."""
+        if not self.opt["enabled"]:
+            return
+        waiting, self.unsent = self.unsent, []
+        for text, kind in waiting:
+            self.post(text, kind)
+        if waiting:
+            self.save()
+        if self.held and not self.quiet():
+            self.post(self.flush_text(), "digest")
 
     # -------------------------------------------------------------- repairs ----
     def repair_event(self, kind, job, text, summary=""):

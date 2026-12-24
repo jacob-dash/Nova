@@ -5,6 +5,7 @@ same outbox and quiet hours as phone alerts) about a problem never seen before, 
 resolved. The app_errors tool lists, shows and resolves them. "error_watch": false in config.json turns the watcher
 off; a dict there overrides app/error_watch.DEFAULTS."""
 import asyncio
+import copy
 import threading
 import time
 from datetime import datetime
@@ -28,18 +29,22 @@ def _quiet(ctx) -> bool:
 def look(ctx, conf, now=None, apps=None, url=None):
     """One round; returns the message sent, if any."""
     now = now or time.time()
-    found, _failed = errors.read(apps or errors.APPS, url or db.read_url())
+    found, failed = errors.read(apps or errors.APPS, url or db.read_url())
     file = ctx.data_dir / "error_watch.json"
     with _lock:
         state = read_json(file, None)
         state = state if isinstance(state, dict) else {}
-        before = repr(state)
+        before = copy.deepcopy(state)
         errors.notice(state, found)
+        errors.blind(state, failed, now)
+        noticed = copy.deepcopy(state)
         text = errors.due(state, conf, now, _quiet(ctx))
-        if repr(state) != before:
-            write_json(file, state)   # first, so a failed post is a lost line, never the same message every minute
+        if state != before:
+            write_json(file, state)   # before the post, so a crash between the two never repeats it every minute
         if text and _phone(ctx).get("enabled") is not False:
-            discord_outbox.post(text, kind="alert", data_dir=ctx.data_dir)
+            if discord_outbox.post(text, kind="alert", data_dir=ctx.data_dir) is None:
+                write_json(file, noticed)   # it could not be queued: still to be told
+                return None
     return text
 
 
@@ -94,7 +99,7 @@ def answer(args, now=None, apps=None, url=None):
     approval="safe",
     keywords=["app errors", "new errors", "error id", "500s", "crashes", "resolve the error"],
     guide="app_errors answers what is failing inside an app. Resolve only when the user says it is fixed or asks.",
-    taint=(True, False),
+    taint=(True, ("action", {"resolve"})),   # an error marked resolved is out of sight: held after outside text
     group="Sphere sites and Cloudflare",
 )
 async def app_errors(args, ctx):

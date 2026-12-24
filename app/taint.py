@@ -344,6 +344,7 @@ ASKED = {
     "set_reminder": re.compile(r"\bremind", re.I),
     "sphere_app": re.compile(r"\brestart|\bbring\b[^.?!\n]{0,40}\bback\b", re.I),   # only its restart acts; it still asks first
     "newsmap_anime_add": re.compile(r"\b(?:add|put|mark|set|plan)\b", re.I),
+    "app_errors": re.compile(r"\bresolve|\b(?:mark|close|clear)\b[^.?!\n]{0,60}\b(?:errors?|fixed|resolved)\b", re.I),
 }
 # Calls that delete for good get neither leeway on its own: tool -> (which calls, what the owner's
 # message must also say). His own board does not excuse deleting from it, and naming the board is

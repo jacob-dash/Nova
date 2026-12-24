@@ -99,12 +99,15 @@ pause, resume, cancel, run.
 - **Where the report goes** (`deliver`). `auto`: said aloud when you are at the PC with her page
   open, otherwise sent to your Discord DM. `discord`: always the DM. `quiet`: only kept. The
   Schedule tab shows each job's last ten runs.
+- **When it fails** (the model did not answer, an error, no report at all) you get a DM whatever
+  `deliver` says: once, then once a day while it goes on failing, and again after it has worked.
 - **What it may use.** Nobody is there to press Allow, so a job may use the tools that never ask,
   plus the ones listed in its own `tools`, which you approve on a card when the job is made. Any
   other tool, and any call flagged as risky, is refused and she says so in the report. Tools that
   act on whatever is on screen (clicks, typing) cannot be given to a job.
 - Outside text read during a run holds back acting tools for the rest of that run, as in any turn.
-- Runs missed while she was off are skipped, except a `once` job, which runs late.
+- Runs missed while she was off are skipped, except a `once` job, which runs late. When she starts,
+  one DM names the daily and weekly jobs that were missed.
 
 ## Approval rules
 

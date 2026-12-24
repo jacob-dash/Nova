@@ -55,6 +55,10 @@ ctx gives a plugin what it needs from Nova:
     ctx.say          await ctx.say(note, notice=None) -> bool. Has her speak up
                      unprompted about the note. False when no page is open or
                      she is mid-reply, so try again later.
+    ctx.tell         the same, but it waits until she has finished: True only when
+                     she really said it, None when she cannot speak now, False
+                     when the turn failed. For what must not be lost: on False,
+                     send it to Discord (see plugins/reminders.py)
     ctx.tell_page    await ctx.tell_page(type="...", **more) -> bool. Sends an
                      event to her open page, for app.js to act on (see
                      plugins/hotkeys.py). False when no page is open.
@@ -99,7 +103,7 @@ async def _nothing_to_stop():
 
 
 ctx = SimpleNamespace(
-    cfg={}, data_dir=None, memory=None, powershell=None, say=_nobody_listening,
+    cfg={}, data_dir=None, memory=None, powershell=None, say=_nobody_listening, tell=_nobody_listening,
     tell_page=_no_page, stop_all=_nothing_to_stop, last_heard=0.0, origin=None, web=False, job=None,
 )
 

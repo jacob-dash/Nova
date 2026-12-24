@@ -108,8 +108,11 @@ async def _speak(ctx, fire, text, fallback):
     until = time.monotonic() + SPEAK_TRIES_SECONDS
     while time.monotonic() < until:
         try:
-            if _owner_here(ctx) and await ctx.say(note, notice=notice):
+            said = await ctx.tell(note, notice=notice) if _owner_here(ctx) else None
+            if said:
                 return "spoken"
+            if said is False:   # her turn failed: the phone now, not the same failure every 5 s
+                break
         except Exception:
             break
         await asyncio.sleep(5)

@@ -1,22 +1,30 @@
 """Reminders. Nova speaks up when one comes due. They are kept in
 data/reminders.json, so they survive a restart; one that came due while she was
-off, or while no page was open, is delivered as soon as she can speak again.
+off is delivered, marked late, as soon as she runs again.
 
-Nothing is announced to an empty desk. Once the user has not touched the
-keyboard or mouse, or said anything to her, for "reminder_away_minutes"
-(config.json, 30 by default; 0 switches this off), reminders that come due are
-held quietly and delivered together when they are back."""
+Each one arrives exactly once, one way or the other (tests/test_silence.py): said
+aloud when the user is at the desk, otherwise as a Discord DM. The DM goes out
+
+- at once when they are away: no keyboard, mouse or word to her for
+  "reminder_away_minutes" (config.json, 30 by default; 0 switches this test off),
+- at once when she tried to say it and the model call failed,
+- after "reminder_phone_minutes" (2) when she cannot speak: no page open, quiet
+  company, a full-screen game, or a long job of hers.
+
+"reminder_discord": false keeps them for her voice alone, however long that takes.
+A reminder leaves the list only once it was said or its DM was queued."""
 import asyncio
 import json
 import threading
 import time
 from datetime import datetime, timedelta
 
-from app import presence, toolkit
+from app import discord_outbox, presence, toolkit
 from app.sphere_kit import write_json
 
 CHECK_SECONDS = 5
 LATE_SECONDS = 120          # past this she mentions that the reminder is late
+PHONE_MINUTES = 2           # default for "reminder_phone_minutes"
 REPEATS = {"hourly": timedelta(hours=1), "daily": timedelta(days=1), "weekly": timedelta(weeks=1)}
 CLOCK_FORMATS = ("%H:%M", "%I:%M %p", "%I:%M%p", "%I %p", "%I%p")
 # The tools run in worker threads and the clock on the event loop. Each reads
@@ -26,11 +34,13 @@ _changing = threading.Lock()
 
 
 def _load(ctx) -> list:
+    """The list. A file that is there but cannot be read raises: taken for an empty list, the next
+    reminder set would write over all the others."""
     try:
         items = json.loads((ctx.data_dir / "reminders.json").read_text(encoding="utf-8"))
-        return items if isinstance(items, list) else []
-    except (OSError, ValueError):
+    except FileNotFoundError:
         return []
+    return items if isinstance(items, list) else []
 
 
 def _save(ctx, items):
@@ -142,45 +152,72 @@ def cancel_reminder(args, ctx):
     return "Cancelled."
 
 
+def _is_due(item, now) -> bool:
+    try:
+        return float(item["due"]) <= now and bool(str(item["text"]).strip())
+    except (KeyError, TypeError, ValueError):   # damaged by hand: left alone, and in nobody's way
+        return False
+
+
+def _dm(due, now) -> str:
+    lines = [str(i["text"]) + (f" (was due {_when(i['due'])})" if now - i["due"] > LATE_SECONDS else "") for i in due]
+    return f"**Reminder:** {lines[0]}" if len(lines) == 1 else "**Reminders:**\n" + "\n".join(f"- {line}" for line in lines)
+
+
+def _note(due, now) -> str:
+    told = "; ".join(f'"{i["text"]}"' + (
+        f" (it was due {_when(i['due'])}, {int((now - i['due']) // 60)} minutes ago; say that it is late)"
+        if now - i["due"] > LATE_SECONDS else "") for i in due)
+    return (f"(A reminder the user asked you for has just come due: {told}. "
+            "Tell them now, in your own voice, in a sentence or two. Do not mention this note.)")
+
+
+def _done(ctx, delivered, now):
+    """Take delivered reminders off the list, or move a repeating one on. The list is read again: it may
+    have changed while she was talking."""
+    items = []
+    with _changing:
+        for item in _load(ctx):
+            if any(item.get("id") == d["id"] and item.get("due") == d["due"] for d in delivered):
+                step = REPEATS.get(item.get("repeat") or "")
+                if not step:
+                    continue
+                while item["due"] <= now:
+                    item["due"] = (datetime.fromtimestamp(item["due"]) + step).timestamp()
+            items.append(item)
+        _save(ctx, items)
+
+
+async def look(ctx, now=None):
+    """Deliver what is due: aloud, or by DM (see the top of this file)."""
+    now = time.time() if now is None else now
+    due = [i for i in _load(ctx) if _is_due(i, now)]
+    if not due:
+        return
+    phone = ctx.cfg.get("reminder_discord") is not False
+    if not presence.away(ctx):
+        said = await ctx.tell(_note(due, now), notice="Reminder: " + "; ".join(str(i["text"]) for i in due))
+        if said:
+            _done(ctx, due, now)
+            return
+        if said is None:   # she cannot speak just now: a moment's patience, then the phone
+            patience = float(ctx.cfg.get("reminder_phone_minutes", PHONE_MINUTES)) * 60
+            due = [i for i in due if now - i["due"] >= patience]
+    if due and phone and await asyncio.to_thread(
+            discord_outbox.post, _dm(due, now), "reminder", ctx.data_dir) is not None:
+        _done(ctx, due, now)
+
+
 @toolkit.background
 async def watch(ctx):
-    """Tell the user about reminders as they come due, unless they are away."""
-    held = False  # something came due while the desk was empty
+    """The reminder clock."""
+    said = None
     while True:
         await asyncio.sleep(CHECK_SECONDS)
-        now = time.time()
-        due = [i for i in _load(ctx) if i["due"] <= now]
-        if not due:
-            held = False
-            continue
-        if presence.away(ctx):
-            held = True  # say nothing and show nothing until they are back
-            continue
-        told = []
-        for item in due:
-            late = now - item["due"]
-            told.append(f'"{item["text"]}"' + (
-                f" (it was due {_when(item['due'])}, {int(late // 60)} minutes ago; say that it is late)"
-                if late > LATE_SECONDS else ""
-            ))
-        note = (
-            "(A reminder the user asked you for has just come due: " + "; ".join(told) + ". "
-            + ("The user was away from their desk and has only just come back, so you held it for them. " if held else "")
-            + "Tell them now, in your own voice, in a sentence or two. Do not mention this note.)"
-        )
-        notice = "Reminder: " + "; ".join(i["text"] for i in due)
-        if not await ctx.say(note, notice=notice):
-            continue  # no page open, or she is mid-reply: try again shortly
-        held = False
-        # Read the list again: it may have changed while she started talking.
-        done, items = {i["id"] for i in due}, []
-        with _changing:
-            for item in _load(ctx):
-                if item["id"] in done:
-                    step = REPEATS.get(item.get("repeat") or "")
-                    if not step:
-                        continue
-                    while item["due"] <= now:
-                        item["due"] = (datetime.fromtimestamp(item["due"]) + step).timestamp()
-                items.append(item)
-            _save(ctx, items)
+        try:
+            await look(ctx)
+            said = None
+        except Exception as e:   # an unreadable file for a moment must not end the clock
+            if said != type(e):
+                print(f"[reminders] look failed: {type(e).__name__}: {e}", flush=True)
+            said = type(e)

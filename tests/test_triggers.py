@@ -264,7 +264,7 @@ class DeliveryTests(Base):
 
     def ctx(self, here, say=None):
         return SimpleNamespace(cfg={}, data_dir=self.root, web=False, origin=None, owner_here=lambda: here,
-                               say=say or AsyncMock(return_value=True))
+                               tell=say or AsyncMock(return_value=True))
 
     def outbox(self):
         return [json.loads(f.read_text(encoding="utf-8")) for f in sorted((self.root / "discord" / "outbox").glob("msg-*.json"))]

@@ -132,6 +132,29 @@ class Alerts(Base):
         self.assertEqual(len(self.sent()), 2)
         self.assertNotIn("west", self.sent()[1])
 
+    def test_an_app_that_stays_unreadable_is_told_once(self):
+        real = errors._run
+        broken = mock.patch.object(errors, "_run", side_effect=lambda w, *a: (_ for _ in ()).throw(OSError())
+                                   if w == self.apps["west"] else real(w, *a))
+        with broken:
+            for _ in range(10):
+                self.look()
+                self.now += 1800
+        self.assertEqual(len(self.sent()), 1)
+        self.assertIn("not readable", self.sent()[0])
+        self.assertIn("west", self.sent()[0])
+        self.look()                                     # readable again: nothing to say, and a new spell counts
+        self.assertEqual(len(self.sent()), 1)
+
+    def test_a_message_that_could_not_be_queued_is_told_later(self):
+        self.add()
+        with mock.patch("plugins.error_watch.discord_outbox.post", return_value=None):
+            self.look()
+        self.assertEqual(self.sent(), [])
+        self.now += 60
+        self.look()
+        self.assertEqual(len(self.sent()), 1)
+
     def test_no_text_or_route_in_the_message(self):
         self.add(kind="Key\nError **x** @everyone")
         self.look()

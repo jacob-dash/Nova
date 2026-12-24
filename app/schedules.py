@@ -22,7 +22,11 @@ risky, or to any other tool, is refused and she says what she could not do. Outs
 a job (a web page, mail) holds back acting tools for the rest of that run, exactly as in a turn the
 owner typed (app/taint.py).
 
-Runs missed while she was off are not caught up, except a "once" job, which runs late. A run is
+A run that fails, or ends without a report, is always told by DM, whatever "deliver" says: once, then
+once a day while it goes on failing, and again after it has worked in between.
+
+Runs missed while she was off are not caught up, except a "once" job, which runs late; at start the
+owner is told which daily or weekly ones were missed (plugins/schedules.py). A run is
 claimed (its next time set) before its turn starts and its outcome recorded after, so a restart in
 the middle of a run never starts it again: at start that run is recorded as interrupted and the
 owner is told once (plugins/schedules.py).
@@ -39,6 +43,7 @@ from .db import DocStore
 MAX_JOBS = 30
 MIN_INTERVAL = 600
 KEEP_RUNS = 10
+FAILURE_AGAIN = 20 * 3600   # a job that keeps failing is told once, then once a day (tell_failure)
 DELIVER = ("auto", "discord", "quiet")
 # Never unattended: they act on whatever happens to be on screen, or change her own rules.
 NEVER = {"schedule", "computer_click", "computer_type", "computer_key", "desktop_live", "skill_write", "approval_rules",
@@ -205,12 +210,27 @@ class Schedules:
                 and (j["state"] == "on" or j.get("run_once_more"))]
 
     def skip_missed(self, now=None, grace=120):
-        """At start: a repeating job whose time passed while she was off waits for its next time."""
-        now = time.time() if now is None else now
+        """At start: a repeating job whose time passed while she was off waits for its next time.
+        Returns the jobs that missed a run, with "missed" set to when it was due (not stored)."""
+        now, missed = time.time() if now is None else now, []
         for job in self.list():
             if job["state"] == "on" and job.get("next") and job["next"] < now - grace and parse(job["when"])[0] != "once":
-                job["next"] = next_run(job["when"], now)
+                was, job["next"] = job["next"], next_run(job["when"], now)
                 self.put(job)
+                missed.append(dict(job, missed=was))
+        return missed
+
+    def tell_failure(self, key, now=None):
+        """Whether to tell the owner that this job's run just failed: the first time, then once a day while
+        it goes on failing. finished(reported=True) starts over."""
+        job, now = self.store.get(key), time.time() if now is None else now
+        if job is None:
+            return True
+        if now - (job.get("failure_told") or 0) < FAILURE_AGAIN:
+            return False
+        job["failure_told"] = now
+        self.put(job)
+        return True
 
     def claim(self, key, now=None):
         """Mark a due job as running and set its next time before the turn starts, so a restart in
@@ -252,8 +272,9 @@ class Schedules:
                                        "not run again, since it may already have acted.", started=claim.get("at")))
         return [j for j in stale if j]
 
-    def finished(self, key, ok, text, steps=0, started=None):
-        """Record a run and, unless claim() already did, set the next one."""
+    def finished(self, key, ok, text, steps=0, started=None, reported=False):
+        """Record a run and, unless claim() already did, set the next one. reported: it ended with a
+        report of hers, so a later failure is news again (tell_failure)."""
         job = self.store.get(key)
         if job is None:
             return None
@@ -261,6 +282,8 @@ class Schedules:
         run = dict(at=started or now, seconds=round(now - (started or now), 1), ok=bool(ok), text=str(text or "")[:3000], steps=steps)
         job.update(last=run, history=([run] + list(job.get("history") or []))[:KEEP_RUNS], runs=job.get("runs", 0) + 1)
         job.pop("run_once_more", None)
+        if ok or reported:
+            job.pop("failure_told", None)
         if job.pop("running", None):   # the next time was set when the run was claimed
             if job["state"] == "on" and job.get("next") is None:
                 job["state"] = "done"
