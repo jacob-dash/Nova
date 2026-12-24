@@ -40,7 +40,7 @@ from .tools import (DESKTOP, HOME, IMAGE_TOOLS, NO_WINDOW, approval_level, built
                     resolve_call, run_tool, validate_args)
 from .voice import FISH_RATE, SOUNDS, Voice
 from .hearing import wav_delivery, delivery_context
-from . import captcha, instant_commands, live_control, recall, usermodel, wake
+from . import captcha, instant_commands, live_control, monitor_client, recall, usermodel, wake
 from . import trigger_sources, triggers
 from . import t3_digest, tracked_channel
 from . import context_budget
@@ -2412,7 +2412,7 @@ def main():
     # proxy_headers off: cloudflared connects from loopback, which uvicorn would
     # otherwise trust to rewrite the client address and scheme (X-Forwarded-*).
     LOCAL.publish()   # before the port opens: the bridge reads it to connect
-    config = uvicorn.Config(CAPTCHA.wrap(STATUS.wrap(app, local_ok=_status_host_ok)), host=CFG["host"], port=CFG["port"], log_level="warning",
+    config = uvicorn.Config(CAPTCHA.wrap(monitor_client.front(CFG, app, STATUS, _status_host_ok)), host=CFG["host"], port=CFG["port"], log_level="warning",
                             proxy_headers=False)
     # Her own port was taken, for her alone, before anything else ran (_DOOR above).
     # config.bind_socket() would set SO_REUSEADDR, which on Windows lets a second copy listen too.
@@ -2433,7 +2433,7 @@ def main():
         except OSError as e:
             door.close()
             print(f"[weblogin] port {GATE.port} could not be opened ({e}); the web page is off.")
-    status = STATUS.bind()
+    status = None if monitor_client.on(CFG) else STATUS.bind()   # nova-monitor holds that port then
     if status is not None:
         listen.append(status)
     desk = CAPTCHA.bind()

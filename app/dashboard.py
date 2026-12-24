@@ -16,9 +16,9 @@ from urllib.parse import urlsplit
 
 import httpx
 from fastapi import APIRouter
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, JSONResponse
 
-from . import cluster, pcs, registry
+from . import cluster, monitor_client, pcs, registry
 from .sphere_kit import write_json
 from .bridge_watch import BridgeWatch
 from .phone_alerts import Alerter
@@ -48,7 +48,7 @@ PODS = (("postgres", "PostgreSQL", ("sphere-data/pg-",)), ("valkey", "Valkey", (
 POD_SCRAPES = {"tunnel": "cloudflared", "postgres": "cnpg"}
 RECONNECT_GIVE_UP = 30 * 60   # a proxy still reconnecting after this long is a fault again
 _RECONNECT_AT = re.compile(r"^(\d\d):(\d\d):(\d\d)\.\d+ .*AutoReconnect")
-monitor = None   # the running Monitor, for plugins/service_repair.py
+monitor = None   # the running Monitor (or monitor_client.Remote, which asks nova-monitor), for her tools
 # Figures that are read less often than the health check, in seconds. NewsMap's count of the day's
 # events comes from /api/events?hours=24, which is every event in full: 4.3 MB, fetched and parsed
 # every 5 s (74 GB a day over loopback, 50 ms of processor and 30 MB of scratch memory a time,
@@ -112,7 +112,7 @@ def own_health():
     with suppress(Exception):
         db = store.status() if store is not None else None
         if isinstance(db, dict):
-            body["db"] = {k: db.get(k) for k in ("state", "spooled")}
+            body["db"] = {k: db.get(k) for k in ("state", "ready", "spooled")}
     with suppress(Exception):   # the human-check queue's counts (never on her open /healthz)
         from . import captcha
         if captcha._desk is not None and captcha._desk._db is not None:
@@ -157,16 +157,18 @@ def reconnecting(log, now=None):
 
 
 class Monitor:
-    def __init__(self, cfg):
+    def __init__(self, cfg, list_only=False):
+        """list_only: just services(), for nova-monitor and for Nova beside it (docs/monitor.md): no alerts, no repairs."""
         self.cfg = cfg
         self.buckets = {}  # bucket start -> {app id: [up, degraded, down, latency sum, latency n, latency max]}
         self.latest = None
         self.lock = asyncio.Lock()
         self.path = Path(cfg.get("dashboard_history") or ROOT / "data" / "dashboard-history.json")
-        self.repair = Repairer(cfg, cfg.get("service_repair_state") or ROOT / "data" / "service-repair.json")
-        self.alerts = Alerter(cfg, cfg.get("phone_alerts_state") or ROOT / "data" / "phone-alerts.json",
-                              bridge=BridgeWatch(ROOT / "data"))
-        self.repair.on_event = self.alerts.repair_event
+        if not list_only:
+            self.repair = Repairer(cfg, cfg.get("service_repair_state") or ROOT / "data" / "service-repair.json")
+            self.alerts = Alerter(cfg, cfg.get("phone_alerts_state") or ROOT / "data" / "phone-alerts.json",
+                                  bridge=BridgeWatch(ROOT / "data"))
+            self.repair.on_event = self.alerts.repair_event
         self.pings = set()
         self.slow_stats = {}   # app id -> (when read, its SLOW_STATS figures), see probe()
         self._client = None    # one HTTP client for every look, so connections and TLS setup are reused
@@ -318,6 +320,12 @@ class Monitor:
             listed.append(dict(id=ident, name=label, kind="pc", repair=False,
                                notes="Another PC that runs part of the Sphere stack; it reports through "
                                      "pc-report. Nothing on it can be reached or repaired from here."))
+        if monitor_client.on(self.cfg):
+            # The monitor outlives her then: her keeper gets time to start her again before an agent is sent.
+            next(s for s in listed if s["id"] == "nova").update(
+                repair_after_minutes=5,
+                notes="NewsMap's keeper starts Nova again by itself within a minute, so this one did not come back: "
+                      "look for why she stops or cannot start. If she answers again by now, change nothing.")
         sites = {s["id"]: s for s in registry.sites(self.cfg) if SERVICE_ID.fullmatch(s["id"])}
         for service in listed:
             service.setdefault("kind", service["id"])
@@ -715,7 +723,9 @@ class Monitor:
 
 def make_router(cfg=None):
     global monitor
-    monitor = watched = Monitor(cfg or {})
+    cfg = cfg or {}
+    remote = monitor_client.on(cfg)
+    monitor = watched = monitor_client.Remote(cfg, Monitor(cfg, list_only=True)) if remote else Monitor(cfg)
 
     @asynccontextmanager
     async def lifespan(app):
@@ -737,7 +747,15 @@ def make_router(cfg=None):
 
     @router.get("/api/dashboard")
     async def api_snapshot():
-        return await snapshot()
+        try:
+            return await snapshot()
+        except monitor_client.Silent as e:
+            return JSONResponse({"error": str(e)}, status_code=503)
+
+    @router.get("/api/monitor/own")
+    async def own():
+        """Her figures for nova-monitor (behind her local key like the rest of /api): the ones the monitor read in process."""
+        return await asyncio.to_thread(own_health)
 
     return router
 
@@ -747,6 +765,8 @@ async def snapshot():
     The loop's last sample, without waiting: a sample under way holds the lock for as long as it takes
     (with a service down, the repairer's process scan made that 15-17 s, and status.spherein.space
     hung that long on load). Only when no sample is recent (STALE_OK) does the page take one itself."""
+    if isinstance(monitor, monitor_client.Remote):
+        return await monitor.dashboard()
     latest = monitor.latest
     if latest is None or time.time() - latest["time"] >= STALE_OK:
         latest = await monitor.collect()

@@ -107,6 +107,10 @@
   "mcp_lookups": false,
   "status_hostname": "",
   "status_port": 8779,
+  "monitor_service": {
+    "enabled": false,
+    "port": 8784
+  },
   "pc_reports": {
     "enabled": true,
     "public": true,
