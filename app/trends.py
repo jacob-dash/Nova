@@ -176,7 +176,7 @@ class Trends:
                 episode["clear_since"] = None
                 new = [r for r in found if r not in episode["reasons"]]
                 episode["reasons"] += new
-                if not episode["told"]:
+                if not episode["told"] or "dropped" in new:   # lost writes are news of their own
                     episode["told"] = True
                     lines.append(self.alert_line(name, found, sig))
             elif episode:

@@ -3,6 +3,7 @@ import ctypes
 import time
 import uuid
 from pathlib import Path
+from . import presence
 from .db import DocStore, database
 
 
@@ -105,6 +106,8 @@ def quiet_status(store, cfg):
     reason = 'Quiet company is on' if manual else ''
     if automatic and not reason:
         try:
+            if presence.background():   # that session always answers "not present": she would never speak
+                raise OSError
             state = ctypes.c_int()
             # Windows reports busy, fullscreen games, presentation mode and quiet time.
             if ctypes.windll.shell32.SHQueryUserNotificationState(ctypes.byref(state)) == 0:

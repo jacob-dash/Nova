@@ -1063,14 +1063,14 @@ async def run_tool(name: str, args: dict, memory, cfg) -> str:
             ok = memory.delete_fact(int(args["memory_id"]))
             return "Forgotten." if ok else "No memory with that id."
         if name == "search_memory":
-            hits = memory.search(args["query"])
-            if not hits:
-                return "Nothing found in past conversations."
-            return "\n".join(
+            hits, facts = memory.search(args["query"]), memory.search_facts(args["query"])
+            if not hits and not facts:
+                return "Nothing found in your memories or past conversations."
+            return "\n".join([f"Memory #{f['id']}: {f['text'][:400]}" for f in facts] + [
                 f"[{time.strftime('%Y-%m-%d %H:%M', time.localtime(h['ts']))}] "
                 f"{h['role']}: {h['content'][:400]}"
                 for h in hits
-            )
+            ])
         return f"Unknown tool '{name}'."
     except toolkit.ResolveError as e:
         return str(e)

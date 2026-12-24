@@ -245,14 +245,16 @@ in `%LOCALAPPDATA%\waifu\t3-orchestration.json`.
 ## Phone alerts
 
 The App Monitor's bad news goes to your Discord DM (`app/phone_alerts.py`): a
-service broken for a minute gets one message, and another when it is back up,
-with how long it was out. Three or more going down at once are one message,
+service broken for a minute gets one message, one more if it then gets worse
+(unhealthy, later down), and another when it is back up, with how long it was
+out. Three or more going down at once are one message,
 since that is the PC, network, tunnel or gateway rather than each app. Repair
 jobs are reported too (started, repaired, failed). Settings under
 `"phone_alerts"`: `after_seconds` (60), `skip` (service ids never alerted on;
 a service can also say `"alert": false`), `quiet_hours` (`"00:30-08:00"`: held
 and sent as one digest after, except `critical` ids), `max_per_hour` (a
-flapping service is muted for an hour after this many), `repairs`, and
+flapping service is muted for an hour after this many; when the hour is over you
+are told if it is down, or that it has settled), `repairs`, and
 `heartbeat_url`, an https URL pinged every minute for an outside watcher such
 as healthchecks.io that alerts you when the pings stop, the one failure this
 PC cannot report itself. The ping is also held while alerts cannot reach
@@ -353,7 +355,7 @@ click the "updated" stamp to gather it now. Ask Nova "what did I miss?"
 
 ## Companion workspace
 
-The **Companion** button opens **Where were we?**, the editable and pinnable **Notebook**, the **Task shelf**, and saved **Routines**. Quiet company holds unsolicited speech, watches and reminders while explicit conversation continues. Automatic quiet uses Windows busy/fullscreen state and microphone-use signals from common call apps. See [controls, examples and limits](companion.md).
+The **Companion** button opens **Where were we?**, the editable and pinnable **Notebook**, the **Task shelf**, and saved **Routines**. Quiet company holds unsolicited speech and watches while explicit conversation continues; a reminder that comes due meanwhile goes to your Discord DM. Automatic quiet uses Windows busy/fullscreen state and microphone-use signals from common call apps. See [controls, examples and limits](companion.md).
 
 Illustrations now use Claude's existing subscription and a local PNG renderer. There is no OpenAI/Codex or paid image-provider fallback.
 
@@ -440,7 +442,7 @@ file there when she starts; nothing in `app/` changes. They come with:
 | `map_domain_hosts` | `domain_tools.py` | Resolves a domain's known subdomains through Cloudflare DNS over HTTPS, groups live hosts by IP with Shodan InternetDB's past ports/tags/CVE counts, flags dangling CNAMEs (possible takeover) and wildcard DNS. Never connects to the hosts; the domain's nameservers see the lookups, from Cloudflare | no |
 | `whois_lookup` | `domain_tools.py` | Public WHOIS-style registration details through RDAP: registrar, dates, status, nameservers and published contacts. Give the registered domain, such as `example.com`. Contacts may be redacted and some registries may not provide a record | no |
 | `expand_url` | `domain_tools.py` | Expands a short link and shows its HTTP redirect chain, up to 10 redirects. Checks for public addresses at every hop; does not download page bodies or run JavaScript. Contacting the link may count as a visit; expansion does not assess safety | no |
-| `set_reminder`, `list_reminders`, `cancel_reminder` | `reminders.py` | "Remind me in 20 minutes to…", "every day at 9…". She speaks up when one is due, and a note shows on her page. Kept in `data/reminders.json`; one that came due while she was off is delivered, marked late, once her page is open again. Nothing is announced to an empty desk: after 30 minutes without keyboard, mouse or a word to her (`reminder_away_minutes` in `config.json`; `0` turns this off) due reminders are held and delivered together when you are back | no |
+| `set_reminder`, `list_reminders`, `cancel_reminder` | `reminders.py` | "Remind me in 20 minutes to…", "every day at 9…". She speaks up when one is due, and a note shows on her page. Kept in `data/reminders.json`; one that came due while she was off is delivered, marked late, when she is back. Each arrives once: aloud at the desk, otherwise as a Discord DM. The DM goes out at once when you are away (30 minutes without keyboard, mouse or a word to her, `reminder_away_minutes` in `config.json`; `0` turns this test off) or when her reply failed, and after 2 minutes (`reminder_phone_minutes`) when she cannot speak. `"reminder_discord": false` keeps them for her voice | no |
 | `media_control` | `media.py` | Pause or play the video in LibreWolf and mute or unmute the browser's sound (only the browser's; she keeps her voice), plus what is playing and browser volume. Uses the same two routes as the Pause key and the Mouse Button 4 mute helper, addressed to LibreWolf. Also mutes or unmutes the Stream Wall. Plays nothing itself and cannot pick a video | no |
 | `market_wall` | `market_wall.py` | "How's the market looking?" Reads the Market Wall's live numbers from its local server (`localhost:8792`, GET only): futures and macro strip, breadth, sectors, your watchlist, the day's movers, or one symbol over a longer range. Read-only; the wall has to be running | no |
 | `stream_wall` | `stream_wall.py` | What is on the Stream Wall: each stream's title, channel and place, which one has sound, the topics it follows. Read from its local server (`localhost:8791`, GET only). Read-only | no |

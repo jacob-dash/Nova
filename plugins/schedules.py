@@ -89,6 +89,17 @@ def schedule(args, ctx):
     raise ValueError("action must be add, list, show, pause, resume, cancel or run")
 
 
+def missed_text(missed):
+    """One message for the daily and weekly jobs whose time passed while she was off, or None. The
+    "every 2h" kind runs again soon enough, and "quiet" jobs asked for no messages."""
+    named = [f"{j['title']} (due {_when(j['missed'])})" for j in missed or ()
+             if j["deliver"] != "quiet" and not str(j["when"]).lower().startswith("every")]
+    if not named:
+        return None
+    more = f" and {len(named) - 10} more" if len(named) > 10 else ""
+    return "**Missed while I was off:** " + ", ".join(named[:10]) + more + ". Ask me to run it now if you still want it."
+
+
 @toolkit.background
 async def runner(ctx):
     """Start each job when it comes due and she is free (server.run_job does the turn)."""
@@ -105,7 +116,10 @@ async def runner(ctx):
                                     f"since it may already have acted.{later}", kind="schedule")
             except Exception as error:
                 print(f"[schedule] could not report the interrupted run: {type(error).__name__}", flush=True)
-        db.skip_missed()
+        text = missed_text(db.skip_missed())
+        if text:
+            from app import discord_outbox
+            discord_outbox.post(text, kind="schedule")
 
     db.store.db.when_ready(at_start)
     while True:
@@ -114,7 +128,12 @@ async def runner(ctx):
         free = getattr(ctx, "can_run_job", None)
         if run is None or not db.store.db.ready:
             continue
-        for job in db.due():
+        try:
+            due = db.due()
+        except Exception as error:   # one bad job or look must not end the clock for all of them
+            print(f"[schedule] look failed: {type(error).__name__}: {error}", flush=True)
+            continue
+        for job in due:
             if free is not None and not free():
                 break   # she is talking or working: look again shortly
             claimed = db.claim(job["id"])   # next time set before the turn: a restart mid-run never repeats it
@@ -127,3 +146,7 @@ async def runner(ctx):
             except Exception as error:   # recorded, so a broken job cannot come due every 20 s for ever
                 print(time.strftime("%H:%M:%S"), f"[schedule] '{job['title']}' failed: {type(error).__name__}: {error}", flush=True)
                 db.finished(job["id"], False, f"It could not run: {type(error).__name__}: {error}")
+                if db.tell_failure(job["id"]):
+                    from app import discord_outbox
+                    discord_outbox.post(f"**{job['title']}** did not finish: it could not run "
+                                        f"({type(error).__name__}).", kind="schedule")

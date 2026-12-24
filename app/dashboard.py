@@ -291,7 +291,7 @@ class Monitor:
                  # Pods not ready (a rollout, an app another agent is deploying) only show and alert: a repair job
                  # goes out when the cluster itself is gone (SphereCluster stopped, kubectl not answering).
                  repair_on=["down", "disconnected"],
-                 notes="Single-node k3s in the WSL2 distro 'sphere' (kit and README: Infrastructure\sphere-server\k8s). "
+                 notes="Single-node k3s in the WSL2 distro 'sphere' (kit and README: Infrastructure\\sphere-server\\k8s). "
                        "It runs the sphere-auth gateway (StatefulSet sphere/gateway), the Cloudflare tunnel "
                        "connectors and PostgreSQL (CloudNativePG cluster sphere-data/pg). Look with `sk get pods -A` "
                        "and `sk -n <ns> logs <pod>` from Git Bash. WSL stops the distro about 15 s after its last "
@@ -302,7 +302,7 @@ class Monitor:
                  repair_after_minutes=3,
                  notes="The task SphereHostlink runs a Windows ssh reverse tunnel into the distro's sshd "
                        "(127.0.0.1:2222) so pods reach apps still on Windows at 10.77.0.1:<port>; its port list is "
-                       "Infrastructure\sphere-server\k8s\scripts\hostlink.ps1. Restart it with "
+                       "Infrastructure\\sphere-server\\k8s\\scripts\\hostlink.ps1. Restart it with "
                        "Stop-ScheduledTask SphereHostlink; Start-ScheduledTask SphereHostlink."),
         ]
         # Since 2026-12-21: the cluster's parts on the status page's Infrastructure row, each judged by its own
@@ -694,12 +694,17 @@ class Monitor:
 
     async def run(self):
         self.load()
-        saved = time.monotonic()
+        saved, failed = time.monotonic(), None
         try:
             while True:
                 start = time.monotonic()
-                try: await self.collect()
-                except Exception: pass  # A failed tick is a gap, never fabricated telemetry.
+                try:
+                    await self.collect()
+                    failed = None
+                except Exception as e:   # A failed tick is a gap, never fabricated telemetry.
+                    if failed != type(e):   # said once, not every 15 s; no ping goes out meanwhile (start_heartbeat)
+                        print(f"[monitor] look failed: {type(e).__name__}: {e}", flush=True)
+                    failed = type(e)
                 if start - saved >= 60:
                     await asyncio.to_thread(self.save); saved = start
                 await asyncio.sleep(max(.5, INTERVAL - (time.monotonic() - start)))

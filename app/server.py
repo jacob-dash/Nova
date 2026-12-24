@@ -525,6 +525,13 @@ def warm_claude():
 
 
 # --------------------------------------------------------------- session ----
+class TurnEnd:
+    """How a turn of hers ended. error is what the page is shown, why the same without addresses or
+    paths, for a message to the phone; stopped means it was cancelled."""
+    def __init__(self):
+        self.spoken, self.stopped, self.error, self.why = False, False, "", ""
+
+
 class Session:
     def __init__(self, ws: WebSocket):
         self.ws = ws
@@ -553,16 +560,20 @@ class Session:
         self.keep = False   # the turn under way is work or a report: more talk waits for it (hear)
         self.waiting = []   # the owner's messages taken while such a turn runs, oldest first
         self.closed = False  # its page is gone: nothing more starts
+        self.spoken = False  # words of hers went out this turn (send)
 
     async def send(self, **event):
         if self.capture is not None and event.get("type") in ("delta", "segment_end"):
             self.capture.append(event.get("text") if event["type"] == "delta" else None)
         elif self.capture is not None and event.get("type") == "error" and self.remote:
             self.capture.append(str(event.get("message") or ""))   # a remote channel has no other way to see it
+        words = event.get("type") == "delta" and bool(_TAGS.sub("", str(event.get("text") or "")).strip())
         if self.ws is None:   # a scheduled job with no page open
+            self.spoken = self.spoken or words
             return
         try:
             await self.ws.send_json(event)
+            self.spoken = self.spoken or words
         except Exception:
             pass  # socket already gone
 
@@ -698,8 +709,11 @@ class Session:
 
     async def run_turn(self, user_text=None, nudge=None, tools=True, images=None, screens=False, delivery=None,
                        quoted=None):
+        """One turn. Returns a TurnEnd: whether she got her words out, and if not, why."""
+        end = TurnEnd()
         try:
             async with turn_lock:
+                self.spoken = False
                 # Work and reports are finished even when the owner says something meanwhile (hear).
                 # A turn becomes work when its first tool starts (_run_tools); her idle chatter is neither.
                 self.keep = self.job is not None or (bool(nudge) and nudge is not IDLE_NUDGE)
@@ -760,21 +774,27 @@ class Session:
                     learn_later(dict(user=user_text, steps=self.turn_log, reply=self.last_reply, tainted=self.tainted,
                                      used=list(self.skills_used), failed=self.sequence_failed, at=time.time()))
         except asyncio.CancelledError:
+            end.stopped = True
             companion.set_setting('last_steps', [])
-            pass
         except Refused:
-            await self.send(type="error", message=f"{CFG['name']} declined to answer that one.")
+            end.error, end.why = f"{CFG['name']} declined to answer that one.", "the model declined it"
         except httpx.ConnectError:
-            await self.send(type="error", message="Can't reach Ollama (is it running?).")
+            end.error, end.why = "Can't reach Ollama (is it running?).", "the model could not be reached"
         except LLMError as e:  # another provider's server, in its own words
-            await self.send(type="error", message=str(e))
+            end.error, end.why = str(e), "the model did not answer"
         except Exception as e:
-            await self.send(type="error", message=claude_problem(e) or f"{type(e).__name__}: {e}")
+            known = claude_problem(e)
+            end.error = known or f"{type(e).__name__}: {e}"
+            end.why = "the model did not answer" if known else f"an error ({type(e).__name__})"
         finally:
+            end.spoken = self.spoken
+            if end.error:
+                await self.send(type="error", message=end.error)
             self.keep = False
             wake.reply_ended()   # speech right after a reply is still for her (app/wake.py)
             await self.send(type="done")
             ready_cli()
+        return end
 
     async def _respond(self, nudge, tools=True, shared_images=(), delivery=None, user_text=None):
         # The nudge (unprompted chatter) is shown to the model but never stored.
@@ -1112,6 +1132,17 @@ def outside_rows() -> list:
     return found
 
 
+async def _speak(note, notice=None):
+    """speak_up's turn, started; None when she cannot speak now."""
+    if quiet_status(companion, CFG)['active']:
+        return None
+    session = sessions[-1] if sessions else None
+    if not session or turn_lock.locked() or (session.task and not session.task.done()):
+        return None
+    await session.send(type="unprompted", notice=notice)
+    return session.begin(nudge=note)
+
+
 async def speak_up(note, notice=None) -> bool:
     """Have her say something nobody asked for, such as a reminder that has come
     due. note is what she is told (it is never stored; her answer is). notice is
@@ -1120,14 +1151,27 @@ async def speak_up(note, notice=None) -> bool:
     The newest session is the Discord bridge while she is in a call, and that is
     meant: the bridge hangs up its socket afterwards so that reminders go back
     to the page (see discord/bridge.mjs). Do not narrow this to pages only."""
-    if quiet_status(companion, CFG)['active']:
-        return False
-    session = sessions[-1] if sessions else None
-    if not session or turn_lock.locked() or (session.task and not session.task.done()):
-        return False
-    await session.send(type="unprompted", notice=notice)
-    session.begin(nudge=note)
-    return True
+    return await _speak(note, notice) is not None
+
+
+TELL_SECONDS = 180   # a turn that says one thing and has not by now is stuck
+
+
+async def tell_owner(note, notice=None) -> bool | None:
+    """speak_up, waited for: True only once she has said it, None when she cannot speak now (try again
+    shortly), False when she began and nothing came of it. speak_up is True as soon as the turn
+    starts, and the model call behind it can still fail; what must not be lost (a reminder, a
+    trigger) goes to the phone on False. Talked over or stopped after her first words counts as
+    said: the notice is on the page."""
+    task = await _speak(note, notice)
+    if task is None:
+        return None
+    await asyncio.wait({task}, timeout=TELL_SECONDS)
+    if not task.done():
+        task.cancel()
+        await asyncio.wait({task}, timeout=10)
+    end = None if not task.done() or task.cancelled() or task.exception() else task.result()
+    return bool(end and end.spoken and not end.error)
 
 
 async def tell_page(**event) -> bool:
@@ -1191,7 +1235,7 @@ async def _mic_reported(session, on: bool, hearing: bool, shown: bool):
 toolkit.ctx.mic_key = mic_key
 toolkit.ctx.cfg, toolkit.ctx.memory = CFG, memory
 toolkit.ctx.data_dir, toolkit.ctx.say = ROOT / "data", speak_up
-toolkit.ctx.tell_page = tell_page
+toolkit.ctx.tell, toolkit.ctx.tell_page = tell_owner, tell_page
 
 # ------------------------------------------------------- scheduled jobs ----
 _TAGS = re.compile(r"\[(?:" + "|".join(EMOTIONS + GESTURES) + r")\]\s*")
@@ -1219,7 +1263,8 @@ async def run_job(job) -> bool:
     try:
         if aloud:
             await session.send(type="unprompted", notice=f"Scheduled: {job['title']}")
-        await asyncio.gather(session.begin(user_text=text), return_exceptions=True)
+        ended = (await asyncio.gather(session.begin(user_text=text), return_exceptions=True))[0]
+        end = ended if isinstance(ended, TurnEnd) else TurnEnd()
         parts, said = [], []
         for piece in session.capture:   # the words of her last segment: the report
             if piece is None:
@@ -1229,14 +1274,25 @@ async def run_job(job) -> bool:
             else:
                 parts.append(piece)
         report = _TAGS.sub("", "".join(parts if "".join(parts).strip() else said)).strip()
-        ok = bool(report) and not session.sequence_failed
+        # Words before an error are a lead-in ("on it"), not a report.
+        failed = bool(end.error or end.stopped or not report)
+        ok = not failed and not session.sequence_failed
+        if failed:
+            report = " ".join(p for p in (report, f"It stopped on an error: {end.error}" if end.error else
+                                          "It was interrupted before she could finish." if end.stopped else
+                                          "It ended without a report.") if p)
         if job.get("chain"):   # a trigger's follow-up check (app/trigger_chains.py): the chain reports it
-            job["ok"], job["report"] = ok, report or "It was interrupted before she could report."
+            job["ok"], job["report"] = ok, report
             return True
-        store.finished(job["id"], ok, report or "It was interrupted before she could report.",
-                       len(session.turn_log), started)
-        if report and (job["deliver"] == "discord" or (job["deliver"] == "auto" and not aloud)):
-            discord_outbox.post(f"**{job['title']}**\n{report}", kind="schedule")
+        store.finished(job["id"], ok, report, len(session.turn_log), started, reported=not failed)
+        if not failed:
+            if job["deliver"] == "discord" or (job["deliver"] == "auto" and (not aloud or session.closed)):
+                discord_outbox.post(f"**{job['title']}**\n{report}", kind="schedule")
+        elif end.stopped and not session.closed:
+            pass   # the owner stopped it: they know
+        elif store.tell_failure(job["id"]):
+            why = end.why or ("her page was closed in the middle of it" if end.stopped else "it ended without a report")
+            discord_outbox.post(f"**{job['title']}** did not finish: {why}.", kind="schedule")
     finally:
         session.job, session.capture = None, None
         session.resume()   # what the owner said to the page while the job ran is answered now
@@ -1921,17 +1977,29 @@ async def stop_cli():
 
 
 _plugin_jobs = []
+PLUGIN_RETRY = 60   # seconds before a background job that died is started again, doubling to an hour
 
 
 async def start_plugins():
     """Start the plugins' background jobs (the reminder clock, for one)."""
     async def keep(source, job):
-        try:
-            await job(toolkit.ctx)
-        except asyncio.CancelledError:
-            raise
-        except Exception as e:
-            print(f"[plugins] {source}: {job.__name__} stopped: {type(e).__name__}: {e}")
+        # Reminders, scheduled jobs and the watchers live here: one that dies is started again, and the
+        # owner is told once per start of hers, because its silence would look like good news.
+        wait, told = PLUGIN_RETRY, False
+        while True:
+            try:
+                return await job(toolkit.ctx)
+            except asyncio.CancelledError:
+                raise
+            except Exception as e:
+                print(f"[plugins] {source}: {job.__name__} stopped: {type(e).__name__}: {e}", flush=True)
+            if not told:
+                told = True
+                part = Path(str(source or job.__name__)).stem.replace("_", " ").strip()
+                discord_outbox.post(f"**A background part of Nova stopped:** {part}. She starts it again by herself; "
+                                    "if it goes on failing, what it watches is not being watched.", kind="alert")
+            await asyncio.sleep(wait)
+            wait = min(wait * 2, 3600)
 
     _plugin_jobs.extend(asyncio.create_task(keep(*job)) for job in toolkit.jobs)
 

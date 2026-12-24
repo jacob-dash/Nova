@@ -288,7 +288,7 @@ class ToolTests(unittest.IsolatedAsyncioTestCase):
             job["ok"], job["report"] = True, "Orbi has two instances running."
             return True
         self.ctx = SimpleNamespace(cfg={}, data_dir=self.root, web=False, origin=None, owner_here=lambda: False,
-                                   say=AsyncMock(return_value=True), run_job=run_job)
+                                   tell=AsyncMock(return_value=True), run_job=run_job)
 
     def tearDown(self):
         self.temp.cleanup()

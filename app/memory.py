@@ -13,6 +13,10 @@ from pathlib import Path
 
 from .db import Unavailable, _add_agg, _usage_agg, clean, database
 
+# Words of a question that say nothing about which memory is meant.
+_COMMON = frozenset("the and for are was were has have had does did what who whom whose when where which why how that this "
+                    "these those with from about you your his her their they them user user's any all can could would "
+                    "should tell remember know said say".split())
 WAIT_FOR_LOAD = 5.0     # at start, how long to wait for the first load before going on without it
 
 
@@ -133,6 +137,19 @@ class Memory:
         return [{"ts": ts, "role": role, "content": content} for _, _, ts, role, content in scored[:limit]]
 
     # ---- facts ------------------------------------------------------------
+    def search_facts(self, query: str, limit=8):
+        """Saved memories that share a word with the query, best matches first. The prompt shows only the
+        newest ones (app/context_budget.py); this is how she reaches the rest."""
+        words = [w for w in dict.fromkeys(re.findall(r"\w{3,}", query.lower())) if w not in _COMMON]
+        found = []
+        for fact in self.facts():
+            text = set(re.findall(r"\w{3,}", fact["text"].lower()))
+            hits = sum(any(t.startswith(w) or (len(t) > 3 and w.startswith(t)) for t in text) for w in words)
+            if hits:
+                found.append((hits, fact["ts"], fact))
+        found.sort(key=lambda f: f[:2], reverse=True)
+        return [fact for _, _, fact in found[:limit]]
+
     def facts(self):
         with self.lock:
             items = sorted(self.mem["facts"].items(), key=lambda kv: (not kv[1][2], kv[0]))

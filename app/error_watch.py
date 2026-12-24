@@ -37,6 +37,7 @@ DEFAULTS = {
     "gap_max_minutes": 60,    # ... to this while new problems keep coming
     "lines": 5,               # problems named in one message; the rest are counted
 }
+BLIND_AFTER = 3600        # an app whose records cannot be read for this long is told, once, or nobody would know
 COLUMNS = ("fingerprint", "kind", "message", "frames", "route", "count", "first_seen_ms", "last_seen_ms", "first_build",
            "last_build", "trace_id", "resolved_ms", "reopened_ms", "reopens")
 MAX_ROWS = 500
@@ -135,8 +136,23 @@ def notice(state: dict, found: dict) -> None:
             pending.pop(key, None)
 
 
-def message(pending: dict, lines: int) -> str:
+def blind(state: dict, failed: list[str], now: float) -> None:
+    """Apps whose records cannot be read: an hour of that is a line in the next message, once per spell."""
+    since = state.get("blind") or {}
+    state["blind"] = {app: since.get(app) or {"since": now, "told": False} for app in failed}
+    for app, spell in state["blind"].items():
+        if not spell["told"] and now - spell["since"] >= BLIND_AFTER:
+            spell["told"] = True
+            state.setdefault("unread", []).append(app)
+    state["unread"] = [app for app in state.get("unread") or [] if app in state["blind"]]
+
+
+def message(pending: dict, lines: int, unread=()) -> str:
     items = list(pending.values())
+    if unread:
+        blind_line = (f"**Error records not readable** for an hour: {', '.join(sorted(unread))}. "
+                      "New errors there would go unseen.")
+        return "\n".join([message(pending, lines), blind_line]) if items else blind_line
     apps = sorted({p["app"] for p in items})
     out = [f"**{'New error' if len(items) == 1 else f'{len(items)} new errors'}** in {', '.join(apps)}"]
     for p in items[:lines]:
@@ -150,7 +166,7 @@ def message(pending: dict, lines: int) -> str:
 
 def due(state: dict, conf: dict, now: float, quiet: bool) -> str | None:
     """The message to send now, if any; everything pending goes into it."""
-    if quiet or not state.get("pending") or now < state.get("next_at", 0):
+    if quiet or not (state.get("pending") or state.get("unread")) or now < state.get("next_at", 0):
         return None
     first, most = float(conf["gap_minutes"]) * 60, float(conf["gap_max_minutes"]) * 60
     gap = float(state.get("gap") or 0)
@@ -158,8 +174,8 @@ def due(state: dict, conf: dict, now: float, quiet: bool) -> str | None:
     same_spell = gap and now - state.get("sent_at", 0) < 2 * gap
     state["gap"] = min(gap * 2, most) if same_spell else first
     state["sent_at"], state["next_at"] = now, now + state["gap"]
-    text = message(state["pending"], int(conf["lines"]))
-    state["pending"] = {}
+    text = message(state.get("pending") or {}, int(conf["lines"]), state.get("unread") or ())
+    state["pending"], state["unread"] = {}, []
     return text
 
 

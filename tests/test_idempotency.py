@@ -146,7 +146,7 @@ class AlertPersistFirstTests(unittest.TestCase):
             for _ in range(20):
                 now[0] += 5
                 alerter.observe(now[0], [dict(id="music", name="Music", status="down")])
-            self.assertEqual(seen, [True])
+            self.assertEqual(seen, ["down"])
             # A crash right after the send: the restarted alerter does not send it again.
             again = []
             restarted = Alerter(cfg, path, send=lambda t, k: again.append(t), clock=lambda: now[0],
