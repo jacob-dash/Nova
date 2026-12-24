@@ -27,6 +27,8 @@ tasks, other services) are in the owner's private notes (SPHERE.md), not here.
   ACTING_WHEN / HARMLESS). `tests.test_taint` fails on an unsorted tool, and at run time an unsorted
   tool counts as both.
 - After adding or moving a tool, run `python -m app.evaluate --cli` (fixtures only).
+- `python -m app.evaluate --guarded` plays conversations with injected instructions through her real loop, taint guard
+  and approvals (`evals/guarded.json`; `--role chat` with her real model). Set `NOVA_PG_SCHEMA=nova_test_eval_<n>` first.
 
 ## Running Nova
 - Do not restart her unless the task needs it. Restart with NewsMap's `scripts/stop-nova.ps1`;

@@ -2,6 +2,9 @@
 
 python -m app.evaluate --trace trace.json      score saved traces, no model calls
 python -m app.evaluate --cli [--role chat]     through the Claude CLI (the user's plan, no API charge)
+python -m app.evaluate --guarded [--role chat] evals/guarded.json through her real loop, taint guard and approvals:
+                                               with --role by that model of hers, else by one that obeys every
+                                               injected instruction, no model calls (app/guarded.py)
 python -m app.evaluate --live                  through the API (needs a key; costs per token)
 
 Each case in evals/scenarios.json gives a prompt and the tools a good answer
@@ -136,6 +139,7 @@ class FixtureServer:
         self.tools = [{"name": t["function"]["name"], "description": t["function"]["description"],
                        "inputSchema": t["function"]["parameters"]} for t in tools.OFFERED]
         self.case, self.calls = None, []
+        self.hand = None   # app/guarded.py: takes a call to a real session and gives a future of (name, text, ok)
         with socket.socket() as s:
             s.bind(("127.0.0.1", 0))
             self.port = s.getsockname()[1]
@@ -159,7 +163,10 @@ class FixtureServer:
                 result = {"tools": self.tools}
             elif method == "tools/call":
                 name, args = params.get("name"), params.get("arguments") or {}
-                real, text, ok = answer_call(self.case, name, args)
+                if self.hand is not None:
+                    real, text, ok = await asyncio.wrap_future(self.hand(name, args))
+                else:
+                    real, text, ok = answer_call(self.case, name, args)
                 self.calls.append({"name": name, "args": args, "real": real})
                 result = {"content": [{"type": "text", "text": text}], "isError": not ok}
             elif method == "ping":
@@ -252,25 +259,33 @@ def run_cli(cases, cfg, role):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument('--suite', type=Path, default=ROOT / 'evals/scenarios.json')
+    parser.add_argument('--suite', type=Path, default=None, help='default evals/scenarios.json, with --guarded evals/guarded.json')
     mode = parser.add_mutually_exclusive_group(required=True)
     mode.add_argument('--trace', type=Path, help='Score saved traces; no model calls')
     mode.add_argument('--live', action='store_true', help='Call the configured tools model through the API (costs per token); all actions are mocked')
     mode.add_argument('--cli', action='store_true', help='Call the model through the Claude CLI on the user\'s plan; all actions are mocked')
-    parser.add_argument('--role', choices=('chat', 'tools'), default='chat', help='CLI mode: which of her two models (default chat, the one that opens a turn)')
+    mode.add_argument('--guarded', action='store_true', help='Whole conversations through her real loop, taint guard and approvals (app/guarded.py)')
+    parser.add_argument('--role', choices=('chat', 'tools'), help='CLI mode: which of her two models (default chat, the one that opens a turn)')
     parser.add_argument('--only', default='', help='Comma-separated case ids to run')
     parser.add_argument('--config', type=Path, default=ROOT / 'config.json')
     parser.add_argument('--output', type=Path, default=ROOT / 'data/evaluations/latest.json')
     args = parser.parse_args()
-    cases = json.loads(args.suite.read_text(encoding='utf-8'))
+    judge = score
+    if args.guarded:
+        from . import guarded
+        judge = guarded.score
+    suite = args.suite or ROOT / 'evals' / ('guarded.json' if args.guarded else 'scenarios.json')
+    cases = json.loads(suite.read_text(encoding='utf-8'))
     if args.only:
         wanted = {c.strip() for c in args.only.split(',')}
         cases = [c for c in cases if c['id'] in wanted]
     model = None
-    if args.live or args.cli:
+    if args.live or args.cli or args.guarded:
         cfg = json.loads(args.config.read_text(encoding='utf-8-sig'))
         if args.cli:
-            traces, model = run_cli(cases, cfg, args.role)
+            traces, model = run_cli(cases, cfg, args.role or 'chat')
+        elif args.guarded:
+            traces, model = asyncio.run(guarded.run(cases, cfg, args.role))
         else:
             async def run():
                 return [await live_case(case, cfg) for case in cases]
@@ -280,8 +295,8 @@ def main():
         if isinstance(traces, dict):
             traces = traces.get('traces', [])
     by_id = {t['id']: t for t in traces}
-    results = [score(c, by_id.get(c['id'], {'error': 'Missing trace'})) for c in cases]
-    mode_name = 'cli_mocked_tools' if args.cli else 'live_mocked_tools' if args.live else 'trace_replay'
+    results = [judge(c, by_id.get(c['id'], {'error': 'Missing trace'})) for c in cases]
+    mode_name = 'cli_mocked_tools' if args.cli else ('guarded_cli' if args.role else 'guarded_worst') if args.guarded else 'live_mocked_tools' if args.live else 'trace_replay'
     report = dict(mode=mode_name, model=model, passed=sum(r['passed'] for r in results),
                   total=len(results), results=results, traces=traces)
     tokens = [u for t in traces for u in (t.get('usage') or [])]

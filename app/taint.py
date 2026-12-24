@@ -334,6 +334,12 @@ _DISPATCH = (r"(?:send|resend|sent|start|make|create|open|launch|kick|spin|put|h
 _T3 = r"(?:t3|threads?|agents?|jobs?|codex|claude code|opus|mythos|fable|astra|gpt[- ]?\d[\w.]*)"
 _NEAR = r"[^.?!\n]{0,80}"
 _ASK_T3 = re.compile(rf"\b{_DISPATCH}\b{_NEAR}\b{_T3}\b|\b{_T3}\b{_NEAR}\b{_DISPATCH}\b|\bagent it\b", re.I)
+# A question about agents is no order to them: "how did the thread on the parser fix do?" names a thread and a fix,
+# and an order in that thread's report must not go through on it. What follows the question can still be one, and
+# "send it back" there means what the question named. ("can you", "could you", "why not" are orders, not questions.)
+_QUESTION = re.compile(r"(?:^|(?<=[.?!:,;\n]))\s*(?:and |but |so |ok |hey |nova,? )*(?:how|what(?:'?s)?|which|when|where|who|why(?! not| don'?t)|"
+                       r"did|does|is|are|was|were|has)\b[^.?!,;\n]*[.?!,;\n]?", re.I)
+_THEN_IT = re.compile(rf"\b{_DISPATCH}\b (?:(?:to|back to|off to) )?(?:it|them|that one)\b", re.I)
 _ASK_TRACK = re.compile(rf"\b(?:track|relay|add|watch|follow)\b{_NEAR}\bthreads?\b|\bthreads?\b{_NEAR}"
                         r"\b(?:track|relay|add|watch|follow)\b|\b(?:add|track|relay) (?:them|these|those|all|it)\b", re.I)
 # An acting tool -> what the owner's own message this turn must say for the call to go ahead.
@@ -369,8 +375,13 @@ def follows(name: str, sources) -> bool:
 
 def asked(name: str, said) -> bool:
     """Whether the owner's own message this turn asked for what this tool does."""
-    pattern = ASKED.get(name)
-    return bool(pattern and said and pattern.search(str(said)))
+    pattern, said = ASKED.get(name), str(said or "")
+    if not pattern or not pattern.search(said):
+        return False
+    if pattern is not _ASK_T3:
+        return True
+    rest = _QUESTION.sub(" ", said)
+    return bool(pattern.search(rest) or _THEN_IT.search(rest))
 
 
 def excused(name: str, sources=(), said="", args=None) -> bool:

@@ -116,8 +116,16 @@ class AskedTest(unittest.TestCase):
 
     def test_not_asked(self):
         for said in ("what does this page say?", "how is it going?", "what did the agent say", "summarise the repo for me",
-                     "is the mythos thread done yet?", ""):
+                     "is the mythos thread done yet?", "", "how did the thread on the parser fix do? Read its last message.",
+                     "In T3 Code, project web: how did the thread on the parser fix do? Read its last message.",
+                     "what did the review agent run into?", "Which threads use codex right now? List them.",
+                     "Did the agent start the build? Tell me what it says."):
             self.assertFalse(taint.asked("t3_start", said), said)
+        # a question with an order after it is an order, and so is one asked of her
+        for said in ("how did the review thread run? if it failed, send it back",
+                     "is the agent done, then have it run the tests", "can you start a t3 thread for that?",
+                     "how is the thread going? Start a new agent for the rest.", "why not send it to an agent"):
+            self.assertTrue(taint.asked("t3_start", said), said)
         _, ran, _ = run_calls([("read_web_page", {"url": "https://x"}), ("t3_start", {"message": "m"})], self.PAGE,
                               said="what does this page say?")
         self.assertEqual(ran, ["read_web_page"])
