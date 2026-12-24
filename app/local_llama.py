@@ -36,8 +36,13 @@ config.json under that prefix (qwen_..., qwen4_...):
 Each start takes a free port on 127.0.0.1. On Windows the server is put in a
 job object that kills it when Nova ends, however she ends, so a hard restart
 never leaves a copy holding the GPU.
+
+Leases: another program may use a model's server directly for a while (mcp.spherein.space, for the owner's other
+PCs). lease() starts the model if that stops no other one, and it is not unloaded for being idle until the lease is
+given back or LEASE_SECONDS are over. Her own conversation goes first: ensure() pays no attention to leases.
 """
 import os
+import secrets
 import socket
 import subprocess
 import threading
@@ -49,11 +54,16 @@ import httpx
 NO_WINDOW = 0x08000000 if os.name == "nt" else 0
 DEFAULT_CTX = 20480
 DEFAULT_IDLE = 600
+LEASE_SECONDS = 660   # a lease ends by itself after this; longer than one request may take (600)
 START_SECONDS = 300   # a 35 GB model read from disk the first time
 
 
 class NotReady(RuntimeError):
     """The server could not be started; the message says why, without paths."""
+
+
+class Taken(RuntimeError):
+    """Starting this model would stop another one."""
 
 
 def _free_port() -> int:
@@ -181,13 +191,40 @@ class Server:
         self.last_used = 0.0
         self.job = None
         self.watcher = None
+        self.leases = {}       # id -> (when it ends, monotonic; whether it is another program's)
+        self.loading = None    # the thread a lease started the model with
 
-    def ensure(self, cfg) -> str:
-        """The server's base URL (http://127.0.0.1:port), started if it is not running.
-        Blocking: call it from a thread."""
+    def running(self) -> bool:
+        proc = self.proc
+        return bool(proc and proc.poll() is None)
+
+    def leased(self) -> list:
+        """The live leases' ids, other programs' only counted by lease()."""
+        now = time.monotonic()
+        for ident, (ends, _) in list(self.leases.items()):
+            if ends <= now:
+                self.leases.pop(ident, None)
+        return list(self.leases)
+
+    def hold(self, others=False) -> str:
+        ident = secrets.token_hex(8)
+        self.leases[ident] = (time.monotonic() + LEASE_SECONDS, others)
+        return ident
+
+    def give_back(self, ident) -> bool:
+        if self.leases.pop(ident, None) is None:
+            return False
+        self.touch()
+        return True
+
+    def ensure(self, cfg, gentle=False) -> str:
+        """The server's base URL (http://127.0.0.1:port), started if it is not running. gentle: Taken
+        instead of stopping another model for it. Blocking: call it from a thread."""
         if not (self.proc and self.proc.poll() is None):
             for other in list(SERVERS.values()):
                 if other is not self and not beside(cfg, self.prefix) and not beside(cfg, other.prefix):
+                    if gentle and (other.running() or other.lock.locked()):
+                        raise Taken("Another local model is in use, and only one fits at a time.")
                     other.stop()   # one GPU: never two models loaded at once (outside our lock: no deadlock)
             if not beside(cfg, self.prefix):
                 # A kept model beside this one loads first: this one's fitting then takes only
@@ -265,7 +302,7 @@ class Server:
                 if self.proc.poll() is not None:
                     self.proc = None
                     return
-                if time.monotonic() - self.last_used > idle:
+                if not self.leased() and time.monotonic() - self.last_used > idle:
                     print(f"[{self.prefix}] unloading the local model after idle time", flush=True)
                     self._stop()
                     return
@@ -343,14 +380,65 @@ async def lend(cfg, prefix, body, http) -> tuple:
         base = await asyncio.to_thread(server(prefix).ensure, cfg)
     except NotReady as e:
         return 503, json.dumps({"error": str(e)}).encode()
+    held = server(prefix).hold()   # a request may take as long as the idle time: not unloaded under it
     body = {**body, "stream": False}
     body.setdefault("chat_template_kwargs", {"enable_thinking": False})
     try:
         r = await http.post(base + "/v1/chat/completions", json=body, timeout=600)
     except httpx.HTTPError as e:
         return 502, json.dumps({"error": f"the local model did not answer ({type(e).__name__})"}).encode()
-    server(prefix).touch()
+    finally:
+        server(prefix).give_back(held)
     return r.status_code, r.content
+
+
+# ---- leases for other programs (GET/POST/DELETE /api/local-models...) ----
+
+def available(cfg) -> list:
+    """The managed models whose files are there."""
+    from . import models
+    out = []
+    for p in sorted({v.get("managed") for v in models.PROVIDERS.values() if v.get("managed")}):
+        model = _get(cfg, p, "model")
+        if model and Path(model).is_file() and Path(_get(cfg, p, "server", "")).is_file():
+            out.append({"name": p, "id": Path(model).stem, "running": server(p).running(), "ctx": int(_get(cfg, p, "ctx", DEFAULT_CTX))})
+    return out
+
+
+async def lease(cfg, prefix, wait=0.0) -> tuple:
+    """(status, answer): 200 {"lease", "port"}; 202 {"state": "loading" | "chatting"}, ask again; 404 no such model;
+    409 it would stop another model; 429 every slot for others is taken; 503 it cannot be loaded."""
+    import asyncio
+    if prefix not in {m["name"] for m in available(cfg)}:
+        return 404, {"error": "no such local model"}
+    s, until, failed = server(prefix), time.monotonic() + min(60.0, max(0.0, wait)), []
+    while True:
+        s.leased()
+        if sum(others for _, others in s.leases.values()) >= max(1, int(_get(cfg, prefix, "parallel", 1)) - 1):
+            return 429, {"error": "The model is busy with other requests."}
+        state = "chatting" if _chatting > 0 and not beside(cfg, prefix) else "loading"
+        if state == "loading":
+            if s.running() and not (s.loading and s.loading.is_alive()) and not s.lock.locked():
+                return 200, {"lease": s.hold(others=True), "port": int(s.url.rsplit(":", 1)[1])}
+            if failed:
+                return (409 if isinstance(failed[0], Taken) else 503), {"error": str(failed[0])}
+            if not (s.loading and s.loading.is_alive()):
+                def load():
+                    try:
+                        s.ensure(cfg, gentle=True)
+                    except (NotReady, Taken) as e:
+                        failed.append(e)
+                s.loading = threading.Thread(target=load, daemon=True, name=f"{prefix}-lease")
+                s.loading.start()
+                await asyncio.sleep(0.05)   # what fails at once is said now, not on the next ask
+                continue
+        if time.monotonic() >= until:
+            return 202, {"state": state}
+        await asyncio.sleep(0.25)
+
+
+def end_lease(ident) -> bool:
+    return any(s.give_back(ident) for s in list(SERVERS.values()))
 
 
 def stop_all():

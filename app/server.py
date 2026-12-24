@@ -1942,6 +1942,37 @@ async def lend_local_model(prefix: str, request: Request):
     return Response(content, status_code=status, media_type="application/json")
 
 
+@app.get("/api/local-models")
+async def local_models(request: Request):
+    """Her local models for mcp.spherein.space, which offers them to the owner's other PCs (app/local_llama.py, Leases).
+    These three are for programs on this PC, not on the internet port."""
+    if GATE.remote(request.scope):
+        return JSONResponse({"error": "not found"}, status_code=404)
+    from . import local_llama
+    return {"models": await asyncio.to_thread(local_llama.available, CFG)}
+
+
+@app.post("/api/local-models/{prefix}/lease")
+async def lease_local_model(prefix: str, request: Request):
+    if GATE.remote(request.scope):
+        return JSONResponse({"error": "not found"}, status_code=404)
+    from . import local_llama
+    try:
+        wait = float(((await request.json()) or {}).get("wait") or 0)
+    except (ValueError, TypeError, AttributeError):
+        return JSONResponse({"error": "wait is a number of seconds"}, status_code=400)
+    status, answer = await local_llama.lease(CFG, prefix, wait)
+    return JSONResponse(answer, status_code=status)
+
+
+@app.delete("/api/local-models/lease/{ident}")
+async def end_local_model_lease(ident: str, request: Request):
+    if GATE.remote(request.scope):
+        return JSONResponse({"error": "not found"}, status_code=404)
+    from . import local_llama
+    return Response(status_code=204 if local_llama.end_lease(ident) else 404)
+
+
 @app.get("/api/tools")
 async def tool_list():
     """Everything she can do, where each tool comes from and whether it asks first."""
