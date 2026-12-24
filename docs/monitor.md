@@ -20,7 +20,7 @@ that keeps her alive does not. A monitor of its own survives her restarts and ca
 |---|---|
 | Python, the modules as they are (httpx, FastAPI) | 58 to 67 MB |
 | Python, own HTTP client, no web framework (and no server yet) | 42 MB |
-| Rust, all of it, status page and API included | 5 to 7 MB |
+| Rust, all of it, status page and API included | 6.5 MB, up to 10.3 MB within an hour of running |
 
 Rust for what is always in memory. What runs a few times a day stays in Python, so the T3 Code, SQL and git code is not
 written twice. The decisions (alerts, trends, repairs, what the status page may show) exist in both languages until the
@@ -28,6 +28,10 @@ cutover has proved itself: `tests/test_monitor_parity.py` runs both over the sam
 It covers alerts, trends, repairs and the public page; the checks themselves are compared by the shadow run. The cluster
 check here already has the rule "a pod may be starting for two minutes, and sandbox runs do not count". app/cluster.py must
 have the same rule before the cutover, or `monitor_compare.py` shows the difference.
+
+When the PC is out of processor time, a timeout repeats a service's last answer for five minutes at most. Nova notices
+that by her own process standing still, nova-monitor by reading the PC's load (97 % or more during that look), so the two
+can differ on a busy PC.
 
 ## One switch, one sender
 `"monitor_service": {"enabled": true}` in config.json decides for both sides.

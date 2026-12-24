@@ -1,8 +1,10 @@
 //! One look at one service. The same questions and the same words as app/dashboard.py (Monitor.simple and .probe).
 //!
 //! The looks go one after another, so each response time is the app's own. A heartbeat thread notes how late this
-//! process ran during a look: a time taken while the PC was starved is taken again or left out, and a timeout that
-//! happened while this process itself stood still repeats the last answer instead of calling the app down.
+//! process ran during a look: a time taken while the PC was starved is taken again or left out. A timeout while the PC had
+//! no processor time to spare repeats the last answer, for five minutes at most, instead of calling the app down. Nova
+//! sees that by her own process standing still; this one is too light for that (it called Models and CRM down on
+//! 2026-12-24 during builds at 99.8 %), so it reads the PC's load as well.
 use std::collections::HashMap;
 use std::net::{SocketAddr, TcpStream};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -22,6 +24,7 @@ const LIMIT: Duration = Duration::from_millis(2500);
 const BEAT: f64 = 0.01;
 const STALL: f64 = 0.02;
 const STARVED: f64 = 1.0;
+const FULL: f64 = 0.97; // share of all processor time in use during a look that ran out of time
 const KEEP_LAST: f64 = 300.0;
 const EVENTS_EVERY: f64 = 60.0; // NewsMap's events of the day are megabytes for two numbers that hardly move
 
@@ -55,12 +58,20 @@ impl Beat {
     }
 }
 
+/// Whether the PC had next to no processor time left between two readings. Too short a time says nothing.
+fn full(before: (u64, u64), after: (u64, u64)) -> bool {
+    let (idle, total) = (after.0.saturating_sub(before.0), after.1.saturating_sub(before.1));
+    total > 0 && 1.0 - idle as f64 / total as f64 >= FULL
+}
+
 pub struct Looker {
     client: Client,
     pub cluster: Cluster,
     beat: Arc<Beat>,
     beater: std::thread::Thread,
     answered: HashMap<String, (f64, Value)>,
+    /// The PC's (idle, total) processor time so far.
+    load: fn() -> (u64, u64),
     events: Option<(f64, Value, usize)>,
 }
 
@@ -173,7 +184,7 @@ fn categories(body: &[u8]) -> Option<(Value, usize)> {
 impl Looker {
     pub fn new() -> Looker {
         let (beat, beater) = Beat::start();
-        Looker { client: Client::default(), cluster: Cluster::default(), beat, beater, answered: HashMap::new(), events: None }
+        Looker { client: Client::default(), cluster: Cluster::default(), beat, beater, answered: HashMap::new(), load: crate::win::processor_times, events: None }
     }
 
     /// Every service once, in order. progress is called after each one.
@@ -197,6 +208,8 @@ impl Looker {
             found.push(Some(r));
             progress();
         }
+        let together: Vec<bool> = found.iter().map(Option::is_none).collect();
+        let before = (self.load)();
         std::thread::scope(|scope| {
             for (at, s) in found.iter_mut().zip(services).filter(|(at, _)| at.is_none()) {
                 scope.spawn(move || *at = Some(simple(&mut Client::default(), s)));
@@ -204,7 +217,9 @@ impl Looker {
         });
         self.beat.on.store(false, Ordering::Relaxed);
         progress();
-        let mut apps: Vec<Value> = found.into_iter().flatten().collect();
+        let full = full(before, (self.load)());
+        let mut apps: Vec<Value> = found.into_iter().zip(services).zip(together)
+            .filter_map(|((r, s), late)| if late { r.map(|r| self.settle(text(s, "id"), r, full)) } else { r }).collect();
         self.cluster.nova_db = None;
         if let (Some(app), Some(s)) = (apps.iter_mut().find(|a| text(a, "id") == "nova"), services.iter().find(|s| text(s, "id") == "nova")) {
             if text(app, "status") == "up" {
@@ -230,6 +245,22 @@ impl Looker {
         self.cluster.nova_db = body.get("db").filter(|d| d.is_object()).map(|d| json!({"state": d["state"], "ready": d["ready"], "spooled": d["spooled"]}));
     }
 
+    /// Keeps an answer, or gives the last one in place of a timeout that says more about the PC than about the app.
+    fn settle(&mut self, id: &str, r: Value, starved: bool) -> Value {
+        if !text(&r, "error").split(':').next().is_some_and(|e| e.contains("Timeout")) {
+            self.answered.insert(id.to_string(), (mono(), r.clone()));
+            return r;
+        }
+        match self.answered.get(id).filter(|a| starved && mono() - a.0 < KEEP_LAST) {
+            Some((_, last)) => {
+                let mut last = last.clone();
+                last["latency_ms"] = Value::Null;
+                last
+            }
+            None => r,
+        }
+    }
+
     fn measured(&mut self, service: &Value, board: &Mutex<Board>) -> Value {
         let id = text(service, "id").to_string();
         let mut r = Value::Null;
@@ -238,17 +269,11 @@ impl Looker {
                 std::thread::sleep(Duration::from_secs_f64(BEAT * 2.0));
             }
             self.beat.late.store(0, Ordering::Relaxed);
+            let before = (self.load)();
             r = self.check(service, board);
             let late = self.beat.worst();
-            if text(&r, "error").split(':').next().is_some_and(|e| e.contains("Timeout")) {
-                if let Some((_, last)) = self.answered.get(&id).filter(|a| late >= STARVED && mono() - a.0 < KEEP_LAST) {
-                    let mut last = last.clone();
-                    last["latency_ms"] = Value::Null;
-                    return last;
-                }
-                return r;
-            }
-            self.answered.insert(id.clone(), (mono(), r.clone()));
+            let starved = late >= STARVED || full(before, (self.load)());
+            r = self.settle(&id, r, starved);
             if r["latency_ms"].is_null() || late < STALL {
                 return r;
             }
@@ -467,5 +492,44 @@ mod tests {
         let apps = Looker::new().all(&services, &board(), &|| {});
         assert!(apps.len() == 20 && apps.iter().all(|a| text(a, "status") == "down"));
         assert!(start.elapsed() < Duration::from_secs(9), "{:?}", start.elapsed());
+    }
+
+    /// An app that answers at first and then never again.
+    fn dying() -> String {
+        let door = TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://127.0.0.1:{}", door.local_addr().unwrap().port());
+        std::thread::spawn(move || {
+            let mut kept = Vec::new();
+            for (n, mut s) in door.incoming().flatten().enumerate() {
+                if n == 0 {
+                    let _ = s.read(&mut [0u8; 2048]);
+                    let _ = write!(s, "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: 0\r\n\r\n");
+                } else {
+                    kept.push(s);
+                }
+            }
+        });
+        base
+    }
+
+    #[test]
+    fn a_timeout_on_a_full_pc_repeats_the_last_answer_for_a_while() {
+        static CLOCK: AtomicU64 = AtomicU64::new(0);
+        static IDLE: AtomicU64 = AtomicU64::new(0);
+        fn load() -> (u64, u64) {
+            let t = CLOCK.fetch_add(100, Ordering::Relaxed);
+            (t * IDLE.load(Ordering::Relaxed) / 100, t)
+        }
+        let services = [json!({"id": "a", "name": "A", "kind": "http", "url": dying()})];
+        let mut l = Looker::new();
+        l.load = load;
+        let look = |l: &mut Looker| text(&l.all(&services, &board(), &|| {})[0], "status").to_string();
+        assert_eq!(look(&mut l), "up");
+        assert_eq!(look(&mut l), "up"); // the PC is full: its last answer
+        l.answered.get_mut("a").unwrap().0 -= KEEP_LAST;
+        assert_eq!(look(&mut l), "down"); // but not for ever
+        l.answered.get_mut("a").unwrap().0 = mono();
+        IDLE.store(50, Ordering::Relaxed);
+        assert_eq!(look(&mut l), "down"); // the PC has time to spare: it is the app
     }
 }

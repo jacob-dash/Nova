@@ -12,7 +12,7 @@ use windows_sys::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W, TH32CS_SNAPPROCESS,
 };
 use windows_sys::Win32::System::ProcessStatus::{K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS, PROCESS_MEMORY_COUNTERS_EX};
-use windows_sys::Win32::System::Threading::{GetCurrentProcess, GetProcessTimes, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION};
+use windows_sys::Win32::System::Threading::{GetCurrentProcess, GetProcessTimes, GetSystemTimes, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION};
 
 pub struct ProcEntry {
     pub pid: u32,
@@ -142,6 +142,18 @@ pub fn listeners() -> HashMap<u16, Vec<u32>> {
         }
     }
     out
+}
+
+/// The PC's (idle, total) processor time since it started, all cores together, in 100 ns.
+pub fn processor_times() -> (u64, u64) {
+    unsafe {
+        let (mut idle, mut kernel, mut user): (FILETIME, FILETIME, FILETIME) = (zeroed(), zeroed(), zeroed());
+        if GetSystemTimes(&mut idle, &mut kernel, &mut user) == 0 {
+            return (0, 0);
+        }
+        let n = |t: FILETIME| u64::from(t.dwHighDateTime) << 32 | u64::from(t.dwLowDateTime);
+        (n(idle), n(kernel) + n(user)) // "kernel" holds the idle time as well
+    }
 }
 
 /// This process's (private, working set) memory in MB, for /healthz.
