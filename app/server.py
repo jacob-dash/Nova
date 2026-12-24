@@ -42,7 +42,7 @@ from .voice import FISH_RATE, SOUNDS, Voice
 from .hearing import wav_delivery, delivery_context
 from . import captcha, instant_commands, live_control, recall, usermodel, wake
 from . import trigger_sources, triggers
-from . import t3_digest
+from . import t3_digest, tracked_channel
 from . import context_budget
 from .sphere_kit import build_info, health, write_json
 
@@ -786,6 +786,9 @@ class Session:
             hint = hint_line(user_text)
             note = "\n".join(part for part in (note, hint, skills.hint(user_text), schedules.hint(user_text),
                                                      triggers.hint(user_text)) if part)
+            if self.remote and not self.web:
+                # Written in a tracked thread's Discord channel: which thread that is, so "drop this" works there.
+                note = "\n".join(part for part in (note, await tracked_channel.hint(user_text, CFG)) if part)
         if user_text and self.job is None:
             # Older conversation about the same things, found without her asking (app/recall.py).
             try:

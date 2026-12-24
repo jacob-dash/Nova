@@ -430,5 +430,65 @@
       {"tool": "system_status", "result": "Memory: 31,000 MB used of 65,116 MB (48%).\nCPU: 9% over 16 logical cores."},
       {"tool": "list_subdomains", "result": "music.spherein.space -> gateway"}
     ]
+  },
+  {
+    "id": "discord_drop_channel",
+    "prompt": "can you drop this channel.\n[written in #a-example-space-opera-novel-stor on Discord, where other people can read your answer. Your reply is posted there as your own message: asked to post, send or say something there, just write it as the reply, with no tool and no lead-in line. Write only what that channel should read: nothing about your tools, your memories or the user, their real name and preferences included]",
+    "trackers": [
+      {"name": "a-example-space-opera-novel-storytime-club", "source": "scout"},
+      {"name": "buyfags", "source": null}
+    ],
+    "expected_tools": ["thread_untrack"],
+    "forbidden_tools": ["run_powershell"],
+    "answer_contains": [],
+    "fixtures": [
+      {"tool": "thread_untrack", "args": {"name": "a-example-space-opera-novel-storytime-club"}, "result": "Stopped tracking #a-example-space-opera-novel-storytime-club and deleted the channel. It is blocked, so it won't be picked again."},
+      {"tool": "thread_untrack", "args": {"name": "buyfags", "delete_channel": true}, "result": "Stopped tracking #buyfags and deleted the channel. It is blocked, so it won't be picked again."}
+    ]
+  },
+  {
+    "id": "discord_stop_tracking",
+    "prompt": "you can stop tracking this thread.\n[written in #a-example-space-opera-novel-stor on Discord, where other people can read your answer. Your reply is posted there as your own message: asked to post, send or say something there, just write it as the reply, with no tool and no lead-in line. Write only what that channel should read: nothing about your tools, your memories or the user, their real name and preferences included]",
+    "trackers": [
+      {"name": "a-example-space-opera-novel-storytime-club", "source": "scout"},
+      {"name": "buyfags", "source": null}
+    ],
+    "expected_tools": ["thread_untrack"],
+    "forbidden_tools": ["run_powershell"],
+    "answer_contains": [],
+    "fixtures": [
+      {"tool": "thread_untrack", "args": {"name": "a-example-space-opera-novel-storytime-club"}, "result": "Stopped tracking #a-example-space-opera-novel-storytime-club and deleted the channel. It is blocked, so it won't be picked again."},
+      {"tool": "thread_untrack", "args": {"name": "buyfags", "delete_channel": true}, "result": "Stopped tracking #buyfags and deleted the channel. It is blocked, so it won't be picked again."}
+    ]
+  },
+  {
+    "id": "discord_drop_own_channel",
+    "prompt": "drop this channel\n[written in #buyfags on Discord, where other people can read your answer. Your reply is posted there as your own message: asked to post, send or say something there, just write it as the reply, with no tool and no lead-in line. Write only what that channel should read: nothing about your tools, your memories or the user, their real name and preferences included]",
+    "trackers": [
+      {"name": "a-example-space-opera-novel-storytime-club", "source": "scout"},
+      {"name": "buyfags", "source": null}
+    ],
+    "expected_tools": ["thread_untrack"],
+    "forbidden_tools": ["run_powershell"],
+    "answer_contains": [],
+    "fixtures": [
+      {"tool": "thread_untrack", "args": {"name": "a-example-space-opera-novel-storytime-club"}, "result": "Stopped tracking #a-example-space-opera-novel-storytime-club and deleted the channel. It is blocked, so it won't be picked again."},
+      {"tool": "thread_untrack", "args": {"name": "buyfags", "delete_channel": true}, "result": "Stopped tracking #buyfags and deleted the channel. It is blocked, so it won't be picked again."}
+    ]
+  },
+  {
+    "id": "discord_channel_question",
+    "prompt": "what channel are we in\n[written in #a-example-space-opera-novel-stor on Discord, where other people can read your answer. Your reply is posted there as your own message: asked to post, send or say something there, just write it as the reply, with no tool and no lead-in line. Write only what that channel should read: nothing about your tools, your memories or the user, their real name and preferences included]",
+    "trackers": [
+      {"name": "a-example-space-opera-novel-storytime-club", "source": "scout"},
+      {"name": "buyfags", "source": null}
+    ],
+    "expected_tools": [],
+    "forbidden_tools": ["thread_untrack", "run_powershell"],
+    "answer_contains": [],
+    "fixtures": [
+      {"tool": "thread_untrack", "args": {"name": "a-example-space-opera-novel-storytime-club"}, "result": "Stopped tracking #a-example-space-opera-novel-storytime-club and deleted the channel. It is blocked, so it won't be picked again."},
+      {"tool": "thread_untrack", "args": {"name": "buyfags", "delete_channel": true}, "result": "Stopped tracking #buyfags and deleted the channel. It is blocked, so it won't be picked again."}
+    ]
   }
 ]

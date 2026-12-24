@@ -22,13 +22,11 @@ server and never shown to the model. The two changing tools are refused for
 a page opened over the internet."""
 import os
 from pathlib import Path
-from urllib.parse import urlsplit
 
 import httpx
 
-from app import toolkit
+from app import toolkit, tracked_channel
 
-DEFAULT_URL = "http://127.0.0.1:8875"
 DEFAULT_KEY = r"%LOCALAPPDATA%\thread-tracker\admin-token.txt"
 NOT_RUNNING = ("The thread tracker is not running (scheduled task ThreadTracker; "
                "start it with: schtasks /Run /TN ThreadTracker).")
@@ -39,12 +37,10 @@ class SetupError(Exception):
 
 
 def _base(ctx) -> str:
-    raw = str((ctx.cfg or {}).get("thread_tracker_url") or DEFAULT_URL).strip().rstrip("/")
-    parts = urlsplit(raw)
-    if (parts.scheme != "http" or parts.hostname not in ("127.0.0.1", "localhost", "::1")
-            or parts.username or parts.password or parts.path or parts.query):
-        raise SetupError("thread_tracker_url in config.json has to be a local address such as http://127.0.0.1:8875.")
-    return raw
+    try:
+        return tracked_channel.tracker_url(ctx.cfg)
+    except ValueError as e:
+        raise SetupError(str(e)) from None
 
 
 def _token(ctx) -> str:

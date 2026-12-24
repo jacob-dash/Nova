@@ -16,6 +16,7 @@ fixture, and nothing on the PC is touched.
     forbidden_tools  tools that fail the case if called (run_powershell where a tool exists)
     answer_contains  words the answer must contain, any case
     max_calls        most tool calls (default 6)
+    trackers         what the thread tracker follows, for a prompt written in a Discord channel
     fixtures         [{"tool": real name, "args": {subset}, "result": text}]
 
 The CLI mode shows the model the tools Nova is offered and her real
@@ -183,12 +184,12 @@ def nova_prompt():
     return "\n\n".join([stable, cli.CLI_NOTES, context])
 
 
-def turn_text(prompt):
+def turn_text(prompt, trackers=()):
     """The user's words as the CLI path sends them: after a <context> block
     that carries the turn's tool hint (server._respond, cli.CliTurn._content)."""
-    from . import schedules
+    from . import schedules, tracked_channel
     from .tools import hint_line
-    hint = "\n".join(part for part in (hint_line(prompt), schedules.hint(prompt)) if part)
+    hint = "\n".join(part for part in (hint_line(prompt), schedules.hint(prompt), tracked_channel.note(prompt, trackers)) if part)
     return f"<context>\n{hint}\n</context>\n\n{prompt}" if hint else prompt
 
 
@@ -205,7 +206,7 @@ def cli_case(case, cfg, model, fixtures, folder):
     trace = dict(id=case['id'], calls=[], answer='')
     start = time.perf_counter()
     try:
-        done = subprocess.run(args, input=turn_text(case['prompt']), capture_output=True, text=True, encoding="utf-8",
+        done = subprocess.run(args, input=turn_text(case['prompt'], case.get('trackers')), capture_output=True, text=True, encoding="utf-8",
                               errors="replace", timeout=240, env=cli._env(), cwd=str(folder),
                               creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
         try:
