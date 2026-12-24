@@ -346,6 +346,7 @@ class Repairer:
         self._scanned = (0.0, None)
         self.state = {"paused": False, "paused_services": {}, "jobs": [], "events": []}
         self.on_event = None       # the phone alerts (app/phone_alerts.py) hear every event too
+        self.cut_off = []          # jobs that were being sent when the monitor stopped: told at the first look
         if self.opt["enabled"]:
             self.load()
 
@@ -368,7 +369,9 @@ class Repairer:
         now = self.clock()
         for job in self.state["jobs"]:
             if job.get("status") == "starting":   # Nova stopped while the thread was being started
-                job.update(status="closed", outcome="could not start", closed=now, summary="Nova restarted while the job was being sent.")
+                self.cut_off.append(job)
+                job.update(status="closed", outcome="could not start", closed=now,
+                           summary="Nova restarted while the job was being sent, so it may or may not have started.")
 
     def save(self):
         try:
@@ -553,6 +556,9 @@ class Repairer:
         """One sample from the monitor: count faults, send jobs that are due, settle finished ones."""
         if not self.opt["enabled"]:
             return
+        cut_off, self.cut_off = self.cut_off, []
+        for job in cut_off:
+            self.close(job, "could not start")
         scan = await self.scan(now) if any(a.get("status") != "up" for a in apps) else None
         for app in apps:
             ident = app["id"]

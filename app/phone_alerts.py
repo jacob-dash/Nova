@@ -219,15 +219,13 @@ class Alerter:
                     and now - self.settled[ident]["since"] >= self.num("after_seconds")):
                 settled, changed = self.settled.pop(ident), True
                 up.append((ident, name, settled["since"] - now))   # negative: up for that long already
-        if changed:   # saved before anything is sent: a crash after the send must not send it again
-            self.save()
         lines = self.compose(now, down, up)
+        if changed and not lines:   # with lines, deliver has saved them together with what is told by now
+            self.save()
         trend = self.trends.observe(now, apps, lambda app: self.skipped(app, services.get(app["id"])))
         self.deliver(trend, kind="trend")
         route = self.bridge.observe(now) if self.bridge else []
-        if route:
-            self.save()
-            self.deliver(route, kind="bridge")
+        self.deliver(route, kind="bridge")
         return lines + trend + route
 
     def compose(self, now, down, up):
@@ -255,7 +253,6 @@ class Alerter:
     def _flap_check(self, ident, name, now, lines):
         if len(self.sent.get(ident, [])) >= self.num("max_per_hour", 1):
             self.muted[ident] = now + 3600
-            self.save()
             lines.append(f"**{name} keeps going up and down.** No more messages about it for an hour, "
                          "then how it stands.")
 
@@ -273,14 +270,18 @@ class Alerter:
         self.post(text, kind)
 
     def post(self, text, kind):
-        """Queue one message; one that could not be queued (disk full, folder locked) waits for tick."""
-        if self._send(text, kind) is False:
-            self.unsent.append([text, kind])
+        """Queue one message. It is saved first, in one write with the state that calls it told, and taken out once
+        queued: dying in between repeats it at worst, and never loses it. One that could not be queued (disk full,
+        folder locked) waits for tick."""
+        entry = [text, kind]
+        self.unsent.append(entry)
+        self.save()
+        if self._send(text, kind) is not False:
+            self.unsent = [e for e in self.unsent if e is not entry]
             self.save()
 
     def flush_text(self) -> str:
-        held, self.held = self.held, []
-        self.save()
+        held, self.held = self.held, []   # saved by post, together with the message they are now in
         return "**While quiet hours were on:**\n" + "\n".join(held[-25:]) + (
             f"\n(and {len(held) - 25} earlier)" if len(held) > 25 else "")
 
@@ -288,10 +289,9 @@ class Alerter:
         """Called every sample: what could not be queued before, and the quiet-hours digest once they are over."""
         if not self.opt["enabled"]:
             return
-        waiting, self.unsent = self.unsent, []
-        for text, kind in waiting:
-            self.post(text, kind)
+        waiting = self.unsent
         if waiting:
+            self.unsent = [[text, kind] for text, kind in waiting if self._send(text, kind) is False]
             self.save()
         if self.held and not self.quiet():
             self.post(self.flush_text(), "digest")

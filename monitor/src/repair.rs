@@ -61,6 +61,7 @@ pub struct Repairer {
     pub shadow: bool,
     pub now: f64,
     boot: f64,
+    loaded: bool,
     polled: f64,
     track: HashMap<String, Track>,
     jobs: Vec<Value>,
@@ -156,19 +157,20 @@ fn match_processes(service: &Value, app: &Value, scan: &Scan) -> (Vec<Value>, Ve
 impl Repairer {
     pub fn new(cfg: &Value, path: Option<PathBuf>, now: f64) -> Repairer {
         let mut r = Repairer {
-            opt: Value::Null, path, shadow: false, now, boot: now, polled: 0.0, track: HashMap::new(), jobs: Vec::new(),
+            opt: Value::Null, path, shadow: false, now, boot: now, loaded: false, polled: 0.0, track: HashMap::new(), jobs: Vec::new(),
             events: Vec::new(), paused: false, paused_services: Map::new(), new_id: Box::new(crate::kit::token_hex),
             news: Vec::new(), actions: Vec::new(),
         };
         r.set(cfg);
-        if r.enabled() {
-            r.load();
-        }
         r
     }
 
     pub fn set(&mut self, cfg: &Value) {
         self.opt = options(defaults(), cfg.get("service_repair"));
+        if self.enabled() && !self.loaded {
+            self.loaded = true; // also when it is switched on later: the pauses and limits in the file still hold
+            self.load();
+        }
     }
 
     pub fn enabled(&self) -> bool {
@@ -187,14 +189,10 @@ impl Repairer {
         self.events = saved.get("events").and_then(Value::as_array).cloned().unwrap_or_default();
         self.jobs.retain(Value::is_object);
         self.events.retain(Value::is_object);
-        for job in &mut self.jobs {
-            if text(job, "status") == "starting" {
-                // the monitor stopped while the thread was being started
-                job["status"] = json!("closed");
-                job["outcome"] = json!("could not start");
-                job["closed"] = json!(self.now);
-                job["summary"] = json!("The monitor restarted while the job was being sent.");
-            }
+        // The monitor stopped while these threads were being started.
+        let cut_off: Vec<String> = self.jobs.iter().filter(|j| text(j, "status") == "starting").map(|j| text(j, "id").to_string()).collect();
+        for id in cut_off {
+            self.close(&id, "could not start", Some("The monitor restarted while the job was being sent, so it may or may not have started.".into()));
         }
     }
 
@@ -494,5 +492,37 @@ impl Repairer {
     /// Whether any app needs the process list (which is only read then).
     pub fn wants_scan(&self, apps: &[Value]) -> bool {
         self.enabled() && apps.iter().any(|a| text(a, "status") != "up" && !fault_of(a).is_empty())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn file(state: Value) -> PathBuf {
+        let path = std::env::temp_dir().join(format!("nova-monitor-repair-{}.json", crate::kit::token_hex(4)));
+        write_json(&path, &state).unwrap();
+        path
+    }
+
+    #[test]
+    fn switched_on_later_it_still_knows_the_pauses() {
+        let path = file(json!({"paused": false, "paused_services": {"music": -1}, "jobs": [], "events": []}));
+        let mut r = Repairer::new(&json!({}), Some(path.clone()), 1e6);
+        assert!(!r.is_paused("music"));
+        r.set(&json!({"service_repair": {"enabled": true}}));
+        let paused = r.is_paused("music");
+        r.pause(Some("west"), None, true);
+        r.set(&json!({"service_repair": {"enabled": true}}));
+        let _ = std::fs::remove_file(path);
+        assert!(paused && r.is_paused("music") && r.is_paused("west"));
+    }
+
+    #[test]
+    fn a_job_cut_off_while_being_sent_is_told() {
+        let path = file(json!({"jobs": [{"id": "r-1", "service": "music", "name": "Music", "fault": "down", "status": "starting", "started": 1.0}]}));
+        let r = Repairer::new(&json!({"service_repair": {"enabled": true}}), Some(path.clone()), 1e6);
+        let _ = std::fs::remove_file(path);
+        assert!(r.news.len() == 1 && r.news[0].0 == "failed" && r.events.len() == 1);
     }
 }

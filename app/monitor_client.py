@@ -15,6 +15,7 @@ from .sphere_kit import read_json, write_json
 PORT = 8784
 WAIT = 5.0             # seconds for an answer; it answers from memory
 CHECK_SECONDS = 30
+LOOK_AGE = 180         # a last look older than this is none
 SILENT_AFTER = 180     # the keeper restarts it well within this
 TELL_AGAIN = 1800      # one that comes and goes is told once in this time
 
@@ -136,8 +137,9 @@ class Remote:
         """Whether it is there, live and getting its looks done. One that waits for the status port watches nothing."""
         try:
             status, _, raw = fetch(self.port, "GET", "/healthz", key=False)
-            return status == 200 and json.loads(raw).get("role") == "live"
-        except (OSError, http.client.HTTPException, ValueError, AttributeError):
+            said = json.loads(raw)
+            return status == 200 and said.get("role") == "live" and abs(self.clock() - (said.get("last_look") or 0)) < LOOK_AGE
+        except (OSError, http.client.HTTPException, ValueError, AttributeError, TypeError):
             return False
 
     def tick(self, watching=None):
@@ -165,6 +167,17 @@ class Remote:
                 await asyncio.to_thread(self.tick)
             except Exception as e:
                 print(f"[monitor client] {type(e).__name__}: {e}", flush=True)
+
+
+def hold(door):
+    """A second handle on her listening status port, kept until her process ends. The port is the lock between her
+    monitor and nova-monitor, and uvicorn closes its own handle before her monitor's last look has been saved."""
+    global _held
+    _held = door.dup() if door is not None else None
+    return _held
+
+
+_held = None
 
 
 def front(cfg, app, status, local_ok):

@@ -265,11 +265,11 @@ impl Looker {
             "pods" => self.cluster.pods_check(service),
             "pc" => board.lock().unwrap().check(service, crate::kit::now()),
             "newsmap" | "marketwall" | "nova" | "streamwall" => self.probe(service),
-            // The game link was replaced by Orbi (2026-12); its reader was not carried over from app/dashboard.py.
+            // Also "game" (the game link, which Orbi replaced in 2026-12). Down, not "not set up": a service in the list
+            // that nobody can check must not look like one that is fine.
             _ => {
                 let mut r = blank(service);
-                r["detail"] = json!("Not set up (game_link)");
-                r["fault"] = json!("unconfigured");
+                r["detail"] = json!("The monitor has no check for this kind of service");
                 r
             }
         }

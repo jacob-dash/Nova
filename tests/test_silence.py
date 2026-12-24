@@ -135,6 +135,36 @@ class OutageTimelines(unittest.TestCase):
         t.play(2, music="down")
         self.assertEqual(len(t.said("Music is down")), 1)
 
+    def test_dying_just_before_a_message_is_queued_does_not_lose_it(self):
+        class Died(BaseException):
+            pass
+
+        def die(text, kind):
+            raise Died
+        for state, words in (("down", "Music is down"), ("up", "Music is back up")):
+            t = Timeline(self.tmp)
+            with patch.object(t.alerter, "_send", die), self.assertRaises(Died):
+                t.play(5, music=state)
+            t.start()
+            t.play(5, music=state)
+            self.assertEqual(len(t.said(words)), 1, state)
+
+    def test_dying_before_the_quiet_hours_digest_is_queued_does_not_lose_it(self):
+        class Died(BaseException):
+            pass
+
+        def die(text, kind):
+            raise Died
+        t = Timeline(self.tmp, quiet_hours="00:30-08:00")
+        t.minute = 3 * 60
+        t.play(5, music="down")
+        t.minute = 9 * 60
+        with patch.object(t.alerter, "_send", die), self.assertRaises(Died):
+            t.play(1, music="down")
+        t.start()
+        t.play(1, music="down")
+        self.assertEqual(len(t.said("Music is down")), 1)
+
     def test_every_outage_of_a_long_day_is_told_exactly_once(self):
         """A day of separate outages in three services: one message each way, whatever the order."""
         t, state = Timeline(self.tmp), dict(music="up", manga="up", west="up")
@@ -284,6 +314,22 @@ class ReminderTimelines(Turns):
             with self.assertRaises(OSError):
                 reminders.set_reminder({"text": "New", "in_minutes": 5}, self.ctx)
         self.assertEqual(self.left(), ["Keep me"])
+
+    async def test_a_list_that_stays_unreadable_is_told_once(self):
+        (self.dir / "reminders.json").write_text("[{oops", encoding="utf-8")
+        with patch.object(reminders, "BROKEN_AFTER", 0.05):
+            await self.clock()
+        self.assertEqual(len(self.dms), 1)
+        self.assertIn("reminders", self.dms[0].lower())
+
+    async def test_one_that_cannot_be_taken_off_the_list_is_not_told_again_and_again(self):
+        self.here = False
+        self.add()
+        with patch.object(reminders, "_save", side_effect=PermissionError):
+            await self.clock()
+        self.assertEqual(len(self.dms), 1)
+        await self.clock()
+        self.assertEqual((len(self.dms), self.left()), (1, []))
 
     async def test_a_day_of_reminders_each_arrive_exactly_once(self):
         self.page()

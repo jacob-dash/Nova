@@ -85,6 +85,7 @@ struct App {
     board: Mutex<Board>,
     site: Site,
     jobs: Mutex<HashMap<&'static str, Job>>,
+    polling: AtomicBool,
 }
 
 /// How a kind of helper run is doing.
@@ -132,6 +133,8 @@ fn api(req: &Request, pulse: &Pulse, port: u16) -> Response {
         let looked = pulse.looked.load(Ordering::Relaxed);
         let (private, working) = win::memory_mb();
         let role = if pulse.waiting.load(Ordering::Relaxed) { "waiting" } else if pulse.app.get().is_some_and(|a| a.shadow) { "shadow" } else { "live" };
+        // "ok" is for the keeper: a restart helps against a stuck copy, not against a service list that cannot be read.
+        // Whether anything was looked at lately is "last_look", which Nova watches (app/monitor_client.py).
         let ok = stale < STUCK_AFTER;
         let body = json!({"ok": ok, "role": role, "last_look": if looked > 0 { json!(looked) } else { Value::Null }, "stale_seconds": stale.round(),
                           "build": {"commit": option_env!("NOVA_MONITOR_COMMIT"), "dirty": option_env!("NOVA_MONITOR_DIRTY").map(|d| d == "1")},
@@ -217,6 +220,7 @@ impl App {
         }
         let at = now();
         let outbox = data.join("discord/outbox");
+        kit::sweep(&data, &STATE_FILES);
         // The bridge posts from the live outbox, whoever is asking.
         let bridge = BridgeWatch::new(live.join("discord/outbox"), Box::new(alerts::running_bridge));
         let send = Box::new(move |words: &str, kind: &str| {
@@ -237,7 +241,7 @@ impl App {
         if let Some(kept) = read_json(&data.join("monitor-services.json")) {
             state.take_services(&kept);
         }
-        App { root: root.to_path_buf(), config: home.join("config.json"), data, shadow, state: Mutex::new(state), board: Mutex::new(board), site: Site::new(root), jobs: Mutex::default() }
+        App { root: root.to_path_buf(), config: home.join("config.json"), data, shadow, state: Mutex::new(state), board: Mutex::new(board), site: Site::new(root), jobs: Mutex::default(), polling: AtomicBool::new(false) }
     }
 
     fn snapshot(&self, with_series: bool) -> String {
@@ -269,7 +273,11 @@ impl App {
     fn look(self: &Arc<App>, looker: &mut Looker, scan: &mut (f64, Option<win::Scan>), pulse: &Pulse) {
         let services = self.state.lock().unwrap().services.clone();
         if services.is_empty() {
-            return; // the helper has not read the list yet; job_failed speaks up when it cannot
+            // The helper has not read the list yet; Job::after speaks up when it cannot, and that has to get out.
+            let mut s = self.state.lock().unwrap();
+            (s.alerts.now, s.alerts.minute) = (now(), local_minute());
+            s.alerts.tick();
+            return;
         }
         let mut apps = looker.all(&services, &self.board, &|| pulse.touch());
         let wants = self.state.lock().unwrap().repairs.wants_scan(&apps);
@@ -316,7 +324,14 @@ impl App {
     fn act(&self, action: Action) {
         let (job, answer) = match action {
             Action::Dispatch { job, payload } => (Some(job), self.helper("dispatch", &payload, 200)),
-            Action::Poll { threads } => (None, self.helper("poll", &json!({"threads": threads}), 200)),
+            Action::Poll { threads } => {
+                if self.polling.swap(true, Ordering::Relaxed) {
+                    return; // T3 Code is slow: the last question is still open
+                }
+                let answer = self.helper("poll", &json!({"threads": threads}), 200);
+                self.polling.store(false, Ordering::Relaxed);
+                (None, answer)
+            }
         };
         let mut s = self.state.lock().unwrap();
         s.repairs.now = now();
@@ -326,7 +341,7 @@ impl App {
             (Some(job), Ok(a)) => s.repairs.dispatched(&job, Err(text(&a, "error").to_string())),
             (Some(job), Err(why)) => {
                 log(&format!("[service repair] {why}"));
-                s.repairs.dispatched(&job, Err("The helper that talks to T3 Code did not run.".into()));
+                s.repairs.dispatched(&job, Err("The helper that talks to T3 Code did not finish, so the job may or may not have started.".into()));
             }
             (None, Ok(a)) => s.repairs.polled(&a["threads"]),
             (None, Err(why)) => log(&format!("[service repair] {why}")), // asked again; the job's time limit still runs
@@ -539,6 +554,16 @@ fn main() {
             std::thread::sleep(Duration::from_secs(1));
         }
     }
+    // config.json may have changed while it waited: what counts is what it says now.
+    let mut cfg = cfg;
+    stamp = mtime(&file);
+    if let Some(new) = read_json(&file).filter(Value::is_object) {
+        if is_live(&new) != is_live(&cfg) || api_port(&new) != port || (is_live(&new) && port_of(&new, "status_port", 8779) != port_of(&cfg, "status_port", 8779)) {
+            log("[monitor] the settings changed: starting again");
+            return;
+        }
+        cfg = new;
+    }
     let app = Arc::new(App::new(&root, &home, cfg.clone()));
     let _ = pulse.app.set(app.clone());
     pulse.waiting.store(false, Ordering::Relaxed);
@@ -548,7 +573,6 @@ fn main() {
         std::thread::spawn(move || server::serve(door, Arc::new(move |req: &Request| site.site.answer(req, &*site, false))));
     }
 
-    let mut cfg = cfg;
     let mut looker = Looker::new();
     let mut scan = (0.0, None);
     let (mut next_look, mut next_save) = (0.0, mono() + 60.0);

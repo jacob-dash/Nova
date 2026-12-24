@@ -2,8 +2,9 @@
 data/reminders.json, so they survive a restart; one that came due while she was
 off is delivered, marked late, as soon as she runs again.
 
-Each one arrives exactly once, one way or the other (tests/test_silence.py): said
-aloud when the user is at the desk, otherwise as a Discord DM. The DM goes out
+Each one arrives, one way or the other (tests/test_silence.py): said aloud when the
+user is at the desk, otherwise as a Discord DM. Only one she broke off in the middle
+comes both ways: half a reminder may not have been understood. The DM goes out
 
 - at once when they are away: no keyboard, mouse or word to her for
   "reminder_away_minutes" (config.json, 30 by default; 0 switches this test off),
@@ -24,6 +25,7 @@ from app.sphere_kit import write_json
 
 CHECK_SECONDS = 5
 LATE_SECONDS = 120          # past this she mentions that the reminder is late
+BROKEN_AFTER = 300          # a list that cannot be read or delivered for this long is told
 PHONE_MINUTES = 2           # default for "reminder_phone_minutes"
 REPEATS = {"hourly": timedelta(hours=1), "daily": timedelta(days=1), "weekly": timedelta(weeks=1)}
 CLOCK_FORMATS = ("%H:%M", "%I:%M %p", "%I:%M%p", "%I %p", "%I%p")
@@ -188,9 +190,20 @@ def _done(ctx, delivered, now):
         _save(ctx, items)
 
 
+_delivered = {}   # (id, due) -> the reminder: told, but the list could not be saved without it yet
+
+
+def _finish(ctx, due, now):
+    _delivered.update({(i["id"], i["due"]): i for i in due})
+    _done(ctx, list(_delivered.values()), now)
+    _delivered.clear()
+
+
 async def look(ctx, now=None):
     """Deliver what is due: aloud, or by DM (see the top of this file)."""
     now = time.time() if now is None else now
+    if _delivered:
+        _finish(ctx, [], now)
     due = [i for i in _load(ctx) if _is_due(i, now)]
     if not due:
         return
@@ -198,26 +211,32 @@ async def look(ctx, now=None):
     if not presence.away(ctx):
         said = await ctx.tell(_note(due, now), notice="Reminder: " + "; ".join(str(i["text"]) for i in due))
         if said:
-            _done(ctx, due, now)
+            _finish(ctx, due, now)
             return
         if said is None:   # she cannot speak just now: a moment's patience, then the phone
             patience = float(ctx.cfg.get("reminder_phone_minutes", PHONE_MINUTES)) * 60
             due = [i for i in due if now - i["due"] >= patience]
     if due and phone and await asyncio.to_thread(
             discord_outbox.post, _dm(due, now), "reminder", ctx.data_dir) is not None:
-        _done(ctx, due, now)
+        _finish(ctx, due, now)
 
 
 @toolkit.background
 async def watch(ctx):
     """The reminder clock."""
-    said = None
+    said = failing = None
+    told = False
     while True:
         await asyncio.sleep(CHECK_SECONDS)
         try:
             await look(ctx)
-            said = None
+            said = failing = None
+            told = False
         except Exception as e:   # an unreadable file for a moment must not end the clock
+            failing = failing or time.monotonic()
+            if not told and time.monotonic() - failing >= BROKEN_AFTER:
+                told = await asyncio.to_thread(discord_outbox.post, "**Reminders are not working:** the list cannot be read or saved, "
+                                               "so none may arrive until it is repaired.", "reminder", ctx.data_dir) is not None
             if said != type(e):
                 print(f"[reminders] look failed: {type(e).__name__}: {e}", flush=True)
             said = type(e)

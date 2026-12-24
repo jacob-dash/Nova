@@ -44,7 +44,7 @@ from . import captcha, instant_commands, live_control, monitor_client, recall, u
 from . import trigger_sources, triggers
 from . import t3_digest, tracked_channel
 from . import context_budget
-from .sphere_kit import build_info, health, write_json
+from .sphere_kit import build_info, health, write_atomic, write_json
 
 ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_AVATAR = "model/hiyori/Hiyori.model3.json"
@@ -1603,6 +1603,21 @@ async def local_only(request: Request, call_next):
     return response
 
 
+def busy() -> bool:
+    """Whether a restart now would cut something off: a reply, a call or an approval under way."""
+    return turn_lock.locked() or any(s.remote or (s.task and not s.task.done()) for s in sessions)
+
+
+def _write_pid(cfg):
+    """Her process id for the program that keeps her alive (NewsMap's keeper), when she was not started by it."""
+    folder = Path(str(cfg.get("newsmap_dir") or "")) / "data"
+    if cfg.get("newsmap_dir") and folder.is_dir():
+        try:
+            write_atomic(folder / "nova.pid", str(os.getpid()))
+        except OSError as e:
+            print(f"[keeper] her process id was not written: {type(e).__name__}")
+
+
 @app.get("/healthz")
 async def healthz():
     """Liveness for monitors (docs/conventions.md in auth-spherein-space): no key, no sign-in, nothing private.
@@ -1610,7 +1625,7 @@ async def healthz():
     "db" is her PostgreSQL link. ok stays true while it is down: she keeps talking and alerting
     from RAM and spools her writes (app/db.py), and a restart would not bring it back."""
     db = memory.status()
-    return JSONResponse(health(True, boot=BOOT, build=BUILD, db={k: db[k] for k in ("state", "ready", "spooled")}),
+    return JSONResponse(health(True, boot=BOOT, build=BUILD, busy=busy(), db={k: db[k] for k in ("state", "ready", "spooled")}),
                         headers={"Cache-Control": "no-store"})
 
 
@@ -2435,10 +2450,12 @@ def main():
             print(f"[weblogin] port {GATE.port} could not be opened ({e}); the web page is off.")
     status = None if monitor_client.on(CFG) else STATUS.bind()   # nova-monitor holds that port then
     if status is not None:
+        monitor_client.hold(status)
         listen.append(status)
     desk = CAPTCHA.bind()
     if desk is not None:
         listen.append(desk)
+    _write_pid(CFG)
     uvicorn.Server(config).run(sockets=listen)
 
 

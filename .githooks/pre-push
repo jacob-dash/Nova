@@ -26,7 +26,7 @@ if [ ! -f "$py" ]; then
 fi
 
 failed=""
-for module in tests.test_silence tests.test_monitor_service tests.test_ops_watch tests.test_leeway tests.test_log_search tests.test_taint tests.test_tool_catalog tests.test_approval_levels tests.test_screen_overlay tests.test_live_desktop tests.test_live_hush tests.test_lead_in tests.test_talk_over tests.test_system_snapshot tests.test_trend_alerts tests.test_phone_alerts tests.test_triggers tests.test_trigger_chains tests.test_bridge_watch tests.test_t3_polls tests.test_error_watch; do
+for module in tests.test_silence tests.test_monitor_service tests.test_keeper_side tests.test_ops_watch tests.test_leeway tests.test_log_search tests.test_taint tests.test_tool_catalog tests.test_approval_levels tests.test_screen_overlay tests.test_live_desktop tests.test_live_hush tests.test_lead_in tests.test_talk_over tests.test_system_snapshot tests.test_trend_alerts tests.test_phone_alerts tests.test_triggers tests.test_trigger_chains tests.test_bridge_watch tests.test_t3_polls tests.test_error_watch; do
   if "$py" -W ignore -m unittest "$module" >"${TMPDIR:-/tmp}/nova-pre-push.log" 2>&1; then
     echo "nova pre-push: $module ok" >&2
   else

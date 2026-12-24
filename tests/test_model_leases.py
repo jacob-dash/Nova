@@ -1,8 +1,10 @@
 """Leases on her local models (app/local_llama.py): another program uses one without it being unloaded under it, and
 without it ever stopping another model. No model is started; a fake process stands in."""
 import asyncio
+import contextlib
 import itertools
 import tempfile
+import threading
 import time
 import unittest
 from pathlib import Path
@@ -118,6 +120,28 @@ class LeaseTest(unittest.TestCase):
         self.assertEqual(ll.available({}), [])
         with mock.patch.object(ll.Server, "ensure", side_effect=ll.NotReady("no memory")):
             self.assertEqual(self.lease(), (503, {"error": "no memory"}))
+
+    def test_two_gentle_loads_at_once_load_one_model(self):
+        both, refused = threading.Barrier(2), []
+
+        def meet(cfg, p):                       # asked after the look at the other models: here both have looked
+            with contextlib.suppress(threading.BrokenBarrierError):
+                both.wait(1)
+            return False
+
+        def load(s):
+            try:
+                s.ensure(self.cfg, gentle=True)
+            except ll.Taken:
+                refused.append(s.prefix)
+        servers = {p: ll.Server(p) for p in ("qwen", "qwen4")}
+        with mock.patch.object(ll, "SERVERS", servers), mock.patch.object(ll, "_kept_beside", meet):
+            threads = [threading.Thread(target=load, args=(s,)) for s in servers.values()]
+            for t in threads:
+                t.start()
+            for t in threads:
+                t.join(10)
+        self.assertEqual((len(self.started), len(refused)), (1, 1))
 
     def test_a_lent_request_is_not_unloaded_under(self):
         seen = []

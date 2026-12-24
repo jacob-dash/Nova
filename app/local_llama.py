@@ -41,6 +41,7 @@ Leases: another program may use a model's server directly for a while (mcp.spher
 PCs). lease() starts the model if that stops no other one, and it is not unloaded for being idle until the lease is
 given back or LEASE_SECONDS are over. Her own conversation goes first: ensure() pays no attention to leases.
 """
+import contextlib
 import os
 import secrets
 import socket
@@ -182,6 +183,11 @@ def kept(cfg) -> list:
     return sorted(out, key=lambda p: not beside(cfg, p))
 
 
+# Held while a gentle load looks whether another model runs and takes its own server's lock: one step, or two such loads
+# each see an idle GPU and both start.
+_CHOOSING = threading.Lock()
+
+
 class Server:
     def __init__(self, prefix="qwen"):
         self.prefix = prefix
@@ -218,15 +224,37 @@ class Server:
         self.touch()
         return True
 
+    def _free(self, cfg):
+        for other in list(SERVERS.values()):
+            if other is not self and not beside(cfg, self.prefix) and not beside(cfg, other.prefix) \
+                    and (other.running() or other.lock.locked()):
+                raise Taken("Another local model is in use, and only one fits at a time.")
+
+    @contextlib.contextmanager
+    def _mine(self, cfg, gentle):
+        """This server's lock; for a gentle load only when no other model runs or loads."""
+        if gentle:
+            with _CHOOSING:
+                if not self.running():
+                    self._free(cfg)
+                self.lock.acquire()
+        else:
+            self.lock.acquire()
+        try:
+            yield
+        finally:
+            self.lock.release()
+
     def ensure(self, cfg, gentle=False) -> str:
         """The server's base URL (http://127.0.0.1:port), started if it is not running. gentle: Taken
         instead of stopping another model for it. Blocking: call it from a thread."""
         if not (self.proc and self.proc.poll() is None):
             for other in list(SERVERS.values()):
                 if other is not self and not beside(cfg, self.prefix) and not beside(cfg, other.prefix):
-                    if gentle and (other.running() or other.lock.locked()):
-                        raise Taken("Another local model is in use, and only one fits at a time.")
-                    other.stop()   # one GPU: never two models loaded at once (outside our lock: no deadlock)
+                    if gentle:
+                        self._free(cfg)
+                    else:
+                        other.stop()   # one GPU: never two models loaded at once (outside our lock: no deadlock)
             if not beside(cfg, self.prefix):
                 # A kept model beside this one loads first: this one's fitting then takes only
                 # the GPU memory left, instead of all of it (the small one would spill and crawl).
@@ -236,7 +264,7 @@ class Server:
                             server(p).ensure(cfg)
                         except NotReady as e:
                             print(f"[{p}] {e}", flush=True)
-        with self.lock:
+        with self._mine(cfg, gentle):
             self.last_used = time.monotonic()
             if self.proc and self.proc.poll() is None:
                 return self.url
@@ -428,7 +456,7 @@ async def lease(cfg, prefix, ident, wait=0.0) -> tuple:
         if _given_back(ident):
             return 410, {"error": "That lease was given back."}
         s.leased()
-        if ident not in s.leases and sum(others for _, others in s.leases.values()) >= max(1, int(_get(cfg, prefix, "parallel", 1)) - 1):
+        if ident not in s.leases and sum(others for _, others in list(s.leases.values())) >= max(1, int(_get(cfg, prefix, "parallel", 1)) - 1):
             return 429, {"error": "The model is busy with other requests."}
         state = "chatting" if _chatting > 0 and not beside(cfg, prefix) else "loading"
         if state == "loading":

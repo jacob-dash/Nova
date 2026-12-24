@@ -54,6 +54,19 @@ pub fn read_json(path: &Path) -> Option<Value> {
     serde_json::from_slice(raw.strip_prefix(b"\xef\xbb\xbf").unwrap_or(&raw)).ok()
 }
 
+/// Removes what a copy that died in write_atomic left beside these files: "<name>.<pid>.<8 hex>.tmp", over an hour old.
+pub fn sweep(folder: &Path, names: &[&str]) {
+    for entry in std::fs::read_dir(folder).into_iter().flatten().flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let ours = names.iter().filter_map(|n| name.strip_prefix(*n)?.strip_prefix('.')?.strip_suffix(".tmp")?.split_once('.'))
+            .any(|(pid, id)| pid.parse::<u32>().is_ok() && id.len() == 8 && id.bytes().all(|b| b.is_ascii_hexdigit()));
+        let old = entry.metadata().and_then(|m| m.modified()).ok().and_then(|t| t.elapsed().ok()).is_some_and(|age| age.as_secs() > 3600);
+        if ours && old {
+            let _ = std::fs::remove_file(entry.path());
+        }
+    }
+}
+
 /// Written beside the file, flushed, then put in its place: a reader sees the old file or the new one.
 pub fn write_atomic(path: &Path, data: &[u8]) -> std::io::Result<()> {
     if let Some(folder) = path.parent() {
@@ -171,4 +184,24 @@ pub fn setting(opt: &Value, defaults: &Value, key: &str, low: f64) -> f64 {
 /// Whether a list in the settings names this text.
 pub fn listed(list: Option<&Value>, what: &str) -> bool {
     list.and_then(Value::as_array).is_some_and(|a| a.iter().any(|v| v.as_str() == Some(what)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_old_leftovers_of_ours_are_swept() {
+        let folder = std::env::temp_dir().join(format!("nova-monitor-sweep-{}", token_hex(4)));
+        std::fs::create_dir_all(&folder).unwrap();
+        for (name, hours) in [("a.json.12.0123abcd.tmp", 2), ("a.json.12.0123abce.tmp", 0), ("b.json.12.0123abcd.tmp", 2), ("a.json", 2), ("a.json.x.tmp", 2)] {
+            let f = std::fs::File::create(folder.join(name)).unwrap();
+            f.set_modified(std::time::SystemTime::now() - Duration::from_secs(hours * 3600)).unwrap();
+        }
+        sweep(&folder, &["a.json"]);
+        let left = std::fs::read_dir(&folder).unwrap().count();
+        let gone = !folder.join("a.json.12.0123abcd.tmp").exists();
+        let _ = std::fs::remove_dir_all(&folder);
+        assert!(gone && left == 4);
+    }
 }

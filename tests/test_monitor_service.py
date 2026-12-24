@@ -2,8 +2,10 @@
 (app/monitor_job.py). A fake monitor answers; nothing live is asked."""
 import asyncio
 import json
+import socket
 import tempfile
 import threading
+import time
 import unittest
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
@@ -24,7 +26,7 @@ class Fake:
     """nova-monitor's API with canned answers; notes what it was asked."""
 
     def __init__(self, test):
-        self.asked, self.role, self.ok = [], "live", True
+        self.asked, self.role, self.ok, self.looked = [], "live", True, time.time()
         self.events = [{"id": "e1", "kind": "failed", "name": "Music", "text": "Music is down.", "at": 1, "summary": ""}]
         fake = self
 
@@ -37,7 +39,7 @@ class Fake:
                 fake.asked.append((self.command, self.path, body, self.headers.get("X-Nova-Token")))
                 path, status = self.path.split("?")[0], 200
                 if path == "/healthz":
-                    status, out = 200 if fake.ok else 503, {"ok": fake.ok, "role": fake.role}
+                    status, out = 200 if fake.ok else 503, {"ok": fake.ok, "role": fake.role, "last_look": fake.looked}
                 elif path.startswith("/api/repair"):
                     if path.endswith("told"):
                         fake.events = [e for e in fake.events if e["id"] not in body["ids"]]
@@ -159,6 +161,21 @@ class ClientTest(unittest.TestCase):
         self.assertFalse(r.watching())
         self.fake.role, self.fake.ok = "live", False
         self.assertFalse(r.watching())
+        self.fake.ok, self.fake.looked = True, None      # live, but it has no service list: it has looked at nothing
+        self.assertFalse(r.watching())
+
+    def test_the_status_port_is_hers_until_her_process_ends(self):
+        """uvicorn closes what it serves on before her monitor loop has stopped; the port is the lock between the two."""
+        with socket.socket() as s:
+            s.bind(("127.0.0.1", 0))
+            free = s.getsockname()[1]
+        door = statuspage.StatusPort({**self.fake.cfg, "status_port": free}).bind()
+        kept = monitor_client.hold(door)
+        door.close()
+        with socket.socket() as other, self.assertRaises(OSError):
+            other.bind(("127.0.0.1", free))
+        kept.close()
+        self.assertIsNone(monitor_client.hold(None))
 
     def test_her_own_watchers_stand_down(self):
         ctx = SimpleNamespace(cfg=self.fake.cfg, data_dir=Path(self.tmp.name))

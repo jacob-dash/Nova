@@ -289,17 +289,14 @@ impl Alerter {
                 up.push((name, since - now)); // negative: up for that long already
             }
         }
-        if changed {
-            self.save(); // before anything is sent: a crash after the send must not send it again
-        }
         let mut lines = self.compose(&down, &up);
+        if changed && lines.is_empty() {
+            self.save(); // with lines, deliver has saved them together with what is told by now
+        }
         let trend = self.trends.observe(now, apps, &skipped);
         self.deliver(&trend, false, "trend");
         let route = self.bridge.as_mut().map_or(Vec::new(), |b| b.observe(now));
-        if !route.is_empty() {
-            self.save();
-            self.deliver(&route, false, "bridge");
-        }
+        self.deliver(&route, false, "bridge");
         lines.extend(trend);
         lines.extend(route);
         lines
@@ -322,7 +319,6 @@ impl Alerter {
                 urgent |= listed(self.opt.get("critical"), id);
                 if self.sent[id].len() as f64 >= self.num("max_per_hour", 1.0) {
                     put(&mut self.muted, id, self.now + 3600.0);
-                    self.save();
                     lines.push(format!("**{name} keeps going up and down.** No more messages about it for an hour, then how it stands."));
                 }
             }
@@ -355,17 +351,20 @@ impl Alerter {
         self.post(&message, kind);
     }
 
-    /// Queue one message; one that could not be queued (disk full, folder locked) waits for tick.
+    /// Queue one message. It is saved first, in one write with the state that calls it told, and taken out once queued:
+    /// dying in between repeats it at worst, and never loses it. One that could not be queued (disk full, folder
+    /// locked) waits for tick.
     fn post(&mut self, message: &str, kind: &str) {
-        if !(self.send)(message, kind) {
-            self.unsent.push((message.to_string(), kind.to_string()));
+        self.unsent.push((message.to_string(), kind.to_string()));
+        self.save();
+        if (self.send)(message, kind) {
+            self.unsent.pop();
             self.save();
         }
     }
 
     fn flush(&mut self) -> String {
-        let held = std::mem::take(&mut self.held);
-        self.save();
+        let held = std::mem::take(&mut self.held); // saved by post, together with the message they are now in
         let first = held.len().saturating_sub(25);
         let more = if first > 0 { format!("\n(and {first} earlier)") } else { String::new() };
         format!("**While quiet hours were on:**\n{}{more}", held[first..].join("\n"))
@@ -376,11 +375,9 @@ impl Alerter {
         if !self.enabled() {
             return;
         }
-        let waiting = std::mem::take(&mut self.unsent);
-        for (message, kind) in &waiting {
-            self.post(message, kind);
-        }
-        if !waiting.is_empty() {
+        if !self.unsent.is_empty() {
+            let send = &mut self.send;
+            self.unsent.retain(|(message, kind)| !send(message, kind));
             self.save();
         }
         if !self.held.is_empty() && !self.quiet() {
@@ -525,5 +522,34 @@ impl BridgeWatch {
     fn blocked(&self, now: f64) -> bool {
         let oldest = outbox_numbers(&self.outbox).into_iter().min().map_or(0.0, |n| now - n as f64 / 1e6);
         (self.kind == "none" && now - self.since >= STUCK) || oldest >= STUCK
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// What is on disk at the moment a message is queued already holds that message: dying there loses nothing.
+    #[test]
+    fn a_message_is_on_disk_before_it_is_queued() {
+        let path = std::env::temp_dir().join(format!("nova-monitor-alerts-{}.json", crate::kit::token_hex(4)));
+        let seen: std::sync::Arc<std::sync::Mutex<Vec<Value>>> = Default::default();
+        let (own, file) = (seen.clone(), path.clone());
+        let send: Send = Box::new(move |_, _| {
+            own.lock().unwrap().push(read_json(&file).unwrap_or(Value::Null));
+            true
+        });
+        let mut a = Alerter::new(&json!({"phone_alerts": {"after_seconds": 0, "startup_grace_seconds": 0}}), Some(path.clone()), 1e6, None, send);
+        a.minute = 720;
+        for (n, status) in ["down", "up"].iter().enumerate() {
+            a.now = 1e6 + 15.0 * n as f64;
+            a.observe(&[json!({"id": "music", "name": "Music", "status": status})], &|_| false);
+        }
+        let after = read_json(&path).unwrap();
+        let _ = std::fs::remove_file(path);
+        let seen = seen.lock().unwrap();
+        assert!(seen[0]["unsent"][0][0].as_str().unwrap().contains("Music is down") && seen[0]["told"]["music"]["told"] == "down");
+        assert!(seen[1]["unsent"][0][0].as_str().unwrap().contains("back up") && seen[1]["told"] == json!({}));
+        assert_eq!(after["unsent"], json!([]));
     }
 }
