@@ -1604,8 +1604,9 @@ async def local_only(request: Request, call_next):
 
 
 def busy() -> bool:
-    """Whether a restart now would cut something off: a reply, a call or an approval under way."""
-    return turn_lock.locked() or any(s.remote or (s.task and not s.task.done()) for s in sessions)
+    """Whether a restart now would cut a turn off: a reply under way, or the approval it waits for. The Discord bridge's
+    socket is always open, so an open socket says nothing, and neither does a call in which nobody is being answered."""
+    return turn_lock.locked() or any(s.running() for s in sessions)
 
 
 def _write_pid(cfg):
@@ -1644,7 +1645,7 @@ async def status():
         "image_max_edge": int(CFG.get("image_max_edge") or vision.MAX_EDGE),
         "max_images": vision.MAX_IMAGES,
         # busy: a reply under way on any page; waiting: messages queued behind it (api.spherein.space /v1/nova/status)
-        "busy": turn_lock.locked() or any(s.running() for s in sessions),
+        "busy": busy(),
         "waiting": sum(len(getattr(s, "waiting", None) or ()) for s in sessions),
         "model": models.describe(CFG),   # names only (model_label adds billing text)
     }

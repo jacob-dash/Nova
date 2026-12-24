@@ -556,8 +556,9 @@ fn main() {
     }
     // config.json may have changed while it waited: what counts is what it says now.
     let mut cfg = cfg;
-    stamp = mtime(&file);
+    let seen = mtime(&file);
     if let Some(new) = read_json(&file).filter(Value::is_object) {
+        stamp = seen; // only after a good read: a half-written file is read again by the loop
         if is_live(&new) != is_live(&cfg) || api_port(&new) != port || (is_live(&new) && port_of(&new, "status_port", 8779) != port_of(&cfg, "status_port", 8779)) {
             log("[monitor] the settings changed: starting again");
             return;

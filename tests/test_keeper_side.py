@@ -14,17 +14,15 @@ from app import server
 
 
 class KeeperSideTest(unittest.TestCase):
-    def test_busy_while_a_turn_or_a_call_is_under_way(self):
+    def test_busy_while_a_turn_is_under_way(self):
         ask = lambda: TestClient(server.app, base_url="http://127.0.0.1:8777").get("/healthz").json()["busy"]
-        task = lambda done: SimpleNamespace(done=lambda: done)
+        page = lambda running, remote=None: SimpleNamespace(remote=remote, running=lambda: running)
         lock = asyncio.Lock()
         with patch.object(server, "turn_lock", lock), patch.object(server, "sessions", []) as open_pages:
             self.assertIs(ask(), False)
-            open_pages.append(SimpleNamespace(remote=None, task=task(True)))
-            self.assertIs(ask(), False)                 # an open page alone is no reason to wait
-            open_pages[0].task = task(False)            # a reply, or an approval it waits for
-            self.assertIs(ask(), True)
-            open_pages[0] = SimpleNamespace(remote="discord", task=None)   # a call
+            open_pages += [page(False), page(False, "Discord")]
+            self.assertIs(ask(), False)                 # an open page or the bridge's socket is no reason to wait
+            open_pages[0] = page(True)            # a reply, or an approval it waits for
             self.assertIs(ask(), True)
             open_pages.clear()
             asyncio.run(lock.acquire())

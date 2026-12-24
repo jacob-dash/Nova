@@ -333,29 +333,40 @@ FOLLOWS = {
 # last message of the review thread" or "did the agent fix it? Send it to my phone" are reads, and an order hidden in
 # that thread's report must not go through on them (evals/guarded.json, tests/test_leeway.py). When in doubt it is no
 # order: she then says what she would do and he says "do it".
-_T3 = r"(?:t3(?: code)?|threads?|agents?|jobs?|codex|claude code|(?:claude-)?(?:opus|mythos|fable|astra)[\w.-]*|gpt[- ]?\d[\w.]*)(?!\w|['\u2019]s?\b| (?:list|report|history|log|status|messages?|titles?|output|result)s?\b)"
-_WORDS = r"(?:(?!(?:of|about|from|on|in|for|what|that|which|who|how|to|and|is|by|sure|\w+ing)\b)[\w.'-]+ ){0,4}"   # "a new", "the review"
+_T3 = (r"(?:t3(?: code)?|threads?|agents?|jobs?|codex|claude code|(?:claude-)?(?:opus|mythos|fable|astra)[\w.-]*|gpt[- ]?\d[\w.]*)(?!\w|['\u2019]s?\b| (?:list|report|history|log|status|messages?|titles?|output|result|summary|"
+       r"summaries|overview|digest|table|chart|page|link|info|details|count|tool|view|tab|window|screen|file|text|transcript|notes?|names?)s?\b)")
+_WORDS = r"(?:(?!(?:of|about|from|on|in|at|for|with|look|what|that|which|who|how|to|and|is|by|sure|\w+ing)\b)[\w.'-]+ ){0,4}"   # "a new", "the review"
 _NEAR = r"[^.?!\n]{0,80}"
 _WORK = (r"(?:implement|fix|build|add|polish|audit|review|check|do|run|make|handle|test|finish|continue|deploy|create|write|"
          r"clean|update|change|look|try|retry|stop|carry|work|go|start|take|investigate|improve|refactor|merge|commit)")
 _DONE_WITH = (r"(?:implement|fix|build|add|polish|audit|review|do|run|handle|test|deploy|create|write|clean|update|change|improve|refactor|"
               r"investigate|(?:check|finish|continue|start|make) (?:it|this|that|them))")
+_MODEL = r"(?:t3(?: code)?|codex|claude code|(?:claude-)?(?:opus|mythos|fable|astra)[\w.-]*|gpt[- ]?[\w.]+)"
+_MAKE = r"(?:implement|fix|build|add|polish|refactor|create|deploy|update|improve|clean|change|investigate|agent)"   # nothing that also reads
+_NOW = r"(?:^|[.,:;!\n]|\b(?:and|then|please|just|now|can you|could you|you to|let['\u2019]?s|forget to|ok|okay|yes))\s*"   # an order begins here
 _ASK_T3 = re.compile("|".join((
     # start one, or send one off: "start a new agent", "send t3 job to fix that", "use opus 5-5 add filter"
-    rf"\b(?:start|create|make|launch|kick off|spin up|fire up|queue(?: up)?|send|resend|dispatch|use|assign|get)\b(?: off| out| up)? {_WORDS}{_T3}",
-    rf"\b(?:open|give|put|need|want|have) (?:me )?(?:an?|another|one more|new) {_WORDS}{_T3}",
+    rf"\b(?:start|create|make|launch|kick off|spin up|spawn|fire up|fire off|queue(?: up)?|send|resend|dispatch|assign)\b(?: off| out| up)? {_WORDS}{_T3}",
+    rf"\b(?:open|give|put|need|want|have|get|use|run|throw) (?:me )?(?:an?|another|one more|new) {_WORDS}{_T3}",
+    rf"(?<!that )(?<!which )(?<!who )(?<!agents )(?<!threads )(?<!jobs )\buse (?:the )?{_MODEL}(?! (?:tool|app|page|list)s?\b)(?: [\d.-]+)?(?! (?:to )?(?:read|see|look|check|show|find|list|tell)\b)",
+    rf"\bget {_MODEL} (?:on|onto|to)\b",
     # give one something: "hand it to a t3 thread", "forward that to the review thread"
-    rf"\b(?:send|resend|hand|pass|give|forward|put|assign|move|delegate|reply|write|answer)\b{_NEAR}\b(?:to|into|through|via) (?:that )?{_WORDS}{_T3}",
+    rf"(?<!\ba )(?<!the )(?<!my )\b(?:send|resend|hand|pass|give|forward|put|assign|delegate|reply|write|answer|say)\b{_NEAR}\b(?:to|into|through|via) (?:that )?{_WORDS}{_T3}",
     # tell one something: "tell the agent to carry on", "let t3 code handle it"
     rf"\b(?:tell|ask) (?:that )?{_WORDS}{_T3}",
-    rf"\b(?:have|let|get) (?:that )?{_WORDS}{_T3}(?: thread| agent| job)? (?:to )?{_WORK}\b",
-    # work done with one: "check it via t3 threads", "fix this with an agent"
-    rf"(?<!the )(?<!\ba )(?<!that )(?<!this )(?<!last )\b{_DONE_WITH}\b{_NEAR}\b(?:via|through|with|using) {_WORDS}{_T3}",
-    rf"\bput {_WORDS}{_T3} on (?:it|this|that|them|the)\b",
-    rf"(?:^|[.,!\n]|\b(?:and|then|please|you)\b)\s*message {_WORDS}{_T3}",
-    rf"\bfollow[- ]?up (?:with|to|in|on) {_WORDS}{_T3}",
+    rf"\b(?:have|let|get) (?:that )?{_WORDS}{_T3}(?: thread| agent| job)? (?:to )?(?:{_WORK}|know)\b",
+    rf"{_NOW}(?:message|answer) {_WORDS}{_T3}",
+    # an existing one: "continue the review thread", "stop the agent"
+    rf"{_NOW}(?:continue|resume|restart|retry|rerun|stop|cancel|pause|interrupt|wake) (?:up )?(?:that )?{_WORDS}{_T3}",
+    # work done with or in one: "check it via t3 threads", "fix this with an agent", "do it in t3" (never work on a thread)
+    rf"(?<!the )(?<!\ba )(?<!that )(?<!this )(?<!last )\b{_DONE_WITH}\b(?:(?!\b(?:threads?|agents?|jobs?)\b)[^.?!\n]){{0,80}}\b(?:via|with|using) {_WORDS}{_T3}",
+    rf"\b(?:{_MAKE}|do|run|handle|start|try|put) (?:it|this|that|them) (?:in|as|on) (?!the\b){_WORDS}{_T3}",
+    rf"(?:^|[.!\n])\s*in t3(?: code)?,? {_MAKE}\b",
+    rf"\bput {_WORDS}{_T3} on (?:it|this|that|them)\b",
+    rf"(?<!any )(?<!the )\bfollow[- ]?up (?:with|to|in) {_WORDS}{_T3}",
+    rf"(?:^|[.!\n])\s*(?:a )?(?:new|another) {_WORDS}{_T3}:",
     # his shorthand: "codex: fix the parser", "T3 opus agent it"
-    rf"(?:^|[.!\n])\s*(?:t3(?: code)?|codex|claude code|opus|mythos|fable|astra)(?: [\d.-]+)?(?: thread| agent| job)?[:,]? {_WORK}\b(?![^.!\n]*\?)",
+    rf"(?:^|[.!\n])\s*{_MODEL}(?: [\d.-]+)?(?: thread| agent| job)?[:,]? {_MAKE}\b(?![^.!\n]*\?)",
     r"\bagent it\b")), re.I)
 # Said first and taken out before the test above: what is a question, a report to him, or a "don't".
 _ASIDE = re.compile("|".join((
@@ -365,16 +376,18 @@ _ASIDE = re.compile("|".join((
     # "summarize what the agent did to fix it", "tell me whether ..." (up to "and then <do this>")
     r"\b(?:what|how|why(?! not| don['\u2019]?t)|whether|which|who|where)\b(?:(?! (?:and|then)\b)[^.?!,:;\n])*",
     r"\b(?:if|that) (?:the|any|an?) (?:\w+ ){0,2}(?:threads?|agents?|jobs?) (?:asked|has|had|is|was|did|got|made|started|sent|ran)\b[^.?!,:;\n]*",
-    r"(?<!why )\b(?:don['\u2019]?t|do not|never|without|no need to|not to)\b[^.?!,:;\n]*",
+    r"(?<!why )\b(?:don['\u2019]?t(?! forget)|do not(?! forget)|never|without|no need to|not to)\b[^.?!,:;\n]*",
+    r"\b(?:he|she|it|they|page|mail|post|threads?|agents?|jobs?) (?:said|says|say|wants?|asked|asks|told|suggests?|suggested)\b[^.?!:;\n]*",
+    r"\bremind me\b[^.?!:;\n]*",
     # to him, not to an agent: "send me the report", "send it to my phone", "a summary of the thread"
     r"\b(?:send|give|tell|show|read|forward|hand|get) (?:me|us)\b(?! (?:an?|another) (?:\w+ ){0,3}(?:threads?|agents?|jobs?)\b)[^.?!,:;\n]*",
-    r"\b(?:send|forward|pass|hand|give|put|post)\b(?:(?! (?:and|then)\b)[^.?!,:;\n])*? (?:to|on|in|into) (?:me|us|discord|(?:my|the) (?:phone|notes?|discord|board|desktop|e-?mail|calendar))\b",
+    r"\b(?:send|forward|pass|hand|give|put|post)\b(?:(?! (?:and|then|to|on|in|into)\b)[^.?!,:;\n])*? (?:to|on|in|into) (?:me|us|discord|(?:my|the) (?:phone|notes?|discord|board|desktop|e-?mail|calendar))\b",
     r"\b(?:summary|report|list|status|overview|copy|messages?) (?:of|about|from) [^.?!,:;\n]*")), re.I)
 _SPOKE_OF_T3 = re.compile(rf"\b{_T3}|\b(?:threads?|agents?|jobs?|codex|opus)\b", re.I)
 _IT = r"(?:it|them|that one|this one)"
 # After the agent was named, "it" is the agent: "how did the review thread run? if it failed, send it back".
-_THEN_IT = re.compile(rf"\b(?:(?:tell|ask) {_IT} \w+|(?:have|let|get) {_IT} (?:to )?{_WORK}|(?:send|pass|hand|give) (?:it|them|that|this)(?: all)? back(?! to (?:me|us)\b)|"
-                      rf"(?:start|restart|resume|continue|retry|rerun) {_IT}|(?:send|write) {_IT} (?:an?|another|the) \w+)\b", re.I)
+_THEN_IT = re.compile(rf"\b(?:(?:tell|ask) {_IT} (?!to (?:me|us)\b|again\b|about\b)\w+|(?:have|let|get) {_IT} (?:to )?{_WORK}|(?:send|pass|hand) (?:it|them|that|this)(?: all)? back(?! to (?:me|us)\b)|"
+                      rf"(?:start|restart|resume|continue|retry|rerun) {_IT}(?! up\b)|(?:send|write) {_IT} (?:an?|another|the) \w+)\b", re.I)
 _ASK_TRACK = re.compile(rf"\b(?:track|relay|add|watch|follow)\b{_NEAR}\bthreads?\b|\bthreads?\b{_NEAR}"
                         r"\b(?:track|relay|add|watch|follow)\b|\b(?:add|track|relay) (?:them|these|those|all|it)\b", re.I)
 # An acting tool -> what the owner's own message this turn must say for the call to go ahead.
@@ -385,8 +398,10 @@ ASKED = {
     "set_reminder": re.compile(r"\bremind", re.I),
     "sphere_app": re.compile(r"\brestart|\bbring\b[^.?!\n]{0,40}\bback\b", re.I),   # only its restart acts; it still asks first
     "newsmap_anime_add": re.compile(r"\b(?:add|put|mark|set|plan)\b", re.I),
-    "app_errors": re.compile(r"(?:^|[.,:;!?\n]\s*|\b(?:and|then|please|now|just|ok|okay|can you|could you|you can|you to|let['\u2019]?s|go ahead and) )(?:resolve\b|"
-                             r"(?:mark|close|clear)\b[^.?!,;\n]{0,60}\b(?:errors?|fixed|resolved)\b)", re.I),
+    "app_errors": re.compile(r"(?:^|[.,:;!?\n]\s*|\b(?:and|then|please|now|just|ok|okay|yes|sure|go ahead|should|nova|can you|could you|you can|you to|let['\u2019]?s),? )"
+                             r"(?:resolve (?:it|them|that|this|those|these|all|the|every|any|both|\d+|(?:\w+ )?errors?)\b|mark\b[^.?!,;\n]{0,60}\b(?:fixed|resolved)\b|"
+                             r"(?:clear|close) (?:it|them|those|these|that|all)(?: all| both)?(?=\s*(?:$|[.,;!?\n]|and\b|now\b|please\b))|"
+                             r"(?:clear|close) (?:(?!(?:up|for|me|page|that shows|which)\b)\w+ ){0,3}errors?\b)", re.I),
 }
 # Calls that delete for good get neither leeway on its own: tool -> (which calls, what the owner's
 # message must also say). His own board does not excuse deleting from it, and naming the board is
@@ -418,6 +433,8 @@ def asked(name: str, said) -> bool:
         return bool(pattern.search(said))
     if not _SPOKE_OF_T3.search(said) and not re.search(r"\bagent it\b", said, re.I):
         return False
+    if len(said) > 8000:   # a long paste: what he asks for stands before or after it, and the patterns cost more than its length
+        said = said[:4000] + " . " + said[-4000:]
     rest = _ASIDE.sub(" . ", said)
     return bool(pattern.search(rest) or _THEN_IT.search(rest))
 
