@@ -10,7 +10,7 @@ import threading
 import time
 from datetime import datetime
 
-from app import db, discord_outbox, error_watch as errors, phone_alerts, toolkit
+from app import db, discord_outbox, error_watch as errors, monitor_client, phone_alerts, toolkit
 from app.sphere_kit import read_json, write_json
 
 _lock = threading.Lock()
@@ -52,6 +52,8 @@ def look(ctx, conf, now=None, apps=None, url=None):
 async def watch_errors(ctx):
     if ctx.cfg.get("error_watch") is False:
         return
+    if monitor_client.on(ctx.cfg):
+        return   # nova-monitor runs this one (app/monitor_job.py)
     await asyncio.sleep(90)   # let everything settle after a start
     conf = errors.settings(ctx.cfg)
     while True:

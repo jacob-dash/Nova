@@ -18,7 +18,7 @@ from pathlib import Path
 
 import httpx
 
-from app import cluster, discord_outbox, ops_watch as ops, phone_alerts, toolkit
+from app import cluster, discord_outbox, monitor_client, ops_watch as ops, phone_alerts, toolkit
 from app.sphere_kit import read_json, write_json
 
 _lock = threading.Lock()
@@ -207,6 +207,8 @@ async def maybe_digest(ctx, conf, now=None):
 async def watch_ops(ctx):
     if ctx.cfg.get("ops_watch") is False:
         return
+    if monitor_client.on(ctx.cfg):
+        return   # nova-monitor runs this one (app/monitor_job.py)
     await asyncio.sleep(120)   # let the monitor and the cluster settle after a start
     while True:
         conf = ops.settings(ctx.cfg)

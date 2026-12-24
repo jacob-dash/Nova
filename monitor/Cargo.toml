@@ -1,0 +1,30 @@
+[package]
+name = "nova-monitor"
+version = "0.1.0"
+edition = "2021"
+description = "Nova's App Monitor as a process of its own: health looks, alerts, repair decisions, the status page"
+publish = false
+
+[dependencies]
+base64 = "0.22"
+flate2 = "1"
+native-tls = "0.2"
+ring = "0.17"
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["preserve_order"] }
+windows-sys = { version = "0.59", features = [
+  "Wdk_System_Threading",
+  "Win32_Foundation",
+  "Win32_NetworkManagement_IpHelper",
+  "Win32_Networking_WinSock",
+  "Win32_System_Diagnostics_ToolHelp",
+  "Win32_System_ProcessStatus",
+  "Win32_System_SystemInformation",
+  "Win32_System_Threading",
+] }
+
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1
+strip = true

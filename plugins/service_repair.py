@@ -11,7 +11,7 @@ Like the agent watcher, nothing is said to an empty desk: after
 import asyncio
 import time
 
-from app import dashboard, presence, toolkit
+from app import dashboard, monitor_client, presence, toolkit
 
 TICK_SECONDS = 5
 STALE_HOURS = 12
@@ -20,6 +20,13 @@ STALE_HOURS = 12
 def _repairer():
     monitor = dashboard.monitor
     return monitor.repair if monitor and monitor.repair.opt["enabled"] else None
+
+
+async def _call(repairer, name, *args, **more):
+    """A call that may ask nova-monitor (app/monitor_client.py): off the loop then, in place otherwise."""
+    if getattr(repairer, "remote", False):
+        return await asyncio.to_thread(getattr(repairer, name), *args, **more)
+    return getattr(repairer, name)(*args, **more)
 
 
 def _describe(event) -> str:
@@ -32,6 +39,8 @@ def _describe(event) -> str:
 async def tell(ctx) -> bool:
     """Offer the untold repair news to her. True when it was passed on (or was too old to say)."""
     repairer = _repairer()
+    if getattr(repairer, "remote", False):
+        await _call(repairer, "refresh")
     untold = repairer.untold() if repairer else []
     if not untold or presence.away(ctx):
         return False
@@ -49,7 +58,7 @@ async def tell(ctx) -> bool:
             for e in fresh[:4])
         if not await ctx.say(note, notice=notice):
             return False   # no page, quiet company, or mid-reply: try again soon
-    repairer.told({e["id"] for e in untold})
+    await _call(repairer, "told", {e["id"] for e in untold})
     return True
 
 
@@ -58,6 +67,8 @@ async def announce_repairs(ctx):
     while True:
         try:
             await tell(ctx)
+        except monitor_client.Silent:
+            pass   # monitor_client.Remote.tick speaks up when it stays silent
         except Exception as e:
             print(f"[service_repair] could not tell the user: {type(e).__name__}: {e}")
         await asyncio.sleep(TICK_SECONDS)
@@ -90,6 +101,11 @@ async def service_repair(args, ctx):
     if not monitor:
         return "The App Monitor is not running."
     repairer = monitor.repair
+    if getattr(repairer, "remote", False):
+        try:
+            await _call(repairer, "refresh")
+        except monitor_client.Silent as e:
+            return str(e)
     if not repairer.opt["enabled"]:
         return 'Automatic repair is switched off. It is turned on with "service_repair": {"enabled": true} in config.json, then a restart.'
     latest = await monitor.collect()
@@ -101,7 +117,7 @@ async def service_repair(args, ctx):
         ident = next((a["id"] for a in apps if wanted in (a["id"].lower(), str(a.get("name") or "").lower())), None) if wanted else None
         if wanted and not ident:
             return f"No monitored service is called '{wanted}'. They are: " + ", ".join(a["id"] for a in apps)
-        repairer.pause(ident, args.get("minutes") or None, on=action == "pause")
+        await _call(repairer, "pause", ident, args.get("minutes") or None, on=action == "pause")
         lines.append(f"Repairs {'paused' if action == 'pause' else 'resumed'} for {ident or 'every service'}."
                      + (" Open jobs keep running; no new ones are sent." if action == "pause" else ""))
     elif action != "status":

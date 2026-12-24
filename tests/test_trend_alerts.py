@@ -193,7 +193,7 @@ class MonitorKeepsHealthTests(unittest.TestCase):
         store.status.return_value = {"state": "down", "ready": True, "spooled": 9, "queued": 1}
         with mock.patch.object(toolkit.ctx, "memory", store):
             body = dashboard.own_health()
-        self.assertEqual(body["db"], {"state": "down", "spooled": 9})
+        self.assertEqual(body["db"], {"state": "down", "ready": True, "spooled": 9})
         self.assertIn("commit", body["build"])
         with mock.patch.object(toolkit.ctx, "memory", None):
             self.assertNotIn("db", dashboard.own_health())
