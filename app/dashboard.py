@@ -2,6 +2,7 @@
 service listed under "services" in config.json. Every sample also goes to the repairer
 (app/repair.py), which sends a T3 Code repair job for a service that stays broken."""
 import asyncio
+import copy
 import json
 import math
 import os
@@ -63,6 +64,11 @@ SLOW_STATS = {"newsmap": 60}
 # on their own, so only lateness above STALL counts.
 BEAT = 0.01
 STALL = 0.02
+# A look that ran out of time while this process itself stood still for STARVED seconds says that the PC is short of
+# CPU, not that the app is down (2026-12-23: Jobs shown down during Rust builds while it answered). It repeats the
+# app's last answer, for at most KEEP_LAST seconds. A refused connection or a bad answer always counts.
+STARVED = 1.0
+KEEP_LAST = 300
 
 
 def _mtime(path):
@@ -166,6 +172,7 @@ class Monitor:
         self._client = None    # one HTTP client for every look, so connections and TLS setup are reused
         self._listed = None    # (what it was built from, the service list), see services()
         self._game = None      # (what it was read from, the game folder), see game_folder()
+        self.answered = {}     # app id -> (monotonic time, its last result that was no timeout), see measured()
         self.late = 0.0        # how late the heartbeat ran during the current look, in seconds (see STALL)
         self.beat_at = 0.0     # when the heartbeat last ran (monotonic)
 
@@ -371,6 +378,12 @@ class Monitor:
             result = await self.check(client, service)
             # A stall that lasted until the look ended has not been seen by the heartbeat yet.
             late = max(self.late, time.monotonic() - self.beat_at - BEAT)
+            if "Timeout" in str(result.get("error") or "").split(":")[0]:
+                when, last = self.answered.get(service["id"], (0, None))
+                if last is not None and late >= STARVED and time.monotonic() - when < KEEP_LAST:
+                    return {**copy.deepcopy(last), "latency_ms": None}
+                return result
+            self.answered[service["id"]] = (time.monotonic(), copy.deepcopy(result))
             if result.get("latency_ms") is None or late < STALL:
                 return result
         result["latency_ms"] = None

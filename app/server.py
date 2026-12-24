@@ -19,8 +19,10 @@ from urllib.parse import urlsplit
 # One Nova at a time: take her port before anything below opens her data or starts
 # a background job. A second copy stops right here (see single.py for why uvicorn's
 # own bind does not refuse it on Windows).
-from . import single
+from . import priority, single
 _DOOR = single.claim_or_exit(Path(__file__).resolve().parent.parent / "config.json") if __name__ == "__main__" else None
+if __name__ == "__main__":
+    priority.raise_own()   # before the slow imports: a PC busy with builds kept her from starting for minutes
 
 import httpx
 import uvicorn
