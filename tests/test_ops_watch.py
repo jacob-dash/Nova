@@ -28,6 +28,43 @@ def make_backup(root: Path, day: str, sizes: dict, mtime: float, tmp=()):
     return d
 
 
+class OtherCopies(unittest.TestCase):
+    """The off-site copy and the jobs that back up Gitea, secrets and files."""
+
+    def setUp(self):
+        self.dir, self.now = Path(tempfile.mkdtemp()), time.time()
+        (self.dir / "jobs").mkdir()
+
+    def report(self, name, hours=1, **more):
+        file = self.dir / ("offsite-check.json" if name == "offsite" else f"jobs/{name}.json")
+        at = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(self.now - hours * 3600))
+        file.write_text(json.dumps({"at": at, "finished": at, "ok": True, "error": "", **more}), encoding="utf-8")
+
+    def problems(self, seen=()):
+        return dict(ops.job_problems(ops.job_reports(self.dir), seen, CONF, self.now))
+
+    def test_all_fine_says_nothing(self):
+        self.report("offsite"); self.report("gitea")
+        self.assertEqual(self.problems(), {})
+        self.assertIn("Off-site copy: fine", ops.jobs_text(ops.job_reports(self.dir), [], self.now))
+
+    def test_failed_old_and_unreadable(self):
+        self.report("offsite", hours=50)
+        self.report("gitea", ok=False, error="failed while copying (exit 1)")
+        (self.dir / "jobs" / "secrets.json").write_text("{", encoding="utf-8")
+        got = self.problems()
+        self.assertEqual(got["backup:job:gitea"], "The last Gitea backup failed.")
+        self.assertIn("not finished for 2 days", got["backup:job:offsite"])
+        self.assertIn("no readable report", got["backup:job:secrets"])
+
+    def test_a_job_that_never_reported_is_quiet_and_one_that_stopped_reporting_is_not(self):
+        self.report("offsite")
+        self.assertEqual(self.problems(), {})
+        self.assertEqual(list(self.problems(seen=["gitea"])), ["backup:job:gitea"])
+        (self.dir / "offsite-check.json").unlink()
+        self.assertEqual(list(self.problems()), ["backup:job:offsite"])
+
+
 class Backups(unittest.TestCase):
     def setUp(self):
         self.dir = Path(tempfile.mkdtemp())

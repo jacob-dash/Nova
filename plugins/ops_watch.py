@@ -131,7 +131,8 @@ def _send(ctx, state, text):
         state.setdefault("held", []).append(text)
         state["held"] = state["held"][-20:]
         return
-    discord_outbox.post(text, kind="ops", data_dir=ctx.data_dir)
+    if discord_outbox.post(text, kind="ops", data_dir=ctx.data_dir) is None:
+        state["held"] = [*state.get("held", []), text][-20:]   # could not be queued: sent with the next look
 
 
 async def look(ctx, conf, now=None):
@@ -143,6 +144,8 @@ async def look(ctx, conf, now=None):
     problems = []
     backup = await asyncio.to_thread(ops.backup_status, folder, conf, now)
     problems += backup["problems"]
+    jobs = await asyncio.to_thread(ops.job_reports, folder)
+    problems += ops.job_problems(jobs, state.get("jobs_seen"), conf, now)
     result = await asyncio.to_thread(ops.read_restore, folder)
     restore = ops.restore_status(result, conf, _baseline(state, result), now)
     problems += restore["problems"]
@@ -159,14 +162,15 @@ async def look(ctx, conf, now=None):
         if not memory_ok:   # metrics away: keep memory alerts as they were rather than calling them over
             problems += [(k, v["text"]) for k, v in open_before.items() if k.startswith("memory:")]
         new, cleared = ops.reconcile(state, problems, now, {"memory:": conf["memory_clear_hours"] * 3600})
+        state["jobs_seen"] = sorted({*(state.get("jobs_seen") or []), *jobs})
         if restore.get("at") and restore["at"] != state.get("restore_at"):
             state["restore_prev_tables"] = state.get("restore_seen_tables")
             state["restore_seen_tables"] = restore["tables"]
             state["restore_at"] = restore["at"]
         if state.get("held") and not _quiet(ctx):
-            held, state["held"] = state["held"], []
-            discord_outbox.post("**Ops watch** (held over quiet hours)\n" + "\n".join(f"- {t}" for t in held),
-                                kind="ops", data_dir=ctx.data_dir)
+            if discord_outbox.post("**Ops watch** (held over quiet hours)\n" + "\n".join(f"- {t}" for t in state["held"]),
+                                   kind="ops", data_dir=ctx.data_dir) is not None:
+                state["held"] = []
         if new:
             _send(ctx, state, "**Ops watch**\n" + "\n".join(f"- {t}" for t in new))
         if cleared:
@@ -273,6 +277,10 @@ async def ops_watch_tool(args, ctx):
     parts = []
     if action in ("summary", "backups"):
         parts.append(ops.backup_text(await asyncio.to_thread(ops.backup_status, folder, conf, now)))
+        jobs = await asyncio.to_thread(ops.job_reports, folder)
+        with _lock:
+            seen = _load(ctx).get("jobs_seen")
+        parts.append(ops.jobs_text(jobs, ops.job_problems(jobs, seen, conf, now), now))
     if action in ("summary", "restore"):
         result = await asyncio.to_thread(ops.read_restore, folder)
         with _lock:

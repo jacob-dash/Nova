@@ -1958,10 +1958,13 @@ async def lease_local_model(prefix: str, request: Request):
         return JSONResponse({"error": "not found"}, status_code=404)
     from . import local_llama
     try:
-        wait = float(((await request.json()) or {}).get("wait") or 0)
-    except (ValueError, TypeError, AttributeError):
-        return JSONResponse({"error": "wait is a number of seconds"}, status_code=400)
-    status, answer = await local_llama.lease(CFG, prefix, wait)
+        asked = await request.json()
+        ident, wait = str(asked["lease"]).lower(), float(asked.get("wait") or 0)
+    except (ValueError, TypeError, AttributeError, KeyError):
+        ident, wait = "", 0
+    if not re.fullmatch(r"[0-9a-f]{32}", ident):
+        return JSONResponse({"error": "send {lease: 32 hex digits, wait: seconds}"}, status_code=400)
+    status, answer = await local_llama.lease(CFG, prefix, ident, wait)
     return JSONResponse(answer, status_code=status)
 
 
@@ -1970,7 +1973,10 @@ async def end_local_model_lease(ident: str, request: Request):
     if GATE.remote(request.scope):
         return JSONResponse({"error": "not found"}, status_code=404)
     from . import local_llama
-    return Response(status_code=204 if local_llama.end_lease(ident) else 404)
+    if not re.fullmatch(r"[0-9a-f]{32}", ident):
+        return Response(status_code=404)
+    local_llama.end_lease(ident)
+    return Response(status_code=204)   # also for one not granted yet: it never will be
 
 
 @app.get("/api/tools")
