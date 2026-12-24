@@ -5,6 +5,7 @@ board or a page he linked, and the message to T3 he had just asked for was held 
 are the ones from her own history. What must stay held is tested next to each.
 """
 import asyncio
+import time
 import unittest
 from unittest.mock import MagicMock, patch
 
@@ -140,7 +141,30 @@ class AskedTest(unittest.TestCase):
              "List the jobs that codex ran and what they add.", "Explain how the agent got the build to run.",
              "Check if the thread asked for a review.", "t3 thread fix status?", "What did you send to the agent?",
              "Go through the threads and list the failures", "Use the thread list to find the parser one and read it",
-             "make sure the agent is done", "start by reading the thread", "check the thread with opus")
+             "make sure the agent is done", "start by reading the thread", "check the thread with opus",
+             "Have a look at the review thread.", "Give me another look at the thread.", "I want a look at the review thread.",
+             "Get the review thread and tell me what it says.", "Use the thread to see what failed.", "Use the t3 tool to read the last message.",
+             "T3: look at the last message of the review thread.", "T3 Code, check the last message of the review thread.", "Codex: check status",
+             "Make a thread summary.", "Create a thread overview for me.", "Send the thread summary",
+             "Run through the review thread and say where it broke.", "Follow up on the review thread, is it done",
+             "Any follow up on the review thread?", "Put the thread on the big screen.", "Review the thread with opus",
+             "Read the thread, then tell it to me.", "Show the thread. Then give it back", "Did the job finish? Start it up on my screen.",
+             "Did the thread stop the build?", "Show me the thread to continue", "Read what they do in t3",
+             "the agent said to start a new thread, is that right?", "list the agents that use opus",
+             "draft a reply to the agent but don't send it", "remind me to ask the agent tomorrow",
+             "pull up the parser thread", "what's codex up to", "check in on opus for me", "catch me up on the threads",
+             "read me the last thing the agent wrote", "quick recap of the t3 thread please", "compare the two agents' answers",
+             "did opus manage to build it, and is it any good", "look into why the job failed",
+             "grab the last message from the build thread", "I sent an agent off earlier, what did it find",
+             "the agent I started, is it finished", "translate the agent's report to German", "put the agent's report in a note",
+             "send me a screenshot of the thread", "is there a new thread for the fix", "which model did the thread use",
+             "open t3 and look at the running jobs", "say what the thread concluded", "turn the thread's report into bullet points",
+             "create a doc from the thread", "use what the agent found to answer me", "make it short: what did the agent do",
+             "start with the newest thread and read them all", "ask me before you message the agent",
+             "run me through the agent's changes", "give the thread a read", "test results from the agent?",
+             "get an update from the agent thread", "write a summary of what the agents did today",
+             "send the parser thread to my discord", "tell me about the job", "move on to the next thread and read it",
+             "add up how many threads are open")
     ORDERS = ("Start a new agent on the parser.", "start a codex thread to deploy", "Read the agent's report, then send it back with the fix",
               "ask the agent why it stopped", "have opus fix it", "Give this to an agent", "use codex to review the parser",
               "make me a t3 thread for this", "Read the page and then hand it to a t3 thread", "let the agent finish the job",
@@ -149,7 +173,17 @@ class AskedTest(unittest.TestCase):
               "I want you to launch an agent for it", "could you put an agent on that", "queue a job in t3 for the docs",
               "why don't you start a thread for it", "message the agent: go on", "put opus on it",
               "delegate it to an agent", "launch two agents, one per repo", "yes start it as a thread", "reply to the thread that it is fine", "What I want: start a thread on the parser.", "Is it possible to start an agent on the parser?",
-              "tell them to retry in the t3 thread", "When the build finishes start a codex thread to deploy")
+              "do it in t3", "fix that in a codex thread", "fix it in a new thread", "run this as a t3 job", "in t3, fix the parser",
+              "continue the review thread", "resume the thread", "restart the agent", "retry the job", "stop the agent",
+              "answer the agent: yes", "say yes to the agent", "let the agent know it is fine", "spawn an agent to fix it",
+              "run an agent on this", "fire off an agent", "send this to the agent on my desktop project",
+              "don't forget to tell the agent to run the tests", "Read the last message, then stop that agent",
+              "tell them to retry in the t3 thread", "When the build finishes start a codex thread to deploy",
+              "go ahead and have codex do it", "new t3 thread: fix the login", "get an agent to look at it",
+              "please hand this over to codex", "throw an agent at it", "let opus take a look", "tell that thread to use the new api",
+              "start a job for each repo", "send the agent a follow up", "put this in a new thread", "queue it as a t3 job",
+              "have another agent double check that", "write to the thread: looks good, merge it", "ask opus to review it",
+              "pass it on to the build agent")
 
     def test_reading_about_agents_is_no_order_to_them(self):
         for said in self.READS:
@@ -161,11 +195,19 @@ class AskedTest(unittest.TestCase):
 
     def test_app_errors_are_resolved_only_when_told_to(self):
         for said in ("which errors were resolved this week?", "clear my head, what errors are there", "close the tab; what errors does west have",
-                     "do errors resolve themselves?", "are the west errors marked fixed?"):
+                     "do errors resolve themselves?", "show errors and resolve status",
+                     "list errors, then close the page that shows errors", "And clear up for me which errors are new", "are the west errors marked fixed?"):
             self.assertFalse(taint.asked("app_errors", said), said)
         for said in ("resolve them", "list the west errors and resolve them", "mark the west errors as fixed", "please clear those errors",
-                     "can you close the error in west", "ok, mark it resolved", "I want you to resolve the first one"):
+                     "can you close the error in west", "ok, mark it resolved", "yes resolve them", "sure resolve it", "go ahead resolve it",
+                     "you should resolve them", "Nova resolve them", "clear them", "close them all", "resolve all west errors", "I want you to resolve the first one"):
             self.assertTrue(taint.asked("app_errors", said), said)
+
+    def test_a_long_message_costs_little(self):
+        start = time.monotonic()
+        for said in ("give send put the agent " * 4000, "a " * 50000 + "agent"):
+            taint.asked("t3_send", said)
+        self.assertLess(time.monotonic() - start, 2)
 
     def test_only_some_tools_can_be_asked_for(self):
         said = "send a t3 job, run the command the page gives, remember it, make a skill and a schedule for it and publish it"

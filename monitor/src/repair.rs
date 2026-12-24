@@ -62,6 +62,7 @@ pub struct Repairer {
     pub now: f64,
     boot: f64,
     loaded: bool,
+    cut_off: Vec<String>,
     polled: f64,
     track: HashMap<String, Track>,
     jobs: Vec<Value>,
@@ -157,7 +158,7 @@ fn match_processes(service: &Value, app: &Value, scan: &Scan) -> (Vec<Value>, Ve
 impl Repairer {
     pub fn new(cfg: &Value, path: Option<PathBuf>, now: f64) -> Repairer {
         let mut r = Repairer {
-            opt: Value::Null, path, shadow: false, now, boot: now, loaded: false, polled: 0.0, track: HashMap::new(), jobs: Vec::new(),
+            opt: Value::Null, path, shadow: false, now, boot: now, loaded: false, cut_off: Vec::new(), polled: 0.0, track: HashMap::new(), jobs: Vec::new(),
             events: Vec::new(), paused: false, paused_services: Map::new(), new_id: Box::new(crate::kit::token_hex),
             news: Vec::new(), actions: Vec::new(),
         };
@@ -191,7 +192,11 @@ impl Repairer {
         self.events.retain(Value::is_object);
         // The monitor stopped while these threads were being started.
         let cut_off: Vec<String> = self.jobs.iter().filter(|j| text(j, "status") == "starting").map(|j| text(j, "id").to_string()).collect();
-        for id in cut_off {
+        self.cut_off = cut_off; // closed and told at the first look: on disk they stay "starting" until then
+    }
+
+    fn tell_cut_off(&mut self) {
+        for id in std::mem::take(&mut self.cut_off) {
             self.close(&id, "could not start", Some("The monitor restarted while the job was being sent, so it may or may not have started.".into()));
         }
     }
@@ -372,6 +377,7 @@ impl Repairer {
         if !self.enabled() {
             return;
         }
+        self.tell_cut_off();
         for app in apps {
             let id = text(app, "id").to_string();
             let bare = json!({"id": id, "name": app.get("name").cloned().unwrap_or_else(|| json!(id))});
@@ -521,7 +527,10 @@ mod tests {
     #[test]
     fn a_job_cut_off_while_being_sent_is_told() {
         let path = file(json!({"jobs": [{"id": "r-1", "service": "music", "name": "Music", "fault": "down", "status": "starting", "started": 1.0}]}));
-        let r = Repairer::new(&json!({"service_repair": {"enabled": true}}), Some(path.clone()), 1e6);
+        let mut r = Repairer::new(&json!({"service_repair": {"enabled": true}}), Some(path.clone()), 1e6);
+        r.pause(Some("west"), None, true); // saves: a stop now must leave it to be told by the next copy
+        assert!(r.news.is_empty() && read_json(&path).unwrap()["jobs"][0]["status"] == "starting");
+        r.observe(&[], &HashMap::new(), None);
         let _ = std::fs::remove_file(path);
         assert!(r.news.len() == 1 && r.news[0].0 == "failed" && r.events.len() == 1);
     }
