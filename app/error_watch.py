@@ -25,6 +25,10 @@ APPS = {
     "music": "music",
     "relays": "relays",
     "flights": "flights",
+    "manga": "manga",
+    "anime": "anime",
+    "newsmap": "newsmap",   # the Windows server and the public tier
+    "auth": "gateway",      # the gateway's own
     "jobs": Path(os.environ.get("LOCALAPPDATA") or Path.home()) / "sphere-jobs" / "errors.db",
 }
 DEFAULTS = {
