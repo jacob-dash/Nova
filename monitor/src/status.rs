@@ -280,6 +280,11 @@ fn file_for(path: &str) -> Option<&'static str> {
 const LINKED: [&str; 8] = ["status/sphere-ui.css", "status/status.css", "status/status.js", "tv.js", "status/logo.svg",
                            "status/favicon-32.png", "status/apple-touch-icon.png", "status/site.webmanifest"];
 
+/// A cache whose lock was held in a panic is still only a cache: it is filled again, not given up for good.
+fn whole<T>(kept: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    kept.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
 fn hex(data: &[u8]) -> String {
     digest(&SHA256, data).as_ref()[..5].iter().map(|b| format!("{b:02x}")).collect()
 }
@@ -340,18 +345,18 @@ impl Site {
 
     fn resources(&self, src: &dyn Source, full: bool, metrics_url: &str) -> Option<Packed> {
         // One fetch per RESOURCES_TTL however many pages are open; a failure is kept for that long too.
-        let mut sampler = self.sampler.lock().unwrap();
-        let fresh = self.kept.lock().unwrap().asked.is_some_and(|at| mono() - at < RESOURCES_TTL);
+        let mut sampler = whole(&self.sampler);
+        let fresh = whole(&self.kept).asked.is_some_and(|at| mono() - at < RESOURCES_TTL);
         if !fresh {
             let got = sampler.get(metrics_url, "/api/history?since=24h&step=5m", &[], Duration::from_secs(4)).ok().filter(|r| r.ok());
             let layout = src.layout();
             let both = got.and_then(|r| serde_json::from_slice::<History>(&r.body).ok())
                 .map(|h| [false, true].map(|full| packed(clean_resources(&h, &layout, full).to_string())));
-            let mut kept = self.kept.lock().unwrap();
+            let mut kept = whole(&self.kept);
             kept.resources = both.map_or([None, None], |[a, b]| [Some(a), Some(b)]);
             kept.asked = Some(mono());
         }
-        self.kept.lock().unwrap().resources[usize::from(full)].clone()
+        whole(&self.kept).resources[usize::from(full)].clone()
     }
 
     fn data(&self, req: &Request, headers: Vec<(&'static str, String)>, body: Option<Packed>) -> Response {
@@ -374,7 +379,7 @@ impl Site {
         let headers = Self::base_headers(local);
         let path = if local && req.path == "/status" { "/" } else { req.path.as_str() };
         let plain = |code: u16, words: &str| Response::new(code, "text/plain; charset=utf-8", words).with(Self::base_headers(local));
-        if !local && req.header("host").to_ascii_lowercase() != host {
+        if !local && (host.is_empty() || req.header("host").to_ascii_lowercase() != host) {
             return plain(421, "Unknown host");
         }
         if path == pcs::REPORT {
@@ -419,7 +424,7 @@ impl Site {
             "/status/api" | "/api/dashboard" => {
                 // Every open page asks every 5 s and a look comes every 15: the text is kept per look.
                 let time = src.time();
-                let mut kept = self.kept.lock().unwrap();
+                let mut kept = whole(&self.kept);
                 if kept.snapshot.as_ref().is_none_or(|(t, _)| *t != time) {
                     kept.snapshot = (time > 0.0).then(|| (time, packed(src.page(&self.icons))));
                 }

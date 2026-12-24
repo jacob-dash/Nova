@@ -264,6 +264,17 @@ class RepairTests(unittest.IsolatedAsyncioTestCase):
         await rig.tick(down)
         self.assertEqual(again.snapshot("nova")["last"]["outcome"], "timed out")
 
+    async def test_a_job_cut_off_while_being_sent_is_told_after_the_restart(self):
+        rig = Rig(self.tmp.name)
+        rig.path.write_text(json.dumps({"jobs": [{"id": "r-1", "service": "music", "name": "Music", "fault": "down",
+                                                  "status": "starting", "started": 1.0}]}), encoding="utf-8")
+        told = []
+        rig.repairer = rig.make()
+        rig.repairer.on_event = lambda kind, job, text, summary: told.append((kind, job["id"]))
+        await rig.tick([app("music", "up")], times=3)
+        self.assertEqual(told, [("failed", "r-1")])
+        self.assertEqual([e["kind"] for e in rig.repairer.state["events"]], ["failed"])
+
     async def test_t3_code_closed(self):
         rig = Rig(self.tmp.name)
         async def refuse(*args, **kwargs):

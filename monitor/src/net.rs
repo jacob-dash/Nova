@@ -205,7 +205,7 @@ impl Input<'_> {
 }
 
 /// GET an https address and throw the answer away: the outside watcher only wants to be called. The words of a
-/// failure never hold the address (it is a secret).
+/// failure never hold the address (it is a secret). A redirect is not followed and counts as a failure.
 pub fn ping(url: &str) -> Result<(), String> {
     let rest = url.strip_prefix("https://").ok_or("not https")?;
     let (host, path) = rest.split_once('/').map_or((rest, String::from("/")), |(h, p)| (h, format!("/{p}")));
@@ -227,7 +227,7 @@ pub fn ping(url: &str) -> Result<(), String> {
             .map_err(|e| e.kind().to_string())?;
         let mut head = [0u8; 12];
         conn.read_exact(&mut head).map_err(|e| e.kind().to_string())?;
-        return if head[9] == b'2' || head[9] == b'3' { Ok(()) } else { Err(format!("answered {}", String::from_utf8_lossy(&head[9..]))) };
+        return if head[9] == b'2' { Ok(()) } else { Err(format!("answered {}", String::from_utf8_lossy(&head[9..]))) };
     }
     Err(last)
 }
@@ -237,17 +237,35 @@ pub enum CmdFault {
     Os(String),
 }
 
-/// Everything a pipe gives, sent once it closes.
-fn drain(pipe: Option<impl Read + Send + 'static>) -> std::sync::mpsc::Receiver<Vec<u8>> {
-    let (tx, rx) = std::sync::mpsc::channel();
-    std::thread::spawn(move || {
-        let mut all = Vec::new();
-        if let Some(mut p) = pipe {
-            let _ = p.read_to_end(&mut all);
-        }
-        let _ = tx.send(all);
-    });
-    rx
+/// What a pipe has given so far, and whether it closed.
+#[derive(Default)]
+struct Piped(std::sync::Mutex<(Vec<u8>, bool)>, std::sync::Condvar);
+
+impl Piped {
+    fn read(pipe: Option<impl Read + Send + 'static>) -> std::sync::Arc<Piped> {
+        let piped = std::sync::Arc::new(Piped::default());
+        let own = piped.clone();
+        std::thread::spawn(move || {
+            let mut chunk = [0u8; 8192];
+            if let Some(mut p) = pipe {
+                while let Some(n) = p.read(&mut chunk).ok().filter(|n| *n > 0) {
+                    own.0.lock().unwrap().0.extend_from_slice(&chunk[..n]);
+                }
+            }
+            own.0.lock().unwrap().1 = true;
+            own.1.notify_all();
+        });
+        piped
+    }
+
+    /// Waits for the end of the pipe, this long at most.
+    fn closed(&self, wait: Duration) -> bool {
+        self.1.wait_timeout_while(self.0.lock().unwrap(), wait, |p| !p.1).unwrap().0.1
+    }
+
+    fn take(&self) -> Vec<u8> {
+        std::mem::take(&mut self.0.lock().unwrap().0)
+    }
 }
 
 /// Runs a program to its end: (exit code, stdout, stderr). Killed when it takes longer than the limit.
@@ -264,19 +282,48 @@ pub fn run(program: &str, args: &[&str], cwd: Option<&Path>, input: Option<&[u8]
     if let (Some(mut pipe), Some(data)) = (child.stdin.take(), input.map(<[u8]>::to_vec)) {
         std::thread::spawn(move || pipe.write_all(&data));
     }
-    let (out, err) = (drain(child.stdout.take()), drain(child.stderr.take()));
-    let left = || end.saturating_duration_since(Instant::now());
-    // Both pipes close when the program ends, so waiting for them needs no polling.
-    let got = out.recv_timeout(left()).ok().and_then(|o| Some((o, err.recv_timeout(left()).ok()?)));
-    if let Some((out, err)) = got {
-        while Instant::now() < end {
-            if let Some(status) = child.try_wait().map_err(os)? {
-                return Ok((status.code().unwrap_or(-1), out, err));
+    let (out, err) = (Piped::read(child.stdout.take()), Piped::read(child.stderr.take()));
+    // The pipes close when the program ends, unless something it started kept them: then its own end counts, seen
+    // within a second, and what it had said by then.
+    while Instant::now() < end {
+        let slice = end.saturating_duration_since(Instant::now()).min(Duration::from_secs(1));
+        let closed = out.closed(slice) && err.closed(slice);
+        if let Some(status) = child.try_wait().map_err(os)? {
+            if !closed {
+                (out.closed(Duration::from_millis(200)), err.closed(Duration::from_millis(200)));
             }
+            return Ok((status.code().unwrap_or(-1), out.take(), err.take()));
+        }
+        if closed {
             std::thread::sleep(Duration::from_millis(5));
         }
     }
+    // With everything it started.
+    let _ = Command::new("taskkill").args(["/T", "/F", "/PID", &child.id().to_string()]).creation_flags(NO_WINDOW)
+        .stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).status();
     let _ = child.kill();
     let _ = child.wait();
     Err(CmdFault::Late)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_program_that_ended_counts_as_ended_even_when_its_child_keeps_the_pipes() {
+        let began = Instant::now();
+        let got = run("cmd", &["/c", "echo hi& start /b ping -n 20 127.0.0.1"], None, None, Duration::from_secs(15));
+        let Ok((code, out, _)) = got else { panic!("late") };
+        assert!(code == 0 && String::from_utf8_lossy(&out).contains("hi") && began.elapsed() < Duration::from_secs(8));
+    }
+
+    #[test]
+    fn a_program_that_takes_too_long_is_ended() {
+        let began = Instant::now();
+        assert!(matches!(run("ping", &["-n", "30", "127.0.0.1"], None, None, Duration::from_secs(1)), Err(CmdFault::Late)));
+        assert!(began.elapsed() < Duration::from_secs(10));
+        let (code, out, _) = run("cmd", &["/c", "echo done& exit 3"], None, None, Duration::from_secs(10)).ok().unwrap();
+        assert_eq!((code, String::from_utf8_lossy(&out).trim()), (3, "done"));
+    }
 }

@@ -56,7 +56,7 @@ class LiveRoleTest(unittest.TestCase):
         self.cfg = {"monitor_service": {"enabled": True, "port": self.port}, "status_port": self.status, "status_hostname": "status.example.com",
                     "sphere_config": str(ROOT / "tests" / "fixtures" / "sphere.config.empty.json"), "newsmap_dir": str(self.home / "none"),
                     "error_watch": False, "ops_watch": False, "service_repair": False,
-                    "phone_alerts": {"after_seconds": 0, "startup_grace_seconds": 0},
+                    "phone_alerts": {"after_seconds": 3600, "startup_grace_seconds": 0},
                     "services": [{"id": "toy", "name": "Toy", "url": f"http://127.0.0.1:{toy.server_port}", "public": True}]
                     + [{"id": i, "retired": True} for i in BUILT_IN]}
         self.write()
@@ -95,6 +95,9 @@ class LiveRoleTest(unittest.TestCase):
         time.sleep(2.5)
         self.assertEqual(self.health()["role"], "waiting")
         self.assertFalse((self.home / "data").exists())   # it has read and written nothing yet
+        self.cfg["phone_alerts"]["after_seconds"] = 0     # a setting changed while it waits counts as well
+        self.write()
+        time.sleep(1.5)
         hers.close()
         self.until(lambda: self.health().get("last_look"))
         self.assertEqual(self.health()["role"], "live")

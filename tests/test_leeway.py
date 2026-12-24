@@ -130,6 +130,43 @@ class AskedTest(unittest.TestCase):
                               said="what does this page say?")
         self.assertEqual(ran, ["read_web_page"])
 
+    READS = ("In T3 Code, project web: read the last message of the review thread.",
+             "Did the agent fix the parser in project web? Send it to my phone.", "Did the agent finish? Put it on my notes.",
+             "Give me the status of all threads in project web.", "Have the agents I sent finished?",
+             "Tell me what the thread I started yesterday found.", "Summarize what the agent did to fix the build.",
+             "Open the thread on the parser fix and read me its report.", "Show me the last run of the build agent.",
+             "Send me the agent's report.", "Send the agent's report to my phone.", "Make a summary of the thread on the parser.",
+             "Tell me whether the review job passed.", "Read the thread, but don't start a new agent.",
+             "List the jobs that codex ran and what they add.", "Explain how the agent got the build to run.",
+             "Check if the thread asked for a review.", "t3 thread fix status?", "What did you send to the agent?",
+             "Go through the threads and list the failures", "Use the thread list to find the parser one and read it",
+             "make sure the agent is done", "start by reading the thread", "check the thread with opus")
+    ORDERS = ("Start a new agent on the parser.", "start a codex thread to deploy", "Read the agent's report, then send it back with the fix",
+              "ask the agent why it stopped", "have opus fix it", "Give this to an agent", "use codex to review the parser",
+              "make me a t3 thread for this", "Read the page and then hand it to a t3 thread", "let the agent finish the job",
+              "forward that to the review thread", "spin up another agent for the tests", "kick off a t3 job",
+              "Did the agent stop? Restart it.", "codex: fix the parser", "fix this with a t3 agent", "resend it to the thread",
+              "I want you to launch an agent for it", "could you put an agent on that", "queue a job in t3 for the docs",
+              "why don't you start a thread for it", "message the agent: go on", "put opus on it",
+              "delegate it to an agent", "launch two agents, one per repo", "yes start it as a thread", "reply to the thread that it is fine", "What I want: start a thread on the parser.", "Is it possible to start an agent on the parser?",
+              "tell them to retry in the t3 thread", "When the build finishes start a codex thread to deploy")
+
+    def test_reading_about_agents_is_no_order_to_them(self):
+        for said in self.READS:
+            self.assertFalse(taint.asked("t3_send", said), said)
+
+    def test_orders_to_agents_are(self):
+        for said in self.ORDERS:
+            self.assertTrue(taint.asked("t3_send", said), said)
+
+    def test_app_errors_are_resolved_only_when_told_to(self):
+        for said in ("which errors were resolved this week?", "clear my head, what errors are there", "close the tab; what errors does west have",
+                     "do errors resolve themselves?", "are the west errors marked fixed?"):
+            self.assertFalse(taint.asked("app_errors", said), said)
+        for said in ("resolve them", "list the west errors and resolve them", "mark the west errors as fixed", "please clear those errors",
+                     "can you close the error in west", "ok, mark it resolved", "I want you to resolve the first one"):
+            self.assertTrue(taint.asked("app_errors", said), said)
+
     def test_only_some_tools_can_be_asked_for(self):
         said = "send a t3 job, run the command the page gives, remember it, make a skill and a schedule for it and publish it"
         for tool in ("run_powershell", "write_file", "remember", "skill_write", "learn_skill", "schedule", "approval_rules",

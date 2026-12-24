@@ -25,18 +25,28 @@ that keeps her alive does not. A monitor of its own survives her restarts and ca
 Rust for what is always in memory. What runs a few times a day stays in Python, so the T3 Code, SQL and git code is not
 written twice. The decisions (alerts, trends, repairs, what the status page may show) exist in both languages until the
 cutover has proved itself: `tests/test_monitor_parity.py` runs both over the same timelines and wants the same words.
+It covers alerts, trends, repairs and the public page; the checks themselves are compared by the shadow run. The cluster
+check here already has the rule "a pod may be starting for two minutes, and sandbox runs do not count". app/cluster.py must
+have the same rule before the cutover, or `monitor_compare.py` shows the difference.
 
 ## One switch, one sender
 `"monitor_service": {"enabled": true}` in config.json decides for both sides.
+- `status_hostname` has to be set for the cutover: without it Nova holds no status port, so nothing keeps the two apart.
 - **Off:** Nova monitors, as always. nova-monitor, if it runs, is a shadow: its own copies of the state under
   `data/monitor-shadow/`, messages into an outbox there that nothing posts, no heartbeat, no repair jobs, no status port.
 - **On:** Nova starts no monitor, does not open the status port and only reads. nova-monitor is live.
 - The status port is the lock. A live monitor first waits until it holds that port (Nova lets go of it when she stops)
-  and only then reads the state files and sends. So there are never two senders, whatever order things start in.
+  and only then reads config.json again and the state files, and sends. Nova holds the port until her process has ended
+  (`monitor_client.hold`), not only until her web server stops. So there are never two senders, whatever order things start in.
 - Live state stays in the same files in `data/`, so alerts already told are not told again, in either direction.
 - nova-monitor notices a change of the switch within seconds and ends; the keeper starts it in the new role.
 
 ## When something is broken
+- A message is saved together with the state that calls it told, before it is queued. Dying in between can repeat a
+  message; it cannot lose one.
+- A repair job that was being sent when the monitor stopped is told as failed after the restart: it may have started.
+- `ok` in `/healthz` is for the keeper, whose restart helps against a stuck copy. That nothing has been looked at
+  (`last_look` missing or over 3 minutes old, say because the service list cannot be read) is Nova's to tell.
 - Nova down: after `after_seconds` an alert, like any service. A repair job only after 5 minutes: the keeper is first.
 - The monitor down: the keeper restarts it, and Nova sends a DM once it has been silent for 3 minutes.
 - Both, or the whole PC: the outside heartbeat stops.

@@ -112,14 +112,16 @@ fn read_request(conn: &mut TcpStream) -> Option<Request> {
     let mut req = Request { method, path, headers, body: buf[head_end + 4..].to_vec() };
     if !req.header("transfer-encoding").is_empty() {
         // Chunked: enough for the gateway's proxy, which may pass a small post on this way.
-        while !req.body.windows(5).any(|w| w == b"0\r\n\r\n") {
+        loop {
+            if let Some(body) = unchunk(&req.body) {
+                req.body = body;
+                return Some(req);
+            }
             if req.body.len() > BODY_LIMIT {
                 return None;
             }
             more(&mut req.body)?;
         }
-        req.body = unchunk(&req.body)?;
-        return Some(req);
     }
     let length = req.header("content-length").parse::<usize>().unwrap_or(0).min(BODY_LIMIT);
     while req.body.len() < length {
@@ -129,6 +131,7 @@ fn read_request(conn: &mut TcpStream) -> Option<Request> {
     Some(req)
 }
 
+/// The body once all of it is there, else None.
 fn unchunk(mut raw: &[u8]) -> Option<Vec<u8>> {
     let mut out = Vec::new();
     loop {
@@ -188,6 +191,20 @@ mod tests {
     fn chunks_are_put_together() {
         assert_eq!(unchunk(b"3\r\nabc\r\n2;x\r\nde\r\n0\r\n\r\n").unwrap(), b"abcde");
         assert!(unchunk(b"9\r\nabc\r\n0\r\n\r\n").is_none());
+    }
+
+    #[test]
+    fn a_chunk_may_hold_what_looks_like_the_end() {
+        let door = TcpListener::bind("127.0.0.1:0").unwrap();
+        let to = door.local_addr().unwrap();
+        std::thread::spawn(move || serve(door, Arc::new(|r| Response::new(200, "text/plain", r.body.clone()))));
+        let mut c = TcpStream::connect(to).unwrap();
+        c.write_all(b"POST / HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n7\r\na0\r\n\r\nb\r\n").unwrap();
+        std::thread::sleep(Duration::from_millis(200));
+        c.write_all(b"2\r\ncd\r\n0\r\n\r\n").unwrap();
+        let mut s = String::new();
+        let _ = c.read_to_string(&mut s);
+        assert!(s.ends_with("a0\r\n\r\nbcd"), "{s}");
     }
 
     #[test]
