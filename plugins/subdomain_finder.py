@@ -126,12 +126,10 @@ def report(scan):
 @toolkit.tool(
     "subdomain_scan",
     "Run a scan on the user's own Subdomain Finder (subdomainfinder.spherein.space) and get its permanent page: "
-    "names from passive public sources, each checked in DNS, with IP addresses and Cloudflare on or off. "
+    "names from passive public sources and about 280 common ones, each checked in DNS, with IP addresses and Cloudflare on or off. "
     "Give domain to start one, or scan_id to read one again.",
     {"domain": ("string", "Registrable domain, such as example.com (no subdomain)"),
      "scan_id": ("integer", "Read this earlier scan instead of starting one"),
-     "common_names": ("boolean", "Also try about 280 common names in DNS; off by default"),
-     "private": ("boolean", "Not listed on the site, deleted after a day"),
      "fresh": ("boolean", "Scan again even if one finished in the last 10 minutes")},
     approval="safe",
     keywords=["subdomain finder", "subdomain scan", "subdomainfinder"],
@@ -146,12 +144,10 @@ async def subdomain_scan(args, ctx):
                 raise FinderError("scan_id is the number of a scan.")
             scan = {"id": int(number)}
         else:
-            for n in ("common_names", "private", "fresh"):
-                if not isinstance(args.get(n) or False, bool):
-                    raise FinderError(f"{n} is true or false.")
+            if not isinstance(args.get("fresh") or False, bool):
+                raise FinderError("fresh is true or false.")
             scan = await _call(ctx, "POST", "/v1/subdomains/scans", {
-                "domain": _domain(args.get("domain")), "wordlist": args.get("common_names") is True,
-                "private": args.get("private") is True, "fresh": args.get("fresh") is True})
+                "domain": _domain(args.get("domain")), "fresh": args.get("fresh") is True})
         path = f"/v1/subdomains/scans/{int(scan['id'])}?limit={MAX_NAMES}"
         for _ in range(int(WAIT / EVERY)):
             scan = await _call(ctx, "GET", path)
