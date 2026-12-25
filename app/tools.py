@@ -1064,7 +1064,7 @@ async def run_tool(name: str, args: dict, memory, cfg) -> str:
             return "Forgotten." if ok else "No memory with that id."
         if name == "search_memory":
             hits = await asyncio.to_thread(memory.search, args["query"], 6, in_turn=True)
-            facts = memory.search_facts(args["query"])
+            facts = await asyncio.to_thread(memory.search_facts, args["query"], in_turn=True)
             if not hits and not facts:
                 return ("Nothing found in your memories or past conversations. If it may have been called something "
                         "else, search once more with other words for it.")

@@ -1,6 +1,7 @@
 """Finding old conversations: how the words of a question are matched, weighed and ranked.
 
-Memory.search (app/memory.py) and the older lines shown with a message (app/recall.py) both use this. No model
+Memory.search and Memory.search_facts (the notes she saved; app/memory.py) and the older lines shown with a message
+(app/recall.py) use this. No model
 and no change to the database: PostgreSQL's full-text index gives the candidate lines, and this module decides.
 
  - Every word ever said, with the number of lines it is in, is held as a small table (Vocabulary; about 1 MB for
@@ -31,6 +32,7 @@ NEAR_WEIGHT = 0.6        # a word found in a neighbouring line, against one in t
 AGAIN = 0.15             # what the same words in the lines around it add
 SAME_TALK = 1800         # results this close in time are one conversation
 MIN_COVER = 0.5          # the share of the question (by weight) a result must hold
+NOTE_COVER = 0.5         # the same for a saved note
 COMMON = 0.08            # a word in more lines than this only helps to rank, it finds nothing by itself
 VARIANTS = 40            # forms of one word looked for at most
 
@@ -208,6 +210,17 @@ class Vocabulary:
         self.lines += 1
         for word in tokens(fold(content)):
             self.add(word)
+
+    def with_lines(self, texts):
+        """A copy that has these lines too; this one stays as it is."""
+        more = Vocabulary()
+        more.words, more.lines, more.upto = dict(self.words), self.lines, self.upto
+        for text in texts:
+            more.lines += 1
+            for word in tokens(fold(text)):
+                lines, forms = more.words.get(word, (0, ()))
+                more.words[word] = [lines + 1, forms or (word,)]      # a new entry: the old one is shared
+        return more
 
     def forms(self, word) -> dict:
         """The said words that a word of the question may mean: folded word -> how good a match (0 to 1)."""
@@ -403,6 +416,24 @@ def rank(question, rows, around, limit=8, min_cover=MIN_COVER):
         if len(out) >= limit:
             break
     return out
+
+
+def rank_notes(question, notes, limit=8, min_cover=NOTE_COVER):
+    """The saved notes ({"id", "ts", "text", ...}) that a question is about, best first; between equals the newer one.
+
+    A note has no lines around it that could hold the rest of the question, and words she adds herself ("browser
+    preference") were often never said and would outweigh the one that counts. So half of the words will do too."""
+    if not question.terms or not question.total:
+        return []
+    scored = []
+    for note in notes:
+        text = fold(note["text"])
+        found = [t.match(text) for t in question.terms]
+        weight = question.weigh(found)[0] / question.total
+        words = sum(any(found[k] for k in group) for group in question.groups) / len(question.groups)
+        if max(weight, words) >= min_cover:
+            scored.append((weight + words, note["ts"], note["id"], note))
+    return [s[-1] for s in sorted(scored, key=lambda s: s[:3], reverse=True)[:limit]]
 
 
 def answered(hits, asked):
