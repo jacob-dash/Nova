@@ -25,7 +25,10 @@ class HttpDesk(captcha.Desk):
         return f"http://{self.hostname}"
 
 
-class Page(unittest.IsolatedAsyncioTestCase):
+class Served(unittest.IsolatedAsyncioTestCase):
+    """A served desk, a job's tab and a viewer's browser; VIEWER is what that browser is (tests/test_captcha_touch.py: a phone)."""
+    VIEWER = {"viewport": {"width": 1100, "height": 760}}
+
     async def asyncSetUp(self):
         from playwright.async_api import async_playwright
         import uvicorn
@@ -42,7 +45,10 @@ class Page(unittest.IsolatedAsyncioTestCase):
                 return await send({"type": "http.response.body", "body": b"<h1>Bad gateway</h1>"})
             return await app(scope, receive, send)
 
-        self.server = uvicorn.Server(uvicorn.Config(maybe_down, host="127.0.0.1", port=self.port, log_level="warning"))
+        # A limit on its end: a socket the closing browser reset is never counted as closed on Windows (asyncio's
+        # proactor loop), and the server would wait for it for ever.
+        self.server = uvicorn.Server(uvicorn.Config(maybe_down, host="127.0.0.1", port=self.port, log_level="warning",
+                                                    timeout_graceful_shutdown=3))
         self.serving = asyncio.create_task(self.server.serve())
         while not self.server.started:
             await asyncio.sleep(0.05)
@@ -50,7 +56,7 @@ class Page(unittest.IsolatedAsyncioTestCase):
         self.browser = await self.driver.chromium.launch(headless=True)
         self.job = await (await self.browser.new_context(viewport={"width": 900, "height": 600})).new_page()
         await self.job.set_content(HUMAN)
-        self.view = await (await self.browser.new_context(viewport={"width": 1100, "height": 760})).new_page()
+        self.view = await (await self.browser.new_context(**self.VIEWER)).new_page()
         self.errors = []
         self.view.on("pageerror", lambda e: self.errors.append(str(e)))
         self.view.on("dialog", lambda d: asyncio.ensure_future(d.accept()))
@@ -79,9 +85,13 @@ class Page(unittest.IsolatedAsyncioTestCase):
         await self.view.click("button.go")
         await self.view.wait_for_selector("#screen:not([hidden])", timeout=10000)
 
+
+class Page(Served):
     async def test_queue_live_done_and_outcomes(self):
         await self.view.goto(f"http://127.0.0.1:{self.port}/")
         await self.view.wait_for_selector("text=Nothing waiting.")
+        colours = "[getComputedStyle(document.body).backgroundColor, getComputedStyle(document.querySelector('#done')).backgroundColor]"
+        self.assertEqual(await self.view.evaluate(colours), ["rgb(27, 26, 24)", "rgb(217, 119, 87)"])   # the shared theme
         item = self.queue()
         await self.view.reload()
         await self.view.wait_for_selector("text=1 waiting")
