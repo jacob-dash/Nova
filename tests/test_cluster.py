@@ -96,6 +96,51 @@ class ClusterTests(unittest.TestCase):
                 "status": {"phase": "Failed"}}
         self.assertEqual(cluster.summarize_pods({"items": [bare]})["bad"], ["sphere/music-0: Failed"])
 
+    # 2026-12-24: a finished CVE proof (exit 2, nobody deleted its pod) kept the cluster "degraded" for 9 hours.
+    def test_sandbox_runs_are_not_the_clusters_health(self):
+        run_pod = {"metadata": {"namespace": "sandbox", "name": "cve-1"}, "status": {"phase": "Failed"}}
+        starting = {"metadata": {"namespace": "sandbox", "name": "run-2"}, "status": {"phase": "Pending"}}
+        run, _ = fake_cmd({"SphereCluster": "Running"}, pods={"items": [PODS["items"][0], run_pod, starting]})
+        r = self.check(run)
+        self.assertEqual((r["status"], r["detail"]), ("up", "All 1 pods ready"))
+
+    def looks(self, pod, *times, ready=PODS["items"][0]):
+        """The cluster's (status, detail) and the two-pod part's, for looks at `times` with `pod` beside a ready one."""
+        run, _ = fake_cmd({"SphereCluster": "Running"}, pods={"items": [ready, pod]})
+        part = {"id": "x", "name": "X", "pods": ["sphere/gateway-"]}
+        out = []
+        for at in times:
+            with patch.object(cluster, "_cmd", run), patch.object(cluster.time, "monotonic", lambda: 1000.0 + at):
+                got = [asyncio.run(f(s)) for f, s in ((cluster.cluster_check, {"id": "cluster", "name": "k3s"}),
+                                                      (cluster.pods_check, part))]
+            out.append([(r["status"], r["detail"]) for r in got])
+        return out
+
+    def test_a_pod_that_is_only_starting_is_not_degraded_until_it_stays_so(self):
+        pod = {"metadata": {"namespace": "sphere", "name": "gateway-1"},
+               "status": {"phase": "Running", "conditions": [{"type": "Ready", "status": "False"}]}}
+        first, later = self.looks(pod, 0, cluster.SETTLE + 1)
+        self.assertEqual(first, [("up", "1 of 2 pods ready, the rest starting"), ("up", "A pod is starting")])
+        self.assertEqual([s for s, _ in later], ["degraded", "degraded"])
+        self.assertIn("sphere/gateway-1", later[0][1])
+
+    def test_a_failing_pod_is_degraded_at_once(self):
+        for reason in ("CrashLoopBackOff", "ImagePullBackOff"):
+            cluster._cache.clear()
+            pod = {"metadata": {"namespace": "sphere", "name": "gateway-1"},
+                   "status": {"phase": "Pending", "containerStatuses": [{"state": {"waiting": {"reason": reason}}}]}}
+            self.assertEqual([s for s, _ in self.looks(pod, 0)[0]], ["degraded", "degraded"])
+
+    def test_a_part_with_no_ready_pod_is_down_even_while_it_starts(self):
+        pod = {"metadata": {"namespace": "sphere", "name": "gateway-1"}, "status": {"phase": "Pending"}}
+        other = {**PODS["items"][0], "metadata": {"namespace": "sphere", "name": "west-1"}}
+        self.assertEqual(self.looks(pod, 0, ready=other)[0][1], ("down", "No pod ready"))
+
+    def test_the_status_page_shows_the_starting_details(self):
+        from app import statuspage
+        for text in ("A pod is starting", "36 of 37 pods ready, the rest starting"):
+            self.assertEqual(statuspage._detail(text), text)
+
     def test_a_component_is_judged_by_its_own_pods(self):
         pods = {"items": [
             {"metadata": {"namespace": "sphere-data", "name": "valkey-1"},
