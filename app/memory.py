@@ -7,10 +7,12 @@ the database is down, spooled and replayed later. Searching everything ever said
 (full-text index) and falls back to the lines in RAM when it can't."""
 import json
 import re
+import threading
 import time
 from datetime import datetime
 from pathlib import Path
 
+from . import memory_search
 from .db import Unavailable, _add_agg, _usage_agg, clean, database
 
 # Words of a question that say nothing about which memory is meant.
@@ -28,6 +30,7 @@ class Memory:
             folder = folder.parent
         self.db = database(folder)
         self.lock = self.db.lock
+        self._vocabulary, self._vocabulary_lock = memory_search.Vocabulary(), threading.Lock()
         self._wait(WAIT_FOR_LOAD)
 
     def _wait(self, timeout):
@@ -101,40 +104,88 @@ class Memory:
         with self.lock:
             return list(reversed(list(self.mem["recent"])[-limit:]))
 
-    def search(self, query: str, limit=8):
-        """Keyword search over everything ever said, best matches first."""
-        words = list(dict.fromkeys(w.lower() for w in re.findall(r"\w{3,}", query)))[:8]
-        if not words:
-            return []
+    def _current_turn(self):
+        """(id of the first line of the turn she is in, the owner's words in it): the newest message of the
+        owner's with what follows it. It is in front of her, so no search should find it. (None, "") when
+        nothing was said yet."""
+        with self.lock:
+            recent = list(self.mem["recent"])[-40:]
+        n = next((k for k in range(len(recent) - 1, -1, -1) if recent[k][2] == "user"), None)
+        if n is None:
+            return None, ""
+        said = [recent[n][3]]
+        while n > 0 and recent[n - 1][2] == "user" and recent[n][1] - recent[n - 1][1] < 60:
+            n -= 1                                  # one message heard in two parts
+            said.insert(0, recent[n][3])
+        return recent[n][0], " ".join(said)
+
+    def _words(self, last):
+        """The table of every word said up to line `last` (app/memory_search.py), brought up to date from the index.
+        The question being asked must not be in it: a misspelt word in it would count as a word that was said."""
+        with self._vocabulary_lock:
+            vocabulary = self._vocabulary
+            newest = self.db.query("SELECT coalesce(max(id), 0) FROM messages WHERE id <= %s", (last,), timeout=3)[0][0]
+            if newest < vocabulary.upto:            # another store was loaded under it (tests, a restored copy)
+                vocabulary = self._vocabulary = memory_search.Vocabulary()
+            if newest > vocabulary.upto:
+                lines = f"role IN ('user','assistant') AND content <> '' AND id > {int(vocabulary.upto)} AND id <= {int(newest)}"
+                rows = self.db.query("SELECT word, ndoc FROM ts_stat(%s)", (f"SELECT fts FROM messages WHERE {lines}",), timeout=3)
+                count = self.db.query(f"SELECT count(*) FROM messages WHERE {lines}", timeout=3)[0][0]
+                for word, number in rows:
+                    vocabulary.add(word, number)
+                vocabulary.lines += count
+                vocabulary.upto = newest
+            return vocabulary
+
+    def search(self, query: str, limit=8, in_turn=False, upto=None, now=None, min_cover=memory_search.MIN_COVER):
+        """The old conversations a text is about, best first: {"id", "ts", "role", "content", "at", "reply": the
+        line that goes with it or None, "score", "cover"}. Nothing when it was never talked about.
+        in_turn: she is answering the owner, so their newest message is the question and is left out. upto: only lines
+        up to this id. How it ranks: app/memory_search.py."""
         limit = max(1, min(100, int(limit)))
+        current, asked = self._current_turn() if in_turn else (None, "")
+        before = current - 1 if current else 1 << 62
+        last = before if upto is None else min(before, upto)
         try:
             if self.db.up():
                 self.db.flush(1.0)      # lines just said are found too, as with SQLite
-            expression = " | ".join("'" + w.replace("'", "''") + "':*" for w in words)
+            question = memory_search.Question(query, self._words(before), now, asked)
+            columns = "id, extract(epoch FROM ts)::float8, role, content"
+            lines = "role IN ('user','assistant') AND content <> '' AND id <= %s"
+            if not question.terms:
+                if not question.span:
+                    return []
+                return memory_search.in_time(question, self.db.query(
+                    f"SELECT {columns} FROM messages WHERE {lines} AND ts >= to_timestamp(%s) AND ts < to_timestamp(%s) "
+                    "ORDER BY id LIMIT 2000", (last, *question.span), timeout=3), limit)
+            expression = question.expression()
+            if not expression:
+                return []
             rows = self.db.query(
-                "SELECT extract(epoch FROM ts)::float8, role, content FROM messages "
-                "WHERE fts @@ to_tsquery('simple', %s) AND role IN ('user','assistant') "
-                "ORDER BY ts_rank(fts, to_tsquery('simple', %s)) DESC, id DESC LIMIT %s",
-                (expression, expression, limit), timeout=3)
-            return [{"ts": ts, "role": role, "content": content} for ts, role, content in rows]
+                f"SELECT {columns} FROM messages WHERE fts @@ %s::tsquery AND {lines} "
+                "ORDER BY ts_rank(fts, %s::tsquery) DESC, id DESC LIMIT %s",
+                (expression, last, expression, memory_search.CANDIDATES), timeout=3)
+
+            def around(ids):
+                near = sorted({i + k for i in ids for k in range(-memory_search.NEAR_IDS, memory_search.NEAR_IDS + 1)})
+                return self.db.query(f"SELECT {columns} FROM messages WHERE {lines} AND id = ANY(%s)", (last, near), timeout=3)
+
+            return memory_search.rank(question, rows, around, limit, min_cover)
         except Unavailable:
             pass
         # The database is down: the lines held in RAM only.
         with self.lock:
-            seen = {}
-            for i, ts, role, content in self.mem["recent"]:
-                seen[i] = (ts, role, content)
-            for i, raw, ts, role, content in self.mem["rows"]:
-                if role in ("user", "assistant") and content:
-                    seen[i] = (ts, role, content)
-        scored = []
-        for i, (ts, role, content) in seen.items():
-            low = content.lower()
-            hits = sum(w in low for w in words)
-            if hits:
-                scored.append((hits, i, ts, role, content))
-        scored.sort(key=lambda r: (r[0], r[1]), reverse=True)
-        return [{"ts": ts, "role": role, "content": content} for _, _, ts, role, content in scored[:limit]]
+            held = {i: (i, ts, role, content) for i, ts, role, content in self.mem["recent"]}
+            held.update({i: (i, ts, role, content) for i, _, ts, role, content in self.mem["rows"]
+                         if role in ("user", "assistant") and content})
+        rows = sorted(r for r in held.values() if r[0] <= last)
+        vocabulary = memory_search.Vocabulary()
+        for row in rows:
+            vocabulary.add_line(row[3])
+        question = memory_search.Question(query, vocabulary, now, asked)
+        if not question.terms:
+            return memory_search.in_time(question, rows, limit) if question.span else []
+        return memory_search.rank(question, rows, lambda ids: rows, limit, min_cover)
 
     # ---- facts ------------------------------------------------------------
     def search_facts(self, query: str, limit=8):

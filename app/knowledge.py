@@ -190,7 +190,7 @@ async def search(ctx, query, semantic=False):
         lexical = await asyncio.to_thread(_lexical, ctx.data_dir, words)
     except Unavailable as e:
         lexical, notice = [], f" The document index is unavailable right now ({e}); conversation results only."
-    memory_hits = ctx.memory.search(query, limit=12) if ctx.memory else []
+    memory_hits = await asyncio.to_thread(ctx.memory.search, query, 12, in_turn=True) if ctx.memory else []
     for hit in memory_hits:
         lexical.append({"id": f"conversation:{hit['ts']}", "source": f"conversation at {hit['ts']}", "part": 0, "text": hit['content']})
     results = {r["id"]: dict(r, score=1/(60+i)) for i, r in enumerate(lexical)}

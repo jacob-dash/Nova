@@ -7,8 +7,8 @@ and facts were only saved when the model thought to call remember (two in three 
 
 related(): before she answers a message from the owner, the older conversation (already folded
 into the summary) is searched for the message's own words, and the few best lines are put in
-that turn's context note with their dates. One indexed query, no model call. Only the owner's
-lines and her own replies are searched, never tool results.
+that turn's context note with their dates. The same search as search_memory (app/memory_search.py),
+no model call. Only the owner's lines and her own replies are searched, never tool results.
 
 harvest(): when old conversation is folded into the summary, one more call of the chat model reads
 only what the owner said in that stretch and saves up to three lasting facts, the way remember
@@ -20,13 +20,10 @@ posts), because a fact is in front of her on every later turn.
 import re
 import time
 
-from .db import Unavailable
-
 MAX_LINES = 4          # lines of older conversation shown for one message
 MAX_CHARS = 900        # and their length together
 SNIPPET = 230
 MIN_MESSAGE = 12       # shorter messages ("yes", "send it") are not looked up
-QUERY_SECONDS = 1.5
 MAX_FACTS = 60         # harvest stops adding once she holds this many
 FACTS_PER_HARVEST = 3
 FACT_WORDS = 30
@@ -72,57 +69,31 @@ def _usable(role: str, content: str) -> bool:
     return not (role == "assistant" and content.lstrip().startswith("Not run"))
 
 
-def pick(rows, words, limit=MAX_LINES):
-    """From candidate rows (ts, role, content): those that hold at least two of the words (one, when
-    the message only has one worth looking up), most matched first, then newest."""
-    need = 2 if len(words) >= 2 else 1
-    scored = []
-    for ts, role, content in rows:
-        content = str(content or "")
-        if not _usable(role, content):
-            continue
-        low = content.lower()
-        hits = sum(1 for w in words if w in low)
-        if hits >= need:
-            scored.append((hits, ts, role, content))
-    scored.sort(key=lambda r: (r[0], r[1]), reverse=True)
-    out, seen = [], set()
-    for hits, ts, role, content in scored:
-        key = re.sub(r"\W+", "", content.lower())[:80]
-        if key in seen:      # the same thing said twice
-            continue
-        seen.add(key)
-        out.append((ts, role, content))
-        if len(out) >= limit:
-            break
-    return out
-
-
 def find(memory, text: str, limit=MAX_LINES) -> list:
-    """Lines of older conversation about the same things as text: (ts, role, content). Blocking."""
+    """Lines of older conversation about the same things as text: (ts, role, content), each conversation's line
+    followed by the one that goes with it (what she answered, or what the owner had said). Blocking."""
     text = str(text or "").split("[written in")[0].strip()   # without the Discord bridge's note on where it was said
     if len(text) < MIN_MESSAGE or text.startswith(("!", "[")):
         return []
     words = keywords(text)
     if not words or (len(words) == 1 and len(words[0]) < 6):
         return []
-    db = memory.db
-    if not db.up():
+    if not memory.db.up():
         return []
     with memory.lock:
         upto = int(memory.mem.get("upto") or 0)
     if upto <= 0:
         return []
-    expression = " | ".join("'" + w.replace("'", "''") + "':*" for w in words)
-    try:
-        rows = db.query(
-            "SELECT extract(epoch FROM ts)::float8, role, content FROM messages "
-            "WHERE fts @@ to_tsquery('simple', %s) AND role IN ('user','assistant') AND id <= %s "
-            "ORDER BY ts_rank(fts, to_tsquery('simple', %s)) DESC, id DESC LIMIT 60",
-            (expression, upto, expression), timeout=QUERY_SECONDS)
-    except Unavailable:
-        return []
-    return pick(rows, words, limit)
+    out, seen = [], set()
+    for hit in memory.search(text, limit, in_turn=True, upto=upto):
+        for line in (hit, hit["reply"]):
+            if not line or not _usable(line["role"], line["content"]):
+                continue
+            key = re.sub(r"\W+", "", line["content"].lower())[:80]
+            if key not in seen:      # the same thing said twice
+                seen.add(key)
+                out.append((line["ts"], line["role"], line["content"]))
+    return out[:limit]
 
 
 def note(found, words) -> str:

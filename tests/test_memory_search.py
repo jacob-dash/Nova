@@ -1,0 +1,228 @@
+"""Finding old conversations (app/memory_search.py, Memory.search). All conversations here are made up.
+
+Measured on real questions with evals/memory_search.py (private files); these tests hold what that showed."""
+import asyncio
+import json
+import tempfile
+import time
+import unittest
+from datetime import datetime
+from pathlib import Path
+
+from app import memory_search as ms
+from app import tools
+from app.memory import Memory
+
+NOW = datetime(2026, 12, 24, 18, 0).timestamp()
+DAY = 86400
+
+
+def at(text):
+    return datetime.fromisoformat(text).timestamp()
+
+
+# (when, role, what), one conversation per block
+TALK = [
+    ("2026-10-05 09:00", "user", "Which kettle should I buy, the copper one or the steel one?"),
+    ("2026-10-05 09:01", "assistant", "The steel one. It boils faster and costs 40 dollars less."),
+    ("2026-10-05 09:02", "user", "Fine, I ended up getting the steel one."),
+    ("2026-10-20 12:00", "user", "Find me a flight from Harbor Town to Lakeside on Friday."),
+    ("2026-10-20 12:01", "assistant", "Let me check."),
+    ("2026-10-20 12:02", "assistant", "The nonstop leaves Harbor Town at 5:15 PM for $310."),
+    ("2026-11-03 20:00", "user", "Can you order a new bell for my bicycle?"),
+    ("2026-11-03 20:05", "assistant", "The brass bell is on its way."),
+    ("2026-11-12 08:00", "user", "What were the top sellers in my shop?"),
+    ("2026-11-12 08:01", "assistant", "The top sellers were candles and mugs."),
+    ("2026-12-02 15:00", "user", "Самовар <- what does this mean"),
+    ("2026-12-02 15:01", "assistant", "It is a metal urn for boiling water for tea."),
+    ("2026-12-03 21:00", "user", "Which song goes na na na hey hey goodbye?"),
+    ("2026-12-03 21:01", "assistant", "That song is by Steam, from 1969."),
+    ("2026-12-10 10:00", "user", "The doorbell should ring in the attic."),
+    ("2026-12-10 10:01", "assistant", "Done, the microphone there is on too."),
+    ("2026-12-22 08:00", "user", "What are the top sellers in my shop now?"),
+    ("2026-12-22 08:01", "assistant", "The top sellers are scarves."),
+]
+FILLER = [("2026-11-%02d %02d:00" % (1 + n % 28, 10 + n % 9), "user" if n % 2 else "assistant",
+           f"Send the job number {n} to the coding thread and tell me how the project goes.") for n in range(120)]
+
+
+class WordsTest(unittest.TestCase):
+    def test_a_word_meets_its_other_forms(self):
+        for a, b in (("kettles", "kettle"), ("painted", "paint"), ("stories", "story"), ("stopped", "stopping"),
+                     ("bought", "buying"), ("prices", "price")):
+            self.assertEqual(ms.stem(a), ms.stem(b), (a, b))
+        self.assertEqual(ms.fold("Самовар ÉTÉ"), "самовар ete")
+
+    def test_letters_apart(self):
+        self.assertEqual(ms.distance("ketlte", "kettle", 2), 1)       # two letters swapped
+        self.assertEqual(ms.distance("candel", "candle", 2), 1)
+        self.assertGreater(ms.distance("kettle", "candle", 1), 1)
+
+    def test_a_misspelt_word_is_looked_for_as_the_usual_one(self):
+        words = ms.Vocabulary()
+        words.add("samarkand", 9)
+        words.add("samaritan", 4)
+        self.assertEqual(list(words.forms("samarkadn")), ["samarkand"])
+        words.add("samarkadn", 1)          # misspelt the same way once before
+        self.assertIn("samarkand", words.forms("samarkadn"))
+        self.assertEqual(words.forms("violin"), {})
+
+    def test_time_words(self):
+        def span(text):
+            rest, found, order = ms.when(text, NOW)
+            return rest.split(), found and tuple(datetime.fromtimestamp(t).strftime("%m-%d") for t in found), order
+        self.assertEqual(span("song December 3"), (["song"], ("12-03", "12-04"), None))
+        self.assertEqual(span("top sellers in November"), (["top", "sellers"], ("11-01", "12-01"), None))
+        self.assertEqual(span("kettle last week"), (["kettle"], ("12-14", "12-21"), None))
+        self.assertEqual(span("kettle yesterday")[1], ("12-23", "12-24"))
+        self.assertEqual(span("the first time we spoke of tea")[2], "first")
+        self.assertEqual(span("you may march on"), (["you", "may", "march", "on"], None, None))
+        self.assertEqual(span("February 31")[1], None)                # no such day: no error
+        ms.when("999999999 months ago", NOW)                          # nor here
+        year = datetime.fromtimestamp(ms.when("january", datetime(2027, 2, 1).timestamp())[1][0]).year
+        self.assertEqual(year, 2027)
+        self.assertEqual(datetime.fromtimestamp(ms.when("in december", datetime(2027, 2, 1).timestamp())[1][0]).year, 2026)
+
+    def test_an_excerpt_shows_the_part_that_matched(self):
+        text = "a " * 600 + "the kettle" + " b" * 600
+        self.assertIn("kettle", ms.excerpt(text, text.index("kettle"), 200))
+        self.assertEqual(ms.excerpt("short", 3), "short")
+
+
+class Asked(unittest.TestCase):
+    """The same questions with PostgreSQL and, in DownTest, from RAM only."""
+    down = False
+
+    @classmethod
+    def setUpClass(cls):
+        cls.temp = tempfile.TemporaryDirectory()
+        cls.memory = m = Memory(Path(cls.temp.name))
+        end = time.monotonic() + 10
+        while not (m.db.ready and m.db.up()):
+            if time.monotonic() > end:
+                raise unittest.SkipTest("PostgreSQL is not reachable")
+            time.sleep(0.02)
+        for ts, role, content in sorted(TALK + FILLER, key=lambda r: r[0]):
+            cls.say(role, content, at(ts))
+        assert m.db.flush()
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.memory.db.state = "up"
+        cls.memory.close()
+        cls.temp.cleanup()
+
+    @classmethod
+    def say(cls, role, content, ts):
+        m = cls.memory
+        with m.lock:
+            ident = m.db.next_id("max_msg")
+            m.mem["rows"].append((ident, json.dumps({"role": role, "content": content}), ts, role, content))
+            if role != "tool":
+                m.mem["recent"].append((ident, ts, role, content))
+            m.db.submit("msg", ident, ts, role, content, "{}")
+        return ident
+
+    def find(self, query, limit=8):
+        """What the search gives when the owner has just asked it."""
+        self.say("user", query, NOW)
+        self.memory.db.flush()
+        self.memory.db.state = "down" if self.down else "up"
+        try:
+            return self.memory.search(query, limit, in_turn=True, now=NOW)
+        finally:
+            self.memory.db.state = "up"
+            self.unsay(self.memory.mem["max_msg"])
+
+    @classmethod
+    def unsay(cls, ident):
+        """Take the question back, so that the next one does not find it."""
+        m = cls.memory
+        with m.lock:
+            for name in ("rows", "recent"):
+                kept = [r for r in m.mem[name] if r[0] != ident]
+                m.mem[name].clear()
+                m.mem[name].extend(kept)
+        m.db.flush()
+        with m.db.connection() as conn:
+            conn.execute("DELETE FROM messages WHERE id = %s", (ident,))
+
+    def first(self, query):
+        hits = self.find(query)
+        self.assertTrue(hits, query)
+        return hits[0]["content"] + " / " + ((hits[0]["reply"] or {}).get("content") or "")
+
+    def test_the_right_conversation_comes_first(self):
+        self.assertIn("$310", self.first("what was that flight out of Harbor Town?"))
+        self.assertIn("steel", self.first("kettle bought"))
+        self.assertIn("attic", self.first("mic microphone ring doorbell"))
+
+    def test_misspelt(self):
+        self.assertIn("$310", self.first("flgiht to Laekside"))
+
+    def test_other_alphabets_in_any_case(self):
+        self.assertIn("urn", self.first("самовар"))
+
+    def test_the_time_named_decides_between_two_talks(self):
+        self.assertIn("candles", self.first("top sellers November"))
+        self.assertIn("scarves", self.first("top sellers this week"))
+        self.assertIn("candles", self.first("the first time I asked for top sellers"))
+
+    def test_only_a_time(self):
+        said = " ".join(h["content"] for h in self.find("what did we talk about on December 3"))
+        self.assertIn("goodbye", said)
+
+    def test_nothing_when_it_was_never_talked_about(self):
+        for query in ("violin lessons", "tax return", "cabin booked in Oslo", "zeppelin", "and the", ""):
+            self.assertEqual(self.find(query), [], query)
+
+    def test_the_question_itself_is_not_a_result(self):
+        self.assertEqual(self.find("Where is Zanzibar?"), [])
+        self.assertIn("scarves", self.memory.search("top sellers scarves")[0]["content"])   # outside a turn the last line counts
+
+    def test_a_slash_gives_another_name(self):
+        self.assertEqual(self.find("bike tandem bell"), [])
+        self.assertIn("on its way", self.first("bike/tandem/bicycle bell"))
+
+    def test_one_result_per_conversation(self):
+        days = [int(h["ts"] // DAY) for h in self.find("Harbor Town flight")]
+        self.assertEqual(len(days), len(set(days)))
+
+    def test_a_long_pasted_message_is_quick(self):
+        text = " ".join(f"word{n} thing{n}" for n in range(20000))
+        started = time.perf_counter()
+        self.find(text)
+        self.assertLess(time.perf_counter() - started, 3)
+
+    def test_odd_text_does_not_break_the_query(self):
+        for query in ("it's \\ 'quoted' & | ! <-> :*", "a" * 5000, "%s %d kettle", "\x00", "/// | |", "日本語"):
+            self.find(query)
+
+
+class DownTest(Asked):
+    down = True
+
+
+class ToolTest(unittest.TestCase):
+    say, unsay = Asked.say, Asked.unsay
+
+    @classmethod
+    def setUpClass(cls):
+        Asked.setUpClass()
+        cls.memory = Asked.memory
+
+    @classmethod
+    def tearDownClass(cls):
+        Asked.tearDownClass()
+
+    def test_the_tool_shows_the_line_and_its_answer(self):
+        self.addCleanup(self.unsay, self.say("user", "what was the flight from Harbor Town again?", NOW))
+        text = asyncio.run(tools.run_tool("search_memory", {"query": "flight Harbor Town"}, self.memory, {}))
+        self.assertIn("] user: Find me a flight", text)
+        self.assertIn("\n  assistant: The nonstop leaves", text)
+        self.assertNotIn("again?", text)
+        self.assertIn("Nothing found", asyncio.run(tools.run_tool("search_memory", {"query": "zeppelin"}, self.memory, {})))
+
+
+if __name__ == "__main__":
+    unittest.main()

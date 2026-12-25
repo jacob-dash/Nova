@@ -16,6 +16,8 @@ tasks, other services) are in the owner's private notes (SPHERE.md), not here.
 - Do not run `tests/test_hytale_nova.py` (it reaches the live game proxy) or `tests/run_all.py`
   without a filter (it includes that module).
 - `.githooks/pre-push` runs a fast safe subset; `SPHERE_CHECKS=off` skips it.
+- Memory search (`app/memory_search.py`): measure a change with `python -m evals.memory_search <folder>` on the private
+  question set (where it is: the owner's notes). The questions and conversations never go into the repo; tests use made-up ones.
 - Write new tests in their own module where you can; do not need the live services or network.
 
 ## Tools

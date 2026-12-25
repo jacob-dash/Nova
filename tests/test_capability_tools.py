@@ -41,6 +41,8 @@ class KnowledgeTests(unittest.IsolatedAsyncioTestCase):
             ctx.memory = Memory(Path(folder) / 'memory.db')
             try:
                 ctx.memory.add_message({'role': 'user', 'content': 'I prefer decaf coffee.'})
+                ctx.memory.add_message({'role': 'assistant', 'content': 'Noted.'})
+                ctx.memory.add_message({'role': 'user', 'content': 'What did I say about decaf?'})
                 found = await knowledge.search(ctx, 'decaf')
                 self.assertIn('decaf', found['results'][0]['excerpt'])
                 await knowledge_manage({'action': 'remove', 'path': str(path)}, ctx)
