@@ -222,6 +222,9 @@ class EvaluationTests(unittest.TestCase):
 
 class AccessibilityTests(unittest.TestCase):
     def test_stale_controls_and_passwords_cannot_be_operated(self):
+        folder = str(Path(__file__).resolve().parent.parent / "plugins")
+        if folder not in sys.path:
+            sys.path.append(folder)   # the plugins' shared _name.py helpers, as app/toolkit.py does when it loads them
         from plugins import accessibility as access
         import pywinauto
         import pythoncom
