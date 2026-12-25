@@ -48,6 +48,13 @@ from .sphere_kit import build_info, health, write_atomic, write_json
 
 ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_AVATAR = "model/hiyori/Hiyori.model3.json"
+AVATAR_LOOKS = {     # what she is told about her own body, for the models that differ from her persona
+    "model/nova-fox/NovaFox.model3.json":
+        " Your avatar is a golden-blonde fox girl with tousled hair, a crescent hairpin, and a cream-tipped tail.",
+    "model/nova-neko/NovaNeko.model3.json":
+        " Your avatar is a girl with long orange-blonde hair, animal ears, orange eyes and a small fang, in a white blouse"
+        " with a dark collar and black ribbon, a maroon skirt, and a pink scrunchie on one wrist.",
+}
 CFG = json.loads((ROOT / "config.json").read_text(encoding="utf-8-sig"))
 if not CFG.get("avatar_model"):
     CFG["avatar_model"] = DEFAULT_AVATAR
@@ -130,8 +137,7 @@ def system_prompt(spoken=""):
     stable = "\n\n".join([
         f"You are {CFG['name']}, an AI companion who lives on the user's Windows PC. "
         + CFG["persona"]
-        + (" Your avatar is a golden-blonde fox girl with tousled hair, a crescent hairpin, and a cream-tipped tail."
-           if CFG["avatar_model"] == "model/nova-fox/NovaFox.model3.json" else ""),
+        + AVATAR_LOOKS.get(CFG["avatar_model"], ""),
         "## How to talk\n"
         "Your replies are spoken aloud. Keep them short and conversational, usually "
         "one to three sentences. Plain text only: no markdown, no lists, no emoji, no "

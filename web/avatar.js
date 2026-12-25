@@ -43,9 +43,9 @@ const Avatar = (() => {
   // her gaze from the mouse when present. x/y are fractions of the stage and
   // zoom is a fraction of her size, so she can lean in, slide and hop.
   // CloseL/CloseR, Smile, Cheek and Mouth drive the face from 0 to 1.
-  // Ears and TailCurl add to the fox rig's underlying motion.
+  // Ears and TailCurl add to the fox rig's underlying motion; Heart shows the speech bubble of a rig that has one.
   const KEYS = ['AngleX', 'AngleY', 'AngleZ', 'BodyX', 'BodyY', 'BodyZ', 'Arms', 'ArmL', 'ArmR', 'EyeX', 'EyeY',
-    'x', 'y', 'zoom', 'CloseL', 'CloseR', 'Smile', 'Cheek', 'Mouth', 'Ears', 'TailCurl'];
+    'x', 'y', 'zoom', 'CloseL', 'CloseR', 'Smile', 'Cheek', 'Mouth', 'Ears', 'TailCurl', 'Heart'];
   const MOOD = {            // how each emotion carries the head and body
     neutral: {}, happy: { AngleY: 4, Ears: 0.35, TailCurl: 0.4 }, smug: { AngleZ: 8, AngleY: 5, BodyZ: 3, TailCurl: 0.5 },
     angry: { AngleY: -6, BodyY: 5, zoom: 0.03, Ears: -0.65 }, sad: { AngleY: -12, AngleZ: -4, BodyY: -4, EyeY: -0.5, EyeX: 0, Ears: -0.75, TailCurl: -0.45 },
@@ -98,7 +98,7 @@ const Avatar = (() => {
     lean:   () => impulse(1.5, (p) => ({ zoom: 0.1 * arc(p), BodyY: 8 * arc(p), AngleZ: 6 * arc(p) })),
     flinch: () => impulse(0.5, (p) => ({ zoom: -0.05 * arc(p), y: -0.025 * arc(p), AngleY: 8 * arc(p) })),
     droop:  () => impulse(1.6, (p) => ({ AngleY: -10 * arc(p), y: 0.015 * arc(p) })),
-    wink:   () => impulse(0.9, (p) => ({ CloseL: hold(p), Smile: 0.7 * hold(p), Cheek: 0.6 * hold(p), AngleZ: 7 * arc(p), AngleX: 4 * arc(p) })),
+    wink:   () => impulse(rig.wink ? 1.5 : 0.9, (p) => ({ [rig.wink === 'R' ? 'CloseR' : 'CloseL']: hold(p), Heart: hold(p), Smile: 0.7 * hold(p), Cheek: 0.6 * hold(p), AngleZ: 7 * arc(p), AngleX: 4 * arc(p) })),
     dance:  () => impulse(4.2, (p) => {                    // sways side to side, hopping on the beat
       const on = hold(p, 0.12, 0.15), sway = Math.sin(p * Math.PI * 8) * on;
       return {
@@ -171,7 +171,16 @@ const Avatar = (() => {
   let preview = null;       // set by the ?emotion / ?activity / ?gesture preview links
   let doing = 'idle';       // the activity she was in last frame
   let idleGroup = null;     // the rig's idle motions, set aside while she rests
-  let foxRig = false;
+  let foxRig = false;       // has a tail, which needs room beside her
+  let hasEars = false, hasHeart = false;
+  // What a model says about itself under "Nova" in its .model3.json, all optional:
+  //   frame  [left, top, right, bottom], the part of its canvas (0..1) that fills the stage, standing on the
+  //          stage's bottom edge: for a rig drawn from the waist up. Without it she is framed as a full body.
+  //   wink   'R' for a rig whose own wink is with her right eye
+  //   swing  true: her gestures and poses move her hair too (see swingWithPose)
+  let rig = {};
+  const SWING = { ParamAngleX: 'AngleX', ParamAngleY: 'AngleY', ParamAngleZ: 'AngleZ', ParamBodyAngleX: 'BodyX', ParamBodyAngleZ: 'BodyZ' };
+  let carried = null;       // the pose of the last frame, for swingWithPose
   let pixi = null, drawing = true;   // drawing: false while she is out of sight (see setVisible)
   let fitter = null, healing = null; // what watches the stage's size; the timer of a rebuild that is due
   let hiddenAt = 0;                  // when she last went out of sight (see setVisible)
@@ -335,6 +344,19 @@ const Avatar = (() => {
     }
   }
 
+  // The library works out hair and cloth before update() lays the pose and gestures on, so a nod or a
+  // dance left them hanging still. Here they are worked out with the last frame's pose in place.
+  function swingWithPose(physics) {
+    const evaluate = physics.evaluate.bind(physics);
+    physics.evaluate = (core, seconds) => {
+      if (!carried) return evaluate(core, seconds);
+      const ids = Object.keys(SWING), kept = ids.map((id) => core.getParameterValueById(id));
+      for (const id of ids) core.addParameterValueById(id, carried[SWING[id]]);
+      evaluate(core, seconds);
+      ids.forEach((id, i) => core.setParameterValueById(id, kept[i]));
+    };
+  }
+
   function update() {
     const core = model.internalModel.coreModel;
     const now = performance.now();
@@ -388,6 +410,7 @@ const Avatar = (() => {
     out.AngleZ += (10 * pet.sway + 1.5 * Math.sin(t * 7)) * pet.level;
     out.BodyZ += 3 * pet.sway * pet.level;
 
+    carried = out;
     core.addParameterValueById('ParamAngleX', out.AngleX);
     core.addParameterValueById('ParamAngleY', out.AngleY);
     core.addParameterValueById('ParamAngleZ', out.AngleZ);
@@ -408,10 +431,13 @@ const Avatar = (() => {
       core.setParameterValueById('ParamMouthForm', face.ParamMouthForm + (1 - face.ParamMouthForm) * smile);
     }
     if (cheek > 0.01) core.setParameterValueById('ParamCheek', Math.max(face.ParamCheek, cheek));
-    if (foxRig) {
+    if (hasEars) {
       const ears = out.Ears - 0.5 * pet.level;
       core.addParameterValueById('ParamEarL', ears - 0.26 * unit(face.winkL + out.CloseL));
       core.addParameterValueById('ParamEarR', ears - 0.26 * unit(face.winkR + out.CloseR));
+    }
+    if (hasHeart) core.setParameterValueById('ParamHeart', unit(out.Heart));
+    if (foxRig) {
       core.addParameterValueById('ParamTailCurl', out.TailCurl + 0.4 * pet.level);
       core.addParameterValueById('ParamTailSway', 0.55 * pet.level * Math.sin(t * 6));
     }
@@ -426,7 +452,7 @@ const Avatar = (() => {
     const scale = base.scale * (1 + out.zoom);
     model.scale.set(scale);
     model.x = (stage.clientWidth - base.width * scale) / 2 + base.x + out.x * stage.clientWidth;
-    model.y = base.y + out.y * stage.clientHeight - out.zoom * base.height * base.scale * 0.22;
+    model.y = base.y + out.y * stage.clientHeight - out.zoom * base.height * base.scale * (rig.frame ? 0.36 : 0.22);
   }
 
   const RETRY_MS = [2000, 5000, 10000, 30000];   // waits between attempts; the last one repeats
@@ -779,10 +805,22 @@ const Avatar = (() => {
       built = want;
       shrinkTextures(want.texture);
       const parameters = model.internalModel.coreModel.getModel().parameters.ids;
-      foxRig = ['ParamEarL', 'ParamEarR', 'ParamTailCurl', 'ParamTailSway'].every((id) => parameters.includes(id));
+      const has = (...ids) => ids.every((id) => parameters.includes(id));
+      hasEars = has('ParamEarL', 'ParamEarR');
+      hasHeart = has('ParamHeart');
+      foxRig = hasEars && has('ParamTailCurl', 'ParamTailSway');
+      rig = model.internalModel.settings.json?.Nova || {};
+      carried = null;
+      if (rig.swing && model.internalModel.physics) swingWithPose(model.internalModel.physics);
       pixi.stage.addChild(model);
       const { width, height } = model;      // natural size before scaling
       const fit = () => {
+        if (rig.frame) {
+          const [left, top, right, bottom] = rig.frame;
+          const scale = Math.min(stage.clientHeight / ((bottom - top) * height), stage.clientWidth / ((right - left) * width));
+          base = { scale, width, height, x: (0.5 - (left + right) / 2) * width * scale, y: stage.clientHeight - bottom * height * scale };
+          return;
+        }
         // Frame her from the waist up, shrinking to fit a narrow window.
         const byHeight = stage.clientHeight * 1.9 / height;
         const byWidth = stage.clientWidth * (foxRig ? 1.17 : 1.3) / width;
