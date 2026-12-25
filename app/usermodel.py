@@ -17,6 +17,7 @@ she already makes for the summary.
 import re
 import time
 
+from . import documents
 from .db import DocStore
 
 MAX_WORDS = 180
@@ -99,7 +100,8 @@ def said(rows, name) -> str:
     for message in rows:
         if message.get("role") in ("user", "assistant") and message.get("content"):
             who = "User" if message["role"] == "user" else name
-            lines.append(f"{who}: {str(message['content'])[:600]}")
+            words = documents.own_words(message["content"]) if message["role"] == "user" else str(message["content"])
+            lines.append(f"{who}: {words[:600]}")
     return "\n".join(lines)
 
 

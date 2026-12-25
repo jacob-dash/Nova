@@ -259,6 +259,12 @@ button svg {
   position: absolute; top: -6px; right: -6px; width: 19px; height: 19px; padding: 0; line-height: 1;
   font-size: 13px; background: #111; color: var(--ink); display: grid; place-items: center;
 }
+.attachment.file {
+  height: 56px; max-width: 190px; display: grid; align-content: center; padding: 0 12px; border-radius: 9px;
+  border: 1.5px solid var(--glass-line); background: var(--surface); font-size: 13px;
+}
+.attachment.file b { font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.attachment.file span { color: var(--ink-soft); font-size: 12px; }
 .shown { border-left: 4px solid var(--accent); }
 .shown .thumbs { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 6px; }
 .shown img { height: 64px; max-width: 130px; cursor: zoom-in; }

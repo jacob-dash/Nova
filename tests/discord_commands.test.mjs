@@ -210,7 +210,7 @@ test('shared-channel restriction runs before lookup and replies suppress mention
 
 test('current-message attachments reach metadata command in both routing paths', async () => {
   const received = [];
-  const runtime = vm.createContext({ commandIn, command: (...args) => received.push(args) });
+  const runtime = vm.createContext({ commandIn, isDocument: () => false, command: (...args) => received.push(args) });
   const start = source.indexOf('  function wroteElsewhere(');
   const end = source.indexOf('  /** The owner sent pictures', start);
   vm.runInContext(source.slice(start, end) + '\nglobalThis.routes = { wrote, wroteElsewhere };', runtime);
@@ -218,8 +218,24 @@ test('current-message attachments reach metadata command in both routing paths',
   runtime.routes.wrote({}, '!metadata', 'bot', images);
   runtime.routes.wroteElsewhere({}, '!exif', 'user', { shared: images });
   assert.equal(received[0][0].name, 'metadata');
-  assert.equal(received[0][4], images);
-  assert.equal(received[1][4], images);
+  assert.deepEqual([...received[0][4]], images);
+  assert.deepEqual([...received[1][4]], images);
+});
+
+test('documents past what Nova takes at once are left out, not the whole message', async () => {
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'nova-documents-'));
+  const runtime = vm.createContext({ WORK: directory, fs, path, Buffer, URL, AbortSignal, fetch: async (url) => new Response(Buffer.alloc(String(url).includes('big') ? 6 << 20 : 20, 65)) });
+  const start = source.indexOf('const SHARED_DIR =');
+  vm.runInContext(source.slice(start, source.indexOf('// ---- reminders.', start)) + '\nglobalThis.all = fetchAllShared;', runtime);
+  const at = (name, size) => ({ url: `https://cdn.discordapp.com/${name}`, name, size });
+  try {
+    const four = await runtime.all(['a.txt', 'b.txt', 'c.txt', 'd.txt'].map((name) => at(name, 20)));
+    assert.deepEqual([...four.names], ['a.txt', 'b.txt', 'c.txt']);
+    assert.match(four.problems[0], /^file 4: I read 3 files at a time/);
+    const heavy = await runtime.all([at('big1.pdf', 6 << 20), at('big2.pdf', 6 << 20)]);
+    assert.deepEqual([...heavy.names], ['big1.pdf']);
+    assert.match(heavy.problems[0], /^file 2: together they are too large/);
+  } finally { fs.rmSync(directory, { recursive: true }); }
 });
 
 test('attachment metadata uses original bytes, reports errors, and removes temporary files', async () => {
@@ -314,4 +330,16 @@ test('reverse image attachment is submitted only with an explicit DM command', a
   assert.equal(uploaded.length, 1);
   assert.equal(uploaded[0][0], image);
   assert.equal(sent[2].allowedMentions.parse.length, 0);
+});
+
+test('PDF, DOCX, log and text attachments are taken beside pictures, anything else is left', () => {
+  const from = source.indexOf('const SHARED_NAME ='), to = source.indexOf('/** What a file really is, by its first bytes');
+  const box = vm.createContext({ URL, path });
+  vm.runInContext(source.slice(from, to) + '\nglobalThis.out = { sharedIn, isDocument, mostBytes, DOCUMENT_BYTES };', box);
+  const { sharedIn, isDocument, mostBytes, DOCUMENT_BYTES } = box.out;
+  const names = ['a.PNG', 'report.pdf', 'b.docx', 'app.log', 'app.log.2', 'message.txt', 'readme.md', 'x.zip', 'y.exe', 'old.doc'];
+  const shared = sharedIn({ attachments: new Map(names.map((name, i) => [i, { url: `https://cdn.discordapp.com/attachments/1/2/${name}?ex=1`, name, size: 5 }])) });
+  assert.deepEqual([...shared].map((s) => [s.name, isDocument(s)]).flat(), ['a.PNG', false, 'report.pdf', true, 'b.docx', true,
+    'app.log', true, 'app.log.2', true, 'message.txt', true, 'readme.md', true]);
+  assert.equal(mostBytes(shared[1]), DOCUMENT_BYTES);
 });

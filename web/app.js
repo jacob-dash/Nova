@@ -1100,6 +1100,7 @@ function onEvent(ev) {
       addNote(`Task ${ev.task_id}: ${ev.title} (${ev.state}). Ask Nova for the results.`, 'notice', 60000);
       break;
     case 'images': showShared(ev.images, ev.screens); break;
+    case 'files': addNote(`She is reading ${ev.names.join(', ')}.`, 'notice', 8000); break;
     case 'screenshots': showScreenshots(ev.shots || [], ev.folder || ''); break;
     case 'unprompted':               // she is about to speak up by herself: a reminder came due
       stir();
@@ -1239,8 +1240,13 @@ async function showLookup(url, what) {
 
 function sendUser(text, screen = false, delivery = null) {
   text = text.trim();
-  const images = screen ? [] : attached.map((a) => ({ data: a.data }));
-  if ((!text && !images.length && !screen) || !ws || ws.readyState !== WebSocket.OPEN) return;
+  const images = screen ? [] : attached.filter((a) => !a.name).map((a) => ({ data: a.data }));
+  const files = screen ? [] : attached.filter((a) => a.name).map((a) => ({ name: a.name, data: a.data }));
+  if ((!text && !images.length && !files.length && !screen) || !ws || ws.readyState !== WebSocket.OPEN) return;
+  if ([...images, ...files].reduce((sum, a) => sum + a.data.length, 0) > 15.5e6) {   // the server takes 16 MB in one message
+    addNote('That is too much for one message. Send the pictures and the files separately.');
+    return;
+  }
   stir();
   stopSpeaking();
   ensureAudio();
@@ -1254,7 +1260,12 @@ function sendUser(text, screen = false, delivery = null) {
   if (busy) staleDone++;
   const msg = { type: 'user', text, delivery };
   if (screen) msg.screen = true;
-  else if (images.length) { msg.images = images; attached = []; renderAttachments(); }
+  else if (images.length || files.length) {
+    if (images.length) msg.images = images;
+    if (files.length) msg.files = files;
+    attached = [];
+    renderAttachments();
+  }
   ws.send(JSON.stringify(msg));
   voiceAsks.push(!!window.NovaVoiceAsk?.asks(text));
   setEmotion('thinking');
@@ -1267,8 +1278,22 @@ function sendUser(text, screen = false, delivery = null) {
 // files with the picture button. They wait in a tray above the text box and go
 // with your next message. Each is shrunk here first so little is uploaded; the
 // server shrinks again to the size she is actually sent.
-let attached = [];                 // [{ data: 'data:image/jpeg;base64,…' }]
-let maxImages = 6, maxEdge = 1568;
+// Files to read (PDF, DOCX, LOG, TXT, MD) wait in the same tray and go as they are; the
+// server reads them (app/documents.py).
+let attached = [];                 // [{ data: 'data:image/jpeg;base64,…' }], a file with { name, size } as well
+let maxImages = 6, maxEdge = 1568, maxFiles = 3, maxFileBytes = 10 * 1024 * 1024;
+const READABLE = /\.(pdf|docx|log(\.\d{1,3})?|txt|md|markdown)$/i;
+const WHAT_SHE_TAKES = 'pictures and PDF, DOCX, LOG, TXT or MD files';
+const takes = (f) => f.type.startsWith('image/') || READABLE.test(f.name || '');
+
+function fileData(file) {
+  return new Promise((ok, no) => {
+    const reader = new FileReader();
+    reader.onload = () => ok(String(reader.result));
+    reader.onerror = () => no(reader.error);
+    reader.readAsDataURL(file);
+  });
+}
 
 async function shrink(file) {
   const bitmap = await createImageBitmap(file);
@@ -1285,12 +1310,25 @@ async function shrink(file) {
 }
 
 async function attach(files) {
-  const pictures = [...files].filter((f) => f.type.startsWith('image/'));
-  if (!pictures.length) return false;
+  const wanted = [...files].filter(takes);
+  if (!wanted.length) return false;
+  if (wanted.length < files.length) addNote(`She can only take ${WHAT_SHE_TAKES}.`);
   stir();
-  for (const file of pictures) {
-    if (attached.length >= maxImages) { addNote(`She can take ${maxImages} pictures at a time.`); break; }
-    try { attached.push({ data: await shrink(file) }); }
+  for (const file of wanted) {
+    if (!file.type.startsWith('image/')) {
+      const held = attached.filter((a) => a.name);
+      if (held.length >= maxFiles) { addNote(`She can read ${maxFiles} files at a time.`); continue; }
+      if (held.reduce((sum, a) => sum + a.size, file.size) > maxFileBytes) {
+        addNote(`${file.name} is too large: she can take ${Math.round(maxFileBytes / 1048576)} MB at a time.`);
+        continue;
+      }
+      if (!file.size) { addNote(`${file.name} is empty.`); continue; }
+      try { const data = await fileData(file); attached.push({ data, name: file.name, size: file.size }); }
+      catch { addNote(`Couldn't read ${file.name}.`); }
+      continue;
+    }
+    if (attached.filter((a) => !a.name).length >= maxImages) { addNote(`She can take ${maxImages} pictures at a time.`); continue; }
+    try { const data = await shrink(file); attached.push({ data }); }
     catch { addNote(`Couldn't read ${file.name || 'that picture'}.`); }
   }
   renderAttachments();
@@ -1302,12 +1340,17 @@ function renderAttachments() {
   const tray = $('attachments');
   tray.replaceChildren(...attached.map((a) => {
     const el = document.createElement('div');
-    el.className = 'attachment';
-    const img = Object.assign(document.createElement('img'), { src: a.data, alt: 'Picture to show her' });
+    el.className = a.name ? 'attachment file' : 'attachment';
+    let shown;
+    if (a.name) {
+      shown = document.createDocumentFragment();
+      shown.append(Object.assign(document.createElement('b'), { textContent: a.name, title: a.name }),
+        Object.assign(document.createElement('span'), { textContent: a.size < 1048576 ? `${Math.max(1, Math.round(a.size / 1024))} KB` : `${(a.size / 1048576).toFixed(1)} MB` }));
+    } else shown = Object.assign(document.createElement('img'), { src: a.data, alt: 'Picture to show her' });
     const remove = Object.assign(document.createElement('button'), { type: 'button', textContent: '×', title: 'Remove' });
-    remove.setAttribute('aria-label', 'Remove picture');
+    remove.setAttribute('aria-label', a.name ? `Remove ${a.name}` : 'Remove picture');
     remove.onclick = () => { attached = attached.filter((x) => x !== a); renderAttachments(); };
-    el.append(img, remove);
+    el.append(shown, remove);
     return el;
   }));
   tray.hidden = !attached.length;
@@ -1363,6 +1406,8 @@ function showScreenshots(shots, folder) {
 }
 
 function setUpImages() {
+  maxFiles = status.max_files || maxFiles;
+  maxFileBytes = status.max_file_bytes || maxFileBytes;
   maxImages = status.max_images || maxImages;
   maxEdge = status.image_max_edge || maxEdge;
   $('btn-image').addEventListener('click', () => $('file-image').click());
@@ -1374,9 +1419,9 @@ function setUpImages() {
   });
   document.addEventListener('paste', (e) => {
     const files = [...(e.clipboardData?.files || [])];
-    if (files.some((f) => f.type.startsWith('image/'))) { e.preventDefault(); attach(files); }
+    if (files.some(takes)) { e.preventDefault(); attach(files); }
   });
-  // Dragging a picture over the window, from Explorer or another app.
+  // Dragging a picture or file over the window, from Explorer or another app.
   let depth = 0;
   const carriesFiles = (e) => [...(e.dataTransfer?.types || [])].includes('Files');
   const hint = (on) => { $('drop-hint').hidden = !on; };
@@ -1387,7 +1432,7 @@ function setUpImages() {
     if (!carriesFiles(e)) return;
     e.preventDefault();
     depth = 0; hint(false);
-    if (!(await attach(e.dataTransfer.files))) addNote('She can only look at pictures.');
+    if (!(await attach(e.dataTransfer.files))) addNote(`She can only take ${WHAT_SHE_TAKES}.`);
   });
 }
 

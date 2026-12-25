@@ -144,6 +144,7 @@
   "local_voice_languages": [],
   "image_hourly_limit": 30,
   "email_model": "claude-haiku-5-5",
+  "file_model": "claude-haiku-5-5",
   "job_watch_minutes": 30,
   "agent_watch": true,
   "agent_watch_seconds": 30,

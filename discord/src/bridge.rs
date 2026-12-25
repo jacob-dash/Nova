@@ -4,7 +4,7 @@
 // and gone again afterwards), which is told what the owner writes meanwhile.
 use crate::discord::{run_gateway, Account, Event, Fatal};
 use crate::dropthread;
-use crate::nova::{Notice, Nova, Reply};
+use crate::nova::{Given, Notice, Nova, Reply};
 use crate::polls::{self, Poll};
 use crate::text::{self, pieces, u16len, MESSAGE_ROOM};
 use crate::{fail, Cfg};
@@ -237,7 +237,9 @@ fn id_text(v: &Value) -> String {
 }
 
 static SHARED_NAME: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)\.(png|jpe?g|webp|gif)$").unwrap());
-static SHARED_FILE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^shared-[\w-]+\.(png|jpg|gif|webp)$").unwrap());
+/// Files Nova reads for the owner (app/documents.py says the same).
+static DOCUMENT_NAME: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)\.(pdf|docx|log(\.\d{1,3})?|txt|md|markdown)$").unwrap());
+static SHARED_FILE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^shared-[\w-]+\.(png|jpg|gif|webp|bin)$").unwrap());
 static PICTURE_FILE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)\.(png|jpe?g|webp)$").unwrap());
 static IMAGE_SAVED: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?m)^(?:Image|Screenshot) saved: (.+)$").unwrap());
 /// Her tools whose result names pictures to post ("Image saved:" or
@@ -329,24 +331,37 @@ static VOICE_WORD: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)^!(enroll
 static SUBMIT: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^--submit(?:\s|$)").unwrap());
 
 const SHARED_HOSTS: [&str; 2] = ["cdn.discordapp.com", "media.discordapp.net"];
-const SHARED_MAX: usize = 4; // pictures taken from one message
+const SHARED_MAX: usize = 4; // pictures and files taken from one message
 const SHARED_BYTES: u64 = 8 << 20; // the most one picture may weigh
+const DOCUMENT_BYTES: u64 = 10 << 20; // the most one PDF, DOCX, log or text file may weigh
+const DOCUMENTS_MAX: usize = 3; // and how many of them, and DOCUMENT_BYTES together: Nova takes no more at once
 const SHARED_TOTAL: u64 = 11 << 20; // and all of one message's: as base64 they must fit one 16 MB websocket message
 const SHARED_KEEP_MS: f64 = 3600e3; // a file older than this is left over
 const SHARED_KEEP_BYTES: u64 = 64 << 20; // the folder never holds more than this
 
-/// The image attachments on a message.
+impl Shared {
+    fn document(&self) -> bool {
+        DOCUMENT_NAME.is_match(&self.name)
+    }
+    fn most(&self) -> u64 {
+        if self.document() { DOCUMENT_BYTES } else { SHARED_BYTES }
+    }
+}
+
+/// The attachments on a message that she can look at or read: pictures, and
+/// PDF, DOCX, log and text files (a long message Discord turned into
+/// message.txt is one too).
 fn shared_in(msg: &Value) -> Vec<Shared> {
     let mut out = Vec::new();
     for a in msg["attachments"].as_array().into_iter().flatten() {
         let Some(url) = a["url"].as_str() else { continue };
         let mut name = a["filename"].as_str().unwrap_or("").to_string();
-        if !SHARED_NAME.is_match(&name) {
+        if !SHARED_NAME.is_match(&name) && !DOCUMENT_NAME.is_match(&name) {
             if let Ok(parsed) = reqwest::Url::parse(url) {
                 name = parsed.path().rsplit('/').next().unwrap_or("").to_string();
             }
         }
-        if SHARED_NAME.is_match(&name) {
+        if SHARED_NAME.is_match(&name) || DOCUMENT_NAME.is_match(&name) {
             out.push(Shared { url: url.to_string(), name, size: a["size"].as_u64().unwrap_or(0) });
         }
     }
@@ -1014,11 +1029,11 @@ impl App {
         }
     }
 
-    /// Download one shared picture into the shared folder. room is how many
+    /// Download one shared picture or file into the shared folder. room is how many
     /// bytes it may still weigh. Fails with a line for the owner.
     async fn fetch_shared(&self, picture: &Shared, room: u64) -> Result<PathBuf, String> {
-        let megabytes = SHARED_BYTES >> 20;
-        let heavy = || if room < SHARED_BYTES { "together they are too large for me".to_string() } else { format!("it is over {megabytes} MB") };
+        let megabytes = picture.most() >> 20;
+        let heavy = || if room < picture.most() { "together they are too large for me".to_string() } else { format!("it is over {megabytes} MB") };
         let from = reqwest::Url::parse(&picture.url).ok().filter(|u| {
             u.scheme() == "https" && u.host_str().is_some_and(|h| SHARED_HOSTS.contains(&h)) && u.port().is_none() && u.username().is_empty() && u.password().is_none()
         });
@@ -1041,7 +1056,9 @@ impl App {
                 return Err(heavy()); // whatever size was promised
             }
         }
-        let Some(kind) = text::picture_kind(&data) else { return Err("it is not a PNG, JPEG, WebP or GIF picture".into()) };
+        // What a document really is, Nova finds out: it is read there, in a process of its own.
+        let kind = if picture.document() { Some("bin") } else { text::picture_kind(&data) };
+        let Some(kind) = kind else { return Err("it is not a PNG, JPEG, WebP or GIF picture".into()) };
         let folder = self.shared_dir();
         let random: String = (0..8).map(|_| fastrand::alphanumeric().to_ascii_lowercase()).collect();
         let file = folder.join(format!("shared-{}-{random}.{kind}", now_ms() as u64));
@@ -1049,23 +1066,37 @@ impl App {
         Ok(file)
     }
 
-    /// Download a message's pictures: the files, and why any were left out,
-    /// one plain line each.
-    async fn fetch_all_shared(&self, shared: &[Shared]) -> (Vec<PathBuf>, Vec<String>) {
+    /// Download a message's pictures and files: each with the document's name
+    /// ("" for a picture), and why any were left out, one plain line each.
+    async fn fetch_all_shared(&self, shared: &[Shared]) -> (Vec<(PathBuf, String)>, Vec<String>) {
         self.sweep_shared();
         let (mut files, mut problems) = (Vec::new(), Vec::new());
-        let mut room = SHARED_TOTAL;
+        let (mut room, mut documents, mut document_room) = (SHARED_TOTAL, 0, DOCUMENT_BYTES);
         for (i, picture) in shared.iter().take(SHARED_MAX).enumerate() {
-            match self.fetch_shared(picture, SHARED_BYTES.min(room)).await {
+            let most = if picture.document() { document_room } else { picture.most() };
+            let fetched = if picture.document() && documents >= DOCUMENTS_MAX {
+                Err(format!("I read {DOCUMENTS_MAX} files at a time"))
+            } else {
+                self.fetch_shared(picture, most.min(room)).await
+            };
+            match fetched {
                 Ok(file) => {
-                    room = room.saturating_sub(std::fs::metadata(&file).map_or(0, |m| m.len()));
-                    files.push(file);
+                    let size = std::fs::metadata(&file).map_or(0, |m| m.len());
+                    room = room.saturating_sub(size);
+                    if picture.document() {
+                        documents += 1;
+                        document_room = document_room.saturating_sub(size);
+                    }
+                    files.push((file, if picture.document() { picture.name.clone() } else { String::new() }));
                 }
-                Err(why) => problems.push(format!("{}: {why}", if shared.len() > 1 { format!("picture {}", i + 1) } else { "that picture".to_string() })),
+                Err(why) => {
+                    let what = if picture.document() { "file" } else { "picture" };
+                    problems.push(format!("{}: {why}", if shared.len() > 1 { format!("{what} {}", i + 1) } else { format!("that {what}") }));
+                }
             }
         }
         if shared.len() > SHARED_MAX {
-            problems.push(format!("{} left out, I take {SHARED_MAX} pictures from one message at most", shared.len() - SHARED_MAX));
+            problems.push(format!("{} left out, I take {SHARED_MAX} from one message at most", shared.len() - SHARED_MAX));
         }
         (files, problems)
     }
@@ -1074,7 +1105,7 @@ impl App {
     async fn attachment_metadata(&self, attachments: &[Shared]) -> String {
         let (files, problems) = self.fetch_all_shared(attachments).await;
         let mut results = vec!["Metadata from the image(s) attached to this message. Discord may strip metadata; filesystem timestamps describe the downloaded copy.".to_string()];
-        for (index, file) in files.iter().enumerate() {
+        for (index, (file, _)) in files.iter().enumerate() {
             let path = file.to_string_lossy().into_owned();
             let result = self.lookup("metadata", std::slice::from_ref(&path)).await;
             let escaped = serde_json::to_string(&path).unwrap_or_default();
@@ -1084,7 +1115,7 @@ impl App {
         if !problems.is_empty() {
             results.push(format!("Images not inspected:\n{}", problems.join("\n")));
         }
-        for file in files {
+        for (file, _) in files {
             let _ = std::fs::remove_file(file);
         }
         results.join("\n\n")
@@ -1460,6 +1491,7 @@ impl App {
     /// shared set, a server channel or group chat. A reminder still comes due
     /// in the DM, which is private and is what reaches the phone.
     async fn command(self: &Rc<Self>, name: &str, rest: &str, channel: &Channel, via: &str, shared: bool, attachments: &[Shared]) {
+        let attachments: &[Shared] = &attachments.iter().filter(|a| !a.document()).cloned().collect::<Vec<_>>(); // the commands take pictures only
         log!(
             "command{}: !{name}{}",
             if shared { format!(" (in {})", channel.place()) } else { String::new() },
@@ -1639,11 +1671,11 @@ impl App {
 
     /// The owner wrote something to her: she answers in the same place. She
     /// shows as typing while she works, and each part of her answer is posted
-    /// as soon as it is finished, in the order it was said. images are the
-    /// pictures that came with the message, as base64; quoted is the post of
+    /// as soon as it is finished, in the order it was said. given is the
+    /// pictures and files that came with the message; quoted is the post of
     /// hers the message replies to ("" for none), which she is given beside
     /// the owner's words and never as part of them.
-    async fn said(self: &Rc<Self>, words: &str, written: &Channel, images: &[String], quoted: &str) {
+    async fn said(self: &Rc<Self>, words: &str, written: &Channel, given: &Given, quoted: &str) {
         let mine = Turn::new();
         let before = {
             let mut st = self.st.borrow_mut();
@@ -1660,7 +1692,7 @@ impl App {
         // she does for the owner over Discord waits for a yes. What was let
         // through is logged. The one exception is ALWAYS_ASKS (screenshots).
         let approve_all = self.on("DISCORD_APPROVE_ALL", false);
-        match self.nova.ask(words, approve_all || !self.on("DISCORD_ASK_FIRST", true), images, quoted).await {
+        match self.nova.ask(words, approve_all || !self.on("DISCORD_ASK_FIRST", true), given, quoted).await {
             Err(e) => log!("reply failed: {e}"),
             Ok(mut replies) => {
                 while let Some(reply) = replies.recv().await {
@@ -1692,7 +1724,7 @@ impl App {
         }
     }
 
-    /// The owner sent pictures (shared), with or without words. She is shown
+    /// The owner sent pictures or files (shared), with or without words. She is shown
     /// them with the words; with none, Nova puts in the page's own "Look at
     /// this." and keeps its [user shared an image] note.
     async fn showed(self: &Rc<Self>, channel: &Channel, words: &str, shared: &[Shared], quoted: &str) {
@@ -1700,14 +1732,14 @@ impl App {
         let (files, problems) = self.fetch_all_shared(shared).await;
         drop(typed);
         log!(
-            "wrote: {} [with {} of {} picture{}]",
+            "wrote: {} [with {} of {} attachment{}]",
             if words.is_empty() { "(no words)".to_string() } else { cut(&words.replace('\n', " "), 300).trim_end_matches('…').to_string() },
             files.len(),
             shared.len(),
             if shared.len() > 1 { "s" } else { "" }
         );
         for problem in &problems {
-            log!("  picture left out: {problem}");
+            log!("  attachment left out: {problem}");
         }
         if !problems.is_empty() {
             let note = format!("I couldn't look at {}: {}.", if problems.len() > 1 { "everything" } else { "that" }, problems.join("; "));
@@ -1715,13 +1747,23 @@ impl App {
                 log!("could not post in the DM: {e}");
             }
         }
-        let images: Vec<String> = files.iter().filter_map(|f| std::fs::read(f).ok()).map(|data| base64::engine::general_purpose::STANDARD.encode(data)).collect();
-        if !images.is_empty() {
-            self.said(words, channel, &images, quoted).await;
-        } else if !words.is_empty() {
-            self.said(&format!("{words}\n[user attached an image that could not be shown to you]"), channel, &[], quoted).await;
+        let mut given = Given::default();
+        for (file, name) in &files {
+            let Ok(data) = std::fs::read(file) else { continue };
+            let data = base64::engine::general_purpose::STANDARD.encode(data);
+            if name.is_empty() {
+                given.images.push(data);
+            } else {
+                given.files.push((name.clone(), data));
+            }
         }
-        for file in files {
+        if !given.images.is_empty() || !given.files.is_empty() {
+            self.said(words, channel, &given, quoted).await;
+        } else if !words.is_empty() {
+            let what = if shared.iter().all(|s| s.document()) { "a file that could not be given to you" } else { "an image that could not be shown to you" };
+            self.said(&format!("{words}\n[user attached {what}]"), channel, &Given::default(), quoted).await;
+        }
+        for (file, _) in files {
             let _ = std::fs::remove_file(file);
         }
     }
@@ -1770,7 +1812,7 @@ impl App {
             return self.showed(channel, words, shared, quoted).await;
         }
         log!("wrote: {}", cut(words, 300));
-        self.said(words, channel, &[], quoted).await;
+        self.said(words, channel, &Given::default(), quoted).await;
     }
 
     fn wrote_boxed(self: &Rc<Self>, channel: Channel, words: String, via: &'static str, shared: Vec<Shared>) -> Pin<Box<dyn Future<Output = ()>>> {
@@ -1822,7 +1864,7 @@ impl App {
             return self.showed(channel, &told, shared, "").await;
         }
         log!("wrote in {place}: {}", cut(&words, 300));
-        self.said(&told, channel, &[], "").await;
+        self.said(&told, channel, &Given::default(), "").await;
     }
 
     /// !enroll, !enroll cancel and !forgetvoice outside a call. Learning a
@@ -1872,7 +1914,7 @@ impl App {
         if dropthread::is_command(&msg) {
             return self.drop_thread(&account, &msg).await;
         }
-        let shared = shared_in(&msg); // pictures count in the owner's DM, and elsewhere when she is mentioned
+        let shared = shared_in(&msg); // pictures and files count in the owner's DM, and elsewhere when she is mentioned
         let id = id_text(&msg["channel_id"]);
         let message = msg["id"].as_str().unwrap_or("").to_string();
         let me = account.me.borrow().clone();
@@ -1893,7 +1935,7 @@ impl App {
                 return;
             }
             if words.is_empty() && shared.is_empty() {
-                let _ = self.send(&dm, "I can only read text and pictures here, so write it out for me.", false).await;
+                let _ = self.send(&dm, "I can only read text, pictures and PDF, DOCX, LOG, TXT or MD files here, so write it out for me.", false).await;
                 return;
             }
             return self.wrote(&dm, &words, via, &shared, quoted).await;
@@ -2405,6 +2447,16 @@ pub async fn run(cfg: Cfg, test: Option<Test>) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pictures_and_files_are_taken_and_other_attachments_left() {
+        let at = |name: &str| json!({ "url": format!("https://cdn.discordapp.com/attachments/1/2/{name}?ex=1"), "filename": name, "size": 5 });
+        let names = ["a.PNG", "report.pdf", "b.docx", "app.log", "app.log.2", "message.txt", "readme.md", "x.zip", "y.exe", "old.doc"];
+        let shared = shared_in(&json!({ "attachments": names.iter().map(|n| at(n)).collect::<Vec<_>>() }));
+        assert_eq!(shared.iter().map(|s| (s.name.as_str(), s.document())).collect::<Vec<_>>(),
+            [("a.PNG", false), ("report.pdf", true), ("b.docx", true), ("app.log", true), ("app.log.2", true), ("message.txt", true), ("readme.md", true)]);
+        assert!(SHARED_FILE.is_match("shared-1-ab12cd34.bin")); // swept away like the pictures
+    }
 
     #[test]
     fn only_a_bridge_holds_the_lock() {

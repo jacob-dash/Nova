@@ -20,6 +20,8 @@ posts), because a fact is in front of her on every later turn.
 import re
 import time
 
+from . import documents
+
 MAX_LINES = 4          # lines of older conversation shown for one message
 MAX_CHARS = 900        # and their length together
 SNIPPET = 230
@@ -155,7 +157,7 @@ def own_words(rows) -> str:
         content = str(message.get("content") or "")
         if message.get("role") != "user" or content.startswith(("[Scheduled job", "!")):
             continue
-        content = re.sub(r"\s+", " ", content.split(QUOTE_MARK)[0]).strip()
+        content = re.sub(r"\s+", " ", documents.own_words(content.split(QUOTE_MARK)[0])).strip()
         if len(content) >= 15:
             lines.append("- " + content[:500])
     return "\n".join(lines)

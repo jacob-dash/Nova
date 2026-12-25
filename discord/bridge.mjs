@@ -224,11 +224,11 @@ class Nova {
    *  call, reason) is asked when a tool needs the owner's OK and resolves to
    *  true or false (without it the answer is no); autoApprove false makes
    *  every tool that is not marked safe ask, as the page's switch does.
-   *  images: pictures that come with the message, each as base64.
+   *  images: pictures that come with the message, each as base64; files: { name, data }.
    *  quoted: the post of hers the message replies to. It travels in its own
    *  field, apart from the owner's words: such a post can hold anyone's text
    *  (a lookup result, an alert), and must not pass for something they wrote. */
-  async ask(text, onSpeech = () => {}, { onText, onApproval, autoApprove = true, images = null, delivery = null, tools = true, quoted = '' } = {}) {
+  async ask(text, onSpeech = () => {}, { onText, onApproval, autoApprove = true, images = null, files = null, delivery = null, tools = true, quoted = '' } = {}) {
     await this.connect();
     // A reply still under way is cut off by the new message. Nova then sends a
     // 'done' for the old one: everything up to and including it is not ours.
@@ -296,7 +296,7 @@ class Nova {
       // Pictures go the way the page sends them: base64 in the same message.
       // Nova checks and shrinks them and shows them to her (app/vision.py).
       const replied = [...String(quoted || '').trim()].slice(0, 1500).join('');
-      this.ws.send(JSON.stringify({ type: 'user', text, delivery, ...(tools ? {} : { tools: false }), ...(images?.length ? { images: images.map((data) => ({ data })) } : {}), ...(replied ? { quoted: replied } : {}) }));
+      this.ws.send(JSON.stringify({ type: 'user', text, delivery, ...(tools ? {} : { tools: false }), ...(images?.length ? { images: images.map((data) => ({ data })) } : {}), ...(files?.length ? { files } : {}), ...(replied ? { quoted: replied } : {}) }));
     });
   }
 
@@ -883,7 +883,8 @@ async function sendPicture(channel, file, words = '') {
   await channel.send({ ...(words ? { content: words.slice(0, MESSAGE_ROOM), flags: 4 } : {}), files: [{ attachment: real, name: path.basename(real) }] });
 }
 
-// ---- pictures the owner shows her: image attachments on a DM message. Each is
+// ---- pictures the owner shows her and files she is to read (PDF, DOCX, logs, text):
+// attachments on a DM message. Each is
 // downloaded from Discord's own file servers (nowhere else, whatever address
 // the message carries) into a folder beside the log, handed to Nova with the
 // message the way her page hands over a dropped picture, and deleted when her
@@ -892,21 +893,30 @@ async function sendPicture(channel, file, words = '') {
 const SHARED_DIR = path.join(WORK, 'shared');
 const SHARED_HOSTS = new Set(['cdn.discordapp.com', 'media.discordapp.net']);
 const SHARED_NAME = /\.(png|jpe?g|webp|gif)$/i;
-const SHARED_MAX = 4;                   // pictures taken from one message
+// Files Nova reads for the owner (app/documents.py says the same).
+const DOCUMENT_NAME = /\.(pdf|docx|log(\.\d{1,3})?|txt|md|markdown)$/i;
+const DOCUMENT_BYTES = 10 << 20;        // the most one of those may weigh
+const DOCUMENTS_MAX = 3;               // and how many of them, and DOCUMENT_BYTES together: Nova takes no more at once
+const SHARED_MAX = 4;                   // pictures and files taken from one message
 const SHARED_BYTES = 8 << 20;           // the most one picture may weigh
 const SHARED_TOTAL = 11 << 20;          // and all of one message's: as base64 they must fit one 16 MB websocket message
 const SHARED_KEEP_MS = 3600e3;          // a file older than this is left over
 const SHARED_KEEP_BYTES = 64 << 20;     // the folder never holds more than this
 const megabytes = (bytes) => `${Math.round(bytes / (1 << 20))} MB`;
 
-/** The image attachments on a message, as { url, name, size }. The name only
- *  decides what counts as a picture; it is never used as a file name here. */
+const isDocument = ({ name }) => DOCUMENT_NAME.test(name || '');
+const mostBytes = (shared) => (isDocument(shared) ? DOCUMENT_BYTES : SHARED_BYTES);
+
+/** The attachments she can look at or read, as { url, name, size }: pictures,
+ *  and PDF, DOCX, log and text files (a long message Discord turned into
+ *  message.txt is one too). The name is never used as a file name here. */
 function sharedIn(msg) {
   const out = [];
   for (const a of msg.attachments?.values?.() ?? []) {
     let name = String(a?.name || '');
-    if (!SHARED_NAME.test(name)) try { name = path.posix.basename(new URL(a.url).pathname); } catch {}
-    if (a?.url && SHARED_NAME.test(name)) out.push({ url: String(a.url), name, size: Number(a.size) || 0 });
+    const known = () => SHARED_NAME.test(name) || DOCUMENT_NAME.test(name);
+    if (!known()) try { name = path.posix.basename(new URL(a.url).pathname); } catch {}
+    if (a?.url && known()) out.push({ url: String(a.url), name, size: Number(a.size) || 0 });
   }
   return out;
 }
@@ -927,7 +937,7 @@ function pictureKind(data) {
 function sweepShared() {
   let files;
   try {
-    files = fs.readdirSync(SHARED_DIR).filter((name) => /^shared-[\w-]+\.(png|jpg|gif|webp)$/.test(name)).map((name) => {
+    files = fs.readdirSync(SHARED_DIR).filter((name) => /^shared-[\w-]+\.(png|jpg|gif|webp|bin)$/.test(name)).map((name) => {
       const file = path.join(SHARED_DIR, name), info = fs.statSync(file);
       return { file, size: info.size, at: info.mtimeMs };
     }).sort((a, b) => a.at - b.at);
@@ -939,15 +949,16 @@ function sweepShared() {
   }
 }
 
-/** Download one shared picture into the shared folder; resolves to its path.
+/** Download one shared picture or file into the shared folder; resolves to its path.
  *  room is how many bytes it may still weigh. Throws with a line for the owner. */
-async function fetchShared({ url, size }, room) {
+async function fetchShared({ url, size, name }, room) {
+  const document = isDocument({ name }), most = mostBytes({ name });
   let from = null;
   try { from = new URL(url); } catch {}
   if (!from || from.protocol !== 'https:' || !SHARED_HOSTS.has(from.hostname) || from.port || from.username || from.password) {
     throw new Error('it is not on Discord\'s own file servers');
   }
-  const heavy = () => new Error(room < SHARED_BYTES ? 'together they are too large for me' : `it is over ${megabytes(SHARED_BYTES)}`);
+  const heavy = () => new Error(room < most ? 'together they are too large for me' : `it is over ${megabytes(most)}`);
   if (size > room) throw heavy();
   let reply;
   try { reply = await fetch(from, { redirect: 'error', signal: AbortSignal.timeout(30e3) }); } catch { throw new Error('the download failed'); }
@@ -963,7 +974,8 @@ async function fetchShared({ url, size }, room) {
     }
   } catch (e) { throw /too large|is over/.test(e.message) ? e : new Error('the download failed'); }
   const data = Buffer.concat(parts);
-  const kind = pictureKind(data);
+  // What a document really is, Nova finds out: it is read there, in a process of its own.
+  const kind = document ? 'bin' : pictureKind(data);
   if (!kind) throw new Error('it is not a PNG, JPEG, WebP or GIF picture');
   fs.mkdirSync(SHARED_DIR, { recursive: true });
   const file = path.join(SHARED_DIR, `shared-${Date.now()}-${Math.random().toString(36).slice(2, 10)}.${kind}`);
@@ -971,23 +983,29 @@ async function fetchShared({ url, size }, room) {
   return file;
 }
 
-/** Download a message's pictures: { files, problems }, problems being why any
- *  were left out, one plain line each. */
+/** Download a message's pictures and files: { files, names, problems }, names being each
+ *  document's name ('' for a picture) and problems why any were left out, one plain line each. */
 async function fetchAllShared(shared) {
   sweepShared();
-  const files = [], problems = [];
-  let room = SHARED_TOTAL;
+  const files = [], names = [], problems = [];
+  let room = SHARED_TOTAL, documents = 0, documentRoom = DOCUMENT_BYTES;
   for (const [i, picture] of shared.slice(0, SHARED_MAX).entries()) {
     try {
-      const file = await fetchShared(picture, Math.min(SHARED_BYTES, room));
-      room -= fs.statSync(file).size;
+      const document = isDocument(picture);
+      if (document && documents >= DOCUMENTS_MAX) throw new Error(`I read ${DOCUMENTS_MAX} files at a time`);
+      const file = await fetchShared(picture, Math.min(document ? documentRoom : mostBytes(picture), room));
+      const size = fs.statSync(file).size;
+      room -= size;
+      if (document) { documents++; documentRoom -= size; }
       files.push(file);
+      names.push(isDocument(picture) ? picture.name : '');
     } catch (e) {
-      problems.push(`${shared.length > 1 ? `picture ${i + 1}` : 'that picture'}: ${e.message}`);
+      const what = isDocument(picture) ? 'file' : 'picture';
+      problems.push(`${shared.length > 1 ? `${what} ${i + 1}` : `that ${what}`}: ${e.message}`);
     }
   }
-  if (shared.length > SHARED_MAX) problems.push(`${shared.length - SHARED_MAX} left out, I take ${SHARED_MAX} pictures from one message at most`);
-  return { files, problems };
+  if (shared.length > SHARED_MAX) problems.push(`${shared.length - SHARED_MAX} left out, I take ${SHARED_MAX} from one message at most`);
+  return { files, names, problems };
 }
 
 /** Inspect original attachment bytes, before Nova's vision resizing. */
@@ -2411,7 +2429,7 @@ async function main(test = null, helper = null, lines = null) {
     const mentioned = called || !!tag?.test(text);
     const words = tag ? text.replace(tag, ' ').trim() : text;
     const asked = commandIn(words);
-    if (asked) return command(asked, channel, via, true, shared);
+    if (asked) return command(asked, channel, via, true, shared.filter((a) => !isDocument(a)));     // the commands take pictures only
     if (asking && asking.where === channel) {
       const answer = YES.test(words) ? true : NO.test(words) ? false : null;
       if (answer !== null) return asking.settle(answer);
@@ -2436,7 +2454,7 @@ async function main(test = null, helper = null, lines = null) {
   function wrote(channel, text, via = 'user', shared = [], quoted = '') {
     awakeAt = Date.now();     // a wake-up call that is still ringing can stop
     const asked = commandIn(text);
-    if (asked) return command(asked, channel, via, false, shared);     // leaves a question she is waiting on open
+    if (asked) return command(asked, channel, via, false, shared.filter((a) => !isDocument(a)));     // leaves a question she is waiting on open
     if (asking) {
       const answer = YES.test(text) ? true : NO.test(text) ? false : null;
       asking.settle(answer === true);
@@ -2447,27 +2465,28 @@ async function main(test = null, helper = null, lines = null) {
     return said(text, { written: channel, quoted });
   }
 
-  /** The owner sent pictures in the DM (shared, from sharedIn), with or without
+  /** The owner sent pictures or files in the DM (shared, from sharedIn), with or without
    *  words. She is shown them with the words; with none, Nova puts in the
    *  page's own "Look at this." and keeps its [user shared an image] note. */
   async function showed(channel, text, shared, quoted = '') {
     const typed = showTyping(channel);
-    let files = [], problems = [];
+    let files = [], names = [], problems = [];
     try {
-      ({ files, problems } = await fetchAllShared(shared));
+      ({ files, names, problems } = await fetchAllShared(shared));
     } catch (e) {
-      problems.push(`I could not keep the picture on the PC (${e.message})`);
+      problems.push(`I could not keep it on the PC (${e.message})`);
     } finally { typed(); }
     try {
-      log(`wrote: ${text ? text.replace(/\n/g, ' ').slice(0, 300) : '(no words)'} [with ${files.length} of ${shared.length} picture${shared.length > 1 ? 's' : ''}]`);
-      for (const problem of problems) log(`  picture left out: ${problem}`);
+      log(`wrote: ${text ? text.replace(/\n/g, ' ').slice(0, 300) : '(no words)'} [with ${files.length} of ${shared.length} attachment${shared.length > 1 ? 's' : ''}]`);
+      for (const problem of problems) log(`  attachment left out: ${problem}`);
       if (problems.length) {
         const note = `I couldn't look at ${problems.length > 1 ? 'everything' : 'that'}: ${problems.join('; ')}.`;
         await post(channel, note).catch((e) => log('could not post in the DM:', e.message));
       }
-      const images = files.map((file) => fs.readFileSync(file).toString('base64'));
-      if (images.length) await said(text, { written: channel, images, quoted });
-      else if (text) await said(`${text}\n[user attached an image that could not be shown to you]`, { written: channel, quoted });
+      const given = files.map((file, i) => ({ name: names[i], data: fs.readFileSync(file).toString('base64') }));
+      const images = given.filter((g) => !g.name).map((g) => g.data), documents = given.filter((g) => g.name);
+      if (given.length) await said(text, { written: channel, images, files: documents, quoted });
+      else if (text) await said(`${text}\n[user attached ${shared.every(isDocument) ? 'a file that could not be given to you' : 'an image that could not be shown to you'}]`, { written: channel, quoted });
     } finally {
       for (const file of files) try { fs.unlinkSync(file); } catch {}
     }
@@ -2476,8 +2495,8 @@ async function main(test = null, helper = null, lines = null) {
   /** The owner said or wrote something: she answers, aloud when in a call.
    *  written is the DM message's channel; stopped is when the owner stopped
    *  talking, for the log's timing of a spoken turn; images are the pictures
-   *  that came with a written message, as base64. */
-  async function said(text, { written = null, stopped = 0, images = null, delivery = null, tools = true, quoted = '' } = {}) {
+   *  that came with a written message, as base64, and files the documents. */
+  async function said(text, { written = null, stopped = 0, images = null, files = null, delivery = null, tools = true, quoted = '' } = {}) {
     turn?.abort();
     const mine = turn = new AbortController();
     // For the log: how much of what she was saying this cut short.
@@ -2517,6 +2536,7 @@ async function main(test = null, helper = null, lines = null) {
         // DISCORD_APPROVE_ALL=1 does away with the question altogether.
         autoApprove: APPROVE_ALL || !on('DISCORD_ASK_FIRST', true),
         images,
+        files,
         quoted,
         onText: say,
         onApproval: (tool, reason) => (APPROVE_ALL && !ALWAYS_ASKS.has(tool?.name)
@@ -2817,7 +2837,7 @@ async function main(test = null, helper = null, lines = null) {
           const me = signedIn.user.id;
           return wroteElsewhere(msg.channel, text, 'bot', { me, called: msg.mentions?.repliedUser?.id === me, shared });
         }
-        if (!text && !shared.length) return msg.channel.send('I can only read text and pictures here, so write it out for me.').catch(() => {});
+        if (!text && !shared.length) return msg.channel.send('I can only read text, pictures and PDF, DOCX, LOG, TXT or MD files here, so write it out for me.').catch(() => {});
         wrote(msg.channel, text, 'bot', shared);
       });
       signedIn.on(Events.Error, (e) => log('bot connection:', e?.message || e));
