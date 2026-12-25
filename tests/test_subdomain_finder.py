@@ -62,10 +62,10 @@ class ScanTests(unittest.TestCase):
 
     def test_starts_waits_and_gives_the_link(self):
         self.answers = [(200, {**HEAD, "status": "waiting"}), (200, {**HEAD, "status": "running"}), (200, DONE)]
-        text = self.run_tool(domain="example.com", common_names=True)
+        text = self.run_tool(domain="example.com")
         method, path, headers, body = self.seen[0]
         self.assertEqual((method, path, body), ("POST", "/v1/subdomains/scans",
-                         {"domain": "example.com", "wordlist": True, "private": False, "fresh": False}))
+                         {"domain": "example.com", "fresh": False}))
         self.assertEqual(headers["host"], "api.spherein.space")
         self.assertTrue(headers["authorization"].startswith("Bearer sph_"))
         for part in (f"Page: {URL}", "Found 2 names", "No answer from: crt.sh", "HTTP 502", "wildcard certificate",
