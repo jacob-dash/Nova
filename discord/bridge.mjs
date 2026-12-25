@@ -616,9 +616,26 @@ function helpText(calls) {
   return [
     '**Commands** (direct lookups, without the language model)',
     ...groups.filter(([, lines]) => lines.length).map(([title, lines]) => `\n**${title}**\n${lines.join('\n')}`),
-    '\n`!help` - this list',
+    '\n`!drop` - in the channel of a tracked 4chan thread: stops tracking it and deletes the channel\n`!help` - this list',
     'Commands are for you only. PC information and your own IP require our DM; public lookups, pictures and reminders also work in channels I can read. Due reminders come to our DM. To talk to me in a channel, mention me or reply to me.',
   ].join('\n');
+}
+
+// ---- !drop: the owner, in the Discord channel of a tracked 4chan thread. The thread tracker stops relaying it and
+// deletes the channel, if it is one it made. The same as discord/src/dropthread.rs, which says more.
+/** Whether a message is the command: exactly !drop, with nothing else in it. attachments is how many it has. */
+const isDrop = (content, attachments) => content === '!drop' && !attachments;
+
+/** What to say in the channel, null for nothing. failed: why the tracker gave no answer, if it gave none. */
+function dropWords(answer, failed, topic) {
+  if (failed) {
+    if (!/^Relay of the \/[\s\S]*\/ thread matching "/.test(topic || '')) return null;
+    return failed === 'no clear answer' ? "The thread tracker gave no clear answer, so I don't know whether this thread is dropped."
+      : 'Not dropped, and nothing was deleted: the thread tracker is not working.';
+  }
+  if (answer?.tracked !== true || (answer.dropped === true && answer.channel_deleted === true)) return null;
+  if (answer.dropped !== true) return `Not dropped, and nothing was deleted: ${answer.error ?? 'the thread tracker did not say why'}.`;
+  return `Tracking dropped. The channel stays: ${answer.kept ?? 'the thread tracker did not say why'}.`;
 }
 
 /** { name, rest } when text is one of the commands above, else null. */
@@ -632,6 +649,28 @@ function privateLookup(name, rest) {
   if (SOURCE_LOOKUPS.includes(name) || REGISTRY_PRIVATE.includes(name)) return true;
   if (['expand', 'privateurl', 'expandproxy', 'dnssec', 'dorks', 'discordsearch', 'discordarchive', 'risks', 'kev', 'signals', 'canaries', 'workbench', 'ops'].includes(name)) return true;
   return ['wifi', 'webcam', 'metadata', 'breaches', 'investigations', 'research', 'researchjob', 'briefing', 'brief', 'claudeusage', 'weblogin', 'keys', 'calendar', 'reminders', 'unremind'].includes(name) || (name === 'ip' && !rest.trim());
+}
+
+/** !drop, from the owner (every caller is past the owner check). Silent where no tracked thread is. */
+async function dropThread(msg) {
+  if (!msg.guildId) return;
+  let answer = null, failed = '', asked = false;
+  try {
+    const url = (SET.DISCORD_THREAD_TRACKER_URL || 'http://127.0.0.1:8875').replace(/\/+$/, '');
+    if (!/^http:\/\/(127\.0\.0\.1|localhost|\[::1\]):\d+$/.test(url)) throw new Error('not an address on this PC');
+    const file = SET.DISCORD_THREAD_TRACKER_KEY_FILE || path.join(process.env.LOCALAPPDATA || '', 'thread-tracker', 'admin-token.txt');
+    const key = fs.readFileSync(file, 'utf8').trim();
+    asked = true;
+    const reply = await fetch(`${url}/api/drop`, {
+      method: 'POST', redirect: 'error', signal: AbortSignal.timeout(300e3), body: JSON.stringify({ channel_id: msg.channelId }),
+      headers: { 'x-admin-token': key, 'content-type': 'application/json' },
+    });
+    if (reply.ok) answer = await reply.json();
+    else failed = `it answered ${reply.status}`;
+  } catch (e) { failed = asked && e.cause?.code !== 'ECONNREFUSED' ? 'no clear answer' : 'it could not be asked'; }
+  const words = dropWords(answer, failed, msg.channel.topic);
+  log(`!drop: ${failed ? `the thread tracker: ${failed}` : answer?.tracked !== true ? "not a tracked thread's channel" : words ? 'not all of it worked' : 'thread dropped, channel deleted'}`);
+  if (words) await msg.channel.send({ content: words, flags: 4, allowedMentions: { parse: [] } }).catch((e) => log('could not answer !drop:', e.message));
 }
 
 /** At most about ten messages of one lookup's answer are posted. */
@@ -2768,6 +2807,7 @@ async function main(test = null, helper = null, lines = null) {
       signedIn.on(Events.MessageCreate, (msg) => {
         // Nobody but the owner is answered, anywhere.
         if (msg.author.id !== OWNER) return;
+        if (isDrop(msg.content, msg.attachments.size)) return dropThread(msg);
         const text = msg.content.trim();
         const shared = sharedIn(msg);     // pictures count in the owner's DM, and in a server when she is mentioned
         if (msg.guildId) {
@@ -2833,6 +2873,7 @@ async function main(test = null, helper = null, lines = null) {
   client.on('messageCreate', (msg) => {
     if (helper) return;     // nova-bridge reads what is written and passes on what is for the call
     if (msg.author.id !== OWNER) return;
+    if (isDrop(msg.content, msg.attachments.size)) return dropThread(msg);
     const text = msg.content.trim();
     // Pictures count in the owner's DM, where a message that is nothing but
     // one is let through, and elsewhere only when she is mentioned.

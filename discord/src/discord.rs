@@ -45,6 +45,7 @@ pub struct ChannelInfo {
     pub kind: i64, // 1 is a DM, 3 a group chat, anything else belongs to a server
     pub name: Option<String>,
     pub recipients: Vec<String>,
+    pub topic: Option<String>,
 }
 
 pub enum Event {
@@ -64,6 +65,7 @@ pub enum Fatal {
 
 pub struct Account {
     pub bot: bool,
+    base: String, // Discord's API; a stand-in on this PC in the tests
     token: String,
     http: reqwest::Client,
     properties: Value,
@@ -106,11 +108,15 @@ fn channel_info(c: &Value) -> ChannelInfo {
     if let Some(list) = c["recipients"].as_array() {
         recipients.extend(list.iter().map(|r| id_of(&r["id"])));
     }
-    ChannelInfo { kind: c["type"].as_i64().unwrap_or(-1), name: c["name"].as_str().map(str::to_string), recipients }
+    ChannelInfo { kind: c["type"].as_i64().unwrap_or(-1), name: c["name"].as_str().map(str::to_string), recipients, topic: c["topic"].as_str().map(str::to_string) }
 }
 
 impl Account {
     pub fn new(token: &str, bot: bool) -> Rc<Self> {
+        Self::at("https://discord.com/api", token, bot)
+    }
+
+    pub fn at(base: &str, token: &str, bot: bool) -> Rc<Self> {
         // The same description of itself the desktop app gives.
         let properties = json!({
             "os": "Windows",
@@ -140,6 +146,7 @@ impl Account {
             .expect("the web client could not be made");
         Rc::new(Account {
             bot,
+            base: base.to_string(),
             token: token.to_string(),
             http,
             properties,
@@ -153,12 +160,12 @@ impl Account {
 
     fn request(&self, method: reqwest::Method, path: &str) -> reqwest::RequestBuilder {
         if self.bot {
-            return self.http.request(method, format!("https://discord.com/api/v10{path}")).header("Authorization", format!("Bot {}", self.token));
+            return self.http.request(method, format!("{}/v10{path}", self.base)).header("Authorization", format!("Bot {}", self.token));
         }
         let zone = iana_time_zone::get_timezone().unwrap_or_else(|_| "UTC".into());
         let about = base64::engine::general_purpose::STANDARD.encode(self.properties.to_string());
         self.http
-            .request(method, format!("https://discord.com/api/v9{path}"))
+            .request(method, format!("{}/v9{path}", self.base))
             .header("accept", "*/*")
             .header("accept-language", "en-US")
             .header("priority", "u=1, i")

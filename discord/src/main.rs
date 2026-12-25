@@ -44,6 +44,7 @@ macro_rules! log {
 
 mod bridge;
 mod discord;
+mod dropthread;
 mod gamelink;
 mod keywatch;
 mod nova;
@@ -206,7 +207,7 @@ impl Cfg {
 
 /// Whether an address is a plain web address on this PC itself: 127.0.0.1,
 /// localhost or [::1], with no name and password in it.
-fn on_this_pc(address: &str) -> bool {
+pub fn on_this_pc(address: &str) -> bool {
     let Ok(url) = reqwest::Url::parse(address) else { return false };
     // The parsed host is already in one spelling: lower case, an IPv4 address in dotted form.
     let local = matches!(url.host_str(), Some("127.0.0.1" | "localhost" | "[::1]"));
@@ -320,6 +321,11 @@ fn main() {
                     "image" => {
                         let (shape, quality, prompt) = text::image_words(&word("text"));
                         json!({ "shape": shape, "quality": quality, "prompt": prompt })
+                    }
+                    "drop" => json!(crate::dropthread::is_command(&ask["message"])),
+                    "dropwords" => {
+                        let answer = ask["failed"].as_str().map_or_else(|| Ok(ask["answer"].clone()), |why| Err(why.to_string()));
+                        json!(crate::dropthread::words(&answer, ask["topic"].as_str()))
                     }
                     "yesno" => json!(text::yes_or_no(&word("text"))),
                     "question" => json!(text::ok_question(ask.get("call"), ask["reason"].as_str(), 5)),

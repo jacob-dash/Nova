@@ -408,7 +408,7 @@ pub fn help_text(calls: bool) -> String {
     if calls {
         out.push(format!("\n**{}**\n{}", HELP_CALLS.0, HELP_CALLS.1.join("\n")));
     }
-    out.push("\n`!help` - this list".to_string());
+    out.push("\n`!drop` - in the channel of a tracked 4chan thread: stops tracking it and deletes the channel\n`!help` - this list".to_string());
     out.push("Commands are for you only. PC information and your own IP require our DM; public lookups, pictures and reminders also work in channels I can read. Due reminders come to our DM. To talk to me in a channel, mention me or reply to me.".to_string());
     out.join("\n")
 }
