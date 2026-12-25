@@ -12,7 +12,8 @@
                                   right answer is "nothing found",
                        "asof": id of the question itself when it was really asked, else null}]
 
-The rows go into a throwaway PostgreSQL schema (dropped at exit), never the live one. Each question is asked as
+The rows go into a throwaway PostgreSQL schema (nova_test_msearch_<pid>_..., dropped at exit; after a killed run drop
+it by hand, it holds the conversations), never the live one. Each question is asked as
 it is in use: only what was said before it exists, and the question itself is the newest line. A result is right
 when its line lies in the right conversation. Only numbers and question ids are printed; --show adds the results'
 line ids. --old measures the search as it was until 2026-12-25; --down the answer while PostgreSQL is away.
@@ -132,6 +133,8 @@ def main():
     parser.add_argument("--down", action="store_true")
     parser.add_argument("--show", action="store_true")
     args = parser.parse_args()
+    if args.old and args.by == "recall":
+        parser.error("--old measures the search only")
     folder = Path(args.folder)
     corpus = json.loads((folder / "corpus.json").read_text(encoding="utf-8"))
     questions = [q for q in json.loads((folder / "questions.json").read_text(encoding="utf-8"))
@@ -143,7 +146,7 @@ def main():
 
         def search(q, now):
             if args.by == "recall":
-                return [{"id": ids.get((round(ts, 3), content), -1)} for ts, _, content in recall.find(memory, q["question"])]
+                return [{"id": ids.get((round(ts, 3), content), -1)} for ts, _, content in recall.find(memory, q["question"], now=now)]
             text = q[args.by]
             return old_search(memory, text) if args.old else memory.search(text, in_turn=True, now=now)
 
