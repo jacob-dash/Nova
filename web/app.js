@@ -38,6 +38,12 @@ function tellWall() {
   }, '*');
 }
 
+// The wall passes this on to the Stream Deck and the left strip. Said at the click, before the microphone is
+// open (that takes up to a second), so they change with the button; GET /api/mic puts them right if it fails.
+function tellMic(on) {
+  if (window.parent !== window) window.parent.postMessage({ nova: 'mic', on }, '*');
+}
+
 Avatar.activity = () => {
   if (hearing) return 'listening';
   if (approvals.size) return 'asking';
@@ -464,10 +470,12 @@ function micOff() {
 // under the gear holds what you asked for, since switching on takes a moment.
 // The promise it gives never rejects: whatever went wrong is put up as a note here, for every caller
 // (the button, the box, the mic key, the start of the page).
-function setMic(on) {
+function setMic(on, quiet = false) {   // quiet: another page of hers took the listening over, so she still listens
+  if (!quiet) tellMic(on);
   $('opt-mic').checked = on;
   localStorage.setItem('opt-mic', on ? '1' : '0');
   return new Promise((done) => done(on ? micOn() : micOff()))
+    .then(() => { if (on && !mic) tellMic(false); })   // blocked, or switched off again meanwhile
     .catch((e) => { addNote(`The microphone could not be switched ${on ? 'on' : 'off'}: ${e.message}`); });
 }
 
@@ -1110,10 +1118,10 @@ function onEvent(ev) {
     // The mic key, or another page switching on: her mic is one switch across her pages (server.py mic_key).
     case 'mic_set':
       if (!!ev.on !== $('opt-mic').checked || (ev.on && !mic)) {
-        if (ev.quiet) setMic(!!ev.on); else toggleMic(!!ev.on);
+        if (ev.quiet) setMic(!!ev.on, true); else toggleMic(!!ev.on);
       }
       break;
-    case 'mic_shared': micShared = !!ev.listening; refreshState(); break;
+    case 'mic_shared': micShared = !!ev.listening; tellMic(micShared); refreshState(); break;
     // The stop key ("stop_hotkey", from any window: plugins/hotkeys.py). The server
     // ends the reply itself; here her voice stops and what she had not yet said
     // is dropped, so the 'done' that follows does not speak the rest of it.
@@ -1653,14 +1661,22 @@ async function init() {
     if (!e.target.closest('#settings, #btn-settings')) toggleSettings(false);
   });
 
-  // Inside the Market Wall's window she covers the stocks; this button hands the window back to them.
+  // Inside the Market Wall's window she covers the stocks; this button hands the window back to them. A wall
+  // that shows her beside its own buttons (docked) has one for that, and hers goes away.
   if (window.parent !== window) {
     $('btn-wall').hidden = false;
     $('btn-wall').addEventListener('click', () => window.parent.postMessage('show-wall', '*'));
     setInterval(tellWall, 2000);
     // The wall says whether she is the one showing; behind the charts she is not drawn.
     addEventListener('message', (event) => {
+      if (event.source === window.parent && event.data?.wall === 'mic') {
+        // The mic key on the Stream Deck, passed on by the wall. Off is off on every page of hers, as her mic button does it.
+        if (event.data.on) toggleMic(true);
+        else if (!mic && micShared && ws?.readyState === WebSocket.OPEN) ws.send(JSON.stringify({ type: 'mic_off' }));
+        else toggleMic(false);
+      }
       if (event.source === window.parent && event.data?.wall === 'view') {
+        $('btn-wall').hidden = !!event.data.docked;
         Avatar.setVisible(!!event.data.shown);
         wallShown = !!event.data.shown;
         reportMic();
