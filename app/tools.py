@@ -8,7 +8,7 @@ import subprocess
 import time
 from pathlib import Path
 
-from . import models, newsmap, outputs, t3, t3_queue, tool_families, toolkit, web
+from . import memory_search, models, newsmap, outputs, t3, t3_queue, tool_families, toolkit, web
 
 ROOT = Path(__file__).resolve().parent.parent
 PLUGINS = ROOT / "plugins"   # add-on tools: one .py file each, see toolkit.py
@@ -105,8 +105,8 @@ TOOLS = [
     ),
     _fn(
         "search_memory",
-        "Search older conversations with the user for something no longer in view.",
-        {"query": ("string", "Keywords to look for")},
+        "Search older conversations no longer in view.",
+        {"query": ("string", "Keywords; other names with a slash (bike/bicycle); any time named")},
         ["query"],
     ),
     _fn(
@@ -1063,12 +1063,15 @@ async def run_tool(name: str, args: dict, memory, cfg) -> str:
             ok = memory.delete_fact(int(args["memory_id"]))
             return "Forgotten." if ok else "No memory with that id."
         if name == "search_memory":
-            hits, facts = memory.search(args["query"]), memory.search_facts(args["query"])
+            hits = await asyncio.to_thread(memory.search, args["query"], 6, in_turn=True)
+            facts = memory.search_facts(args["query"])
             if not hits and not facts:
-                return "Nothing found in your memories or past conversations."
+                return ("Nothing found in your memories or past conversations. If it may have been called something "
+                        "else, search once more with other words for it.")
             return "\n".join([f"Memory #{f['id']}: {f['text'][:400]}" for f in facts] + [
                 f"[{time.strftime('%Y-%m-%d %H:%M', time.localtime(h['ts']))}] "
-                f"{h['role']}: {h['content'][:400]}"
+                f"{h['role']}: {memory_search.excerpt(h['content'], h['at'])}"
+                + (f"\n  {h['reply']['role']}: {h['reply']['content'][:300]}" if h["reply"] else "")
                 for h in hits
             ])
         return f"Unknown tool '{name}'."

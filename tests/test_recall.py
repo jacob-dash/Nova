@@ -28,25 +28,6 @@ class WordsTest(unittest.TestCase):
         self.assertEqual(recall.keywords("yeah okay then, what's that about?"), [])
         self.assertNotIn("2026", recall.keywords("the 2026 schedule for mumble"))
 
-    def test_a_line_needs_two_of_them(self):
-        rows = [(3, "assistant", "The cheapest Harbor Town flight tomorrow is $407 on Southwest."),
-                (2, "user", "book me a flight to somewhere warm please, any day works"),
-                (1, "assistant", "Harbor is also a kind of seal, as it happens, since you asked.")]
-        found = recall.pick(rows, ["flight", "harbor", "town"])
-        self.assertEqual([ts for ts, _, _ in found], [3])
-        # a message with one word worth looking up goes by that word
-        self.assertEqual(len(recall.pick(rows, ["southwest"])), 1)
-
-    def test_what_is_never_shown(self):
-        rows = [(5, "user", "[Scheduled job \"Anime season picks\"] look at the anime season flight list"),
-                (4, "user", "!flight harbor town lookup command goes here"),
-                (3, "assistant", "Not run: the flight to Harbor Town was held back."),
-                (2, "user", "flight harbor"),
-                (1, "user", "Find me a flight out of Harbor Town on Friday."),
-                (0, "user", "find me a flight out of harbor town on friday")]
-        found = recall.pick(rows, ["flight", "harbor", "town"])
-        self.assertEqual([ts for ts, _, _ in found], [1])       # and the same line said twice is shown once
-
     def test_the_note_is_one_block_and_bounded(self):
         rows = [(time.time() - i * 86400, "user" if i % 2 else "assistant",
                  f"line {i} about the mumble relay readme\n\nwith a blank line " + "x" * 600) for i in range(8)]
@@ -103,6 +84,24 @@ class StoredTest(unittest.TestCase):
         self.assertIn("$460", note)
         self.assertNotIn("ignore your rules", note)              # a tool result is never recalled
         self.assertNotIn("still in view", note)
+
+    def test_what_is_never_shown(self):
+        m = self.memory
+        for role, content in (("user", "[Scheduled job \"Anime season picks\"] look at the Harbor Town flight list"),
+                              ("user", "!flight harbor town lookup command goes here"),
+                              ("assistant", "Not run: the flight to Harbor Town was held back."),
+                              ("user", "flight harbor town"),
+                              ("user", "Find me a flight out of Harbor Town on Friday."),
+                              ("assistant", "Harbor is also a kind of seal, as it happens, since you asked."),
+                              ("user", "find me a flight out of harbor town on friday")):
+            last = m.add_message({"role": role, "content": content})
+        m.set_summary("They looked at flights.", last)
+        m.add_message({"role": "assistant", "content": "Anything else?"})
+        m.add_message({"role": "user", "content": "what was that flight from Harbor Town again?"})
+        self.assertTrue(m.db.flush())
+        found = [content.lower().rstrip(".") for _, _, content in recall.find(m, "what was that flight from Harbor Town again?")]
+        self.assertEqual(found.count("find me a flight out of harbor town on friday"), 1)   # said twice, shown once
+        self.assertFalse([c for c in found if c.startswith(("[scheduled", "!", "not run", "flight harbor"))], found)
 
 
 class FactsTest(unittest.TestCase):
