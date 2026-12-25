@@ -2675,7 +2675,7 @@ mod tests {
             let cfg = Cfg { set, token: String::new(), bot_token: String::new(), owner: OWNER.into(), here: at("here"), root: at("root"), home: at("home"), work: at("work"), env_file: at("env"), log_file: at("log"), nova: address.clone() };
             let (notices, _noticed) = mpsc::unbounded_channel();
             let app = Rc::new(App { nova: Nova::new(address.clone(), notices), cfg, web: reqwest::Client::new(), user: RefCell::new(None), bot: RefCell::new(None), test: None, voice: false, st: RefCell::new(State::default()) });
-            let mut msg = json!({ "id": "9", "channel_id": HERE, "guild_id": "55", "content": "!drop", "attachments": [], "author": { "id": OWNER } });
+            let mut msg = json!({ "id": "9", "channel_id": HERE, "guild_id": "55", "type": 0, "content": "!drop", "attachments": [], "author": { "id": OWNER } });
             for (key, value) in change.as_object().unwrap() {
                 msg[key] = value.clone();
             }
@@ -2707,6 +2707,7 @@ mod tests {
         for change in [
             json!({ "author": { "id": "100000000000000002" } }),
             json!({ "content": "!drop it" }),
+            json!({ "type": 18 }), // a Discord thread the owner named !drop
             json!({ "content": "!Drop" }),
             json!({ "content": "please !drop" }),
             json!({ "content": "!drops" }),

@@ -623,8 +623,9 @@ function helpText(calls) {
 
 // ---- !drop: the owner, in the Discord channel of a tracked 4chan thread. The thread tracker stops relaying it and
 // deletes the channel, if it is one it made. The same as discord/src/dropthread.rs, which says more.
-/** Whether a message is the command: exactly !drop, with nothing else in it. attachments is how many it has. */
-const isDrop = (content, attachments) => content === '!drop' && !attachments;
+/** Whether a message is the command: exactly !drop, with nothing else in it, typed as a message or a reply (the two
+ *  libraries name those by number and by word). attachments is how many it has. */
+const isDrop = (content, attachments, type) => content === '!drop' && !attachments && [0, 19, 'DEFAULT', 'REPLY'].includes(type);
 
 /** What to say in the channel, null for nothing. failed: why the tracker gave no answer, if it gave none. */
 function dropWords(answer, failed, topic) {
@@ -651,9 +652,11 @@ function privateLookup(name, rest) {
   return ['wifi', 'webcam', 'metadata', 'breaches', 'investigations', 'research', 'researchjob', 'briefing', 'brief', 'claudeusage', 'weblogin', 'keys', 'calendar', 'reminders', 'unremind'].includes(name) || (name === 'ip' && !rest.trim());
 }
 
+const dropsSeen = new Set();     // both her accounts read a server's messages
 /** !drop, from the owner (every caller is past the owner check). Silent where no tracked thread is. */
 async function dropThread(msg) {
-  if (!msg.guildId) return;
+  if (!msg.guildId || dropsSeen.has(msg.id)) return;
+  dropsSeen.add(msg.id);
   let answer = null, failed = '', asked = false;
   try {
     const url = (SET.DISCORD_THREAD_TRACKER_URL || 'http://127.0.0.1:8875').replace(/\/+$/, '');
@@ -2807,7 +2810,7 @@ async function main(test = null, helper = null, lines = null) {
       signedIn.on(Events.MessageCreate, (msg) => {
         // Nobody but the owner is answered, anywhere.
         if (msg.author.id !== OWNER) return;
-        if (isDrop(msg.content, msg.attachments.size)) return dropThread(msg);
+        if (isDrop(msg.content, msg.attachments.size, msg.type)) return dropThread(msg);
         const text = msg.content.trim();
         const shared = sharedIn(msg);     // pictures count in the owner's DM, and in a server when she is mentioned
         if (msg.guildId) {
@@ -2873,7 +2876,7 @@ async function main(test = null, helper = null, lines = null) {
   client.on('messageCreate', (msg) => {
     if (helper) return;     // nova-bridge reads what is written and passes on what is for the call
     if (msg.author.id !== OWNER) return;
-    if (isDrop(msg.content, msg.attachments.size)) return dropThread(msg);
+    if (isDrop(msg.content, msg.attachments.size, msg.type)) return dropThread(msg);
     const text = msg.content.trim();
     // Pictures count in the owner's DM, where a message that is nothing but
     // one is let through, and elsewhere only when she is mentioned.
