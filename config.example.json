@@ -87,6 +87,7 @@
   "carry_outside_caution": true,
   "free_page_reads": true,
   "command_timeout_seconds": 120,
+  "subdomainfinder_key_file": "",
   "virustotal_key_file": "",
   "urlscan_key_file": "",
   "shodan_key_file": "",

@@ -60,7 +60,7 @@ GROUPS = {
     "Web reading, research and knowledge": ["knowledge", "mcp_client", "research", "research_safety",
                                             "site_reader", "source_research"],
     "OSINT, people and domains": ["domain_tools", "github_contacts", "operations", "osint_discovery",
-                                  "osint_lookups", "people_search", "public_records", "sherlock"],
+                                  "osint_lookups", "people_search", "public_records", "sherlock", "subdomain_finder"],
     "Travel": ["flights", "stays"],
     "Games (Minecraft, Hytale)": ["hytale_nova", "minecraft_nova", "minecraft_stash"],
     "Mail, calendar, briefings and jobs": ["job_search", "mailspring", "morning_brief", "reminders", "weather"],

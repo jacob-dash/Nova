@@ -84,7 +84,7 @@ SOURCES = {
     # bios, hotel and car listings, DNS/TXT/certificate names an outside domain's owner picked, and
     # imported recordings' transcripts (a YouTube or Loom video is a stranger's words)
     "discord_relays", "wireless_network_info", "ip_reputation", "blackbird_account_search", "hotels",
-    "car_rental", "find_subdomains", "map_domain_hosts", "email_domain_info", "microsoft_tenant_lookup",
+    "car_rental", "find_subdomains", "subdomain_scan", "map_domain_hosts", "email_domain_info", "microsoft_tenant_lookup",
     "recording_import",
     # agents' reports and the pages of apps they built (team evidence, screen checks); ledger rows any committer wrote
     "team_finish", "ui_check", "verify_ledger",
@@ -194,7 +194,7 @@ HARMLESS = {
     "check_calendar", "check_email", "coding_agents", "crawl_site", "crypto_wallet_lookup", "daily_briefing",
     "discord_archive", "discord_public_search", "discord_user_lookup", "dnssec_observe", "domain_email_search",
     "dork_queries", "email_account_check", "email_domain_info", "expand_url", "expand_url_remote",
-    "extract_web_data", "find_files", "find_subdomains", "flights", "get_weather", "github_contact_emails",
+    "extract_web_data", "find_files", "find_subdomains", "subdomain_scan", "flights", "get_weather", "github_contact_emails",
     "github_identity_links", "gravatar_profile", "harvest_domain", "hotels", "hytale_module_guide",
     "hytale_modules", "import_burp_report", "infostealer_exposure", "inspect_file_metadata", "inspect_url_private",
     "investigation", "investigation_item", "ip_information", "ip_reputation", "job_search", "knowledge_search",
@@ -261,7 +261,7 @@ OUTBOUND = {
     "browser_control": ("url", "text"), "expand_url": ("url",), "expand_url_remote": ("url",),
     "capture_public_page": ("url",), "web_archive": ("url",), "youtube_transcript": ("query",),
     "site_fingerprint": ("query",), "github_contact_emails": ("url",), "reverse_image_search": ("image_url",),
-    "whois_lookup": ("domain",), "find_subdomains": ("domain",), "map_domain_hosts": ("domain", "hosts"),
+    "whois_lookup": ("domain",), "find_subdomains": ("domain",), "subdomain_scan": ("domain",), "map_domain_hosts": ("domain", "hosts"),
     "dnssec_observe": ("domain",), "domain_email_search": ("domain",), "harvest_domain": ("domain",),
     "email_domain_info": ("target",), "microsoft_tenant_lookup": ("query",), "osint_lookup": ("target",),
     "oracle_research": ("query",), "crawl_site": ("url", "urls"), "extract_web_data": ("urls",),
