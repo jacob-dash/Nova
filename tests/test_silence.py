@@ -244,9 +244,13 @@ class ReminderTimelines(Turns):
         items.append(dict(id=len(items) + 1, text=text, due=time.time() - ago, repeat="", created=0, **more))
         reminders._save(self.ctx, items)
 
-    async def clock(self, seconds=0.3):
+    async def clock(self, seconds=0.3, until=None):
+        """Runs the clock: until `until` holds (at most 10 s, for a busy PC), then `seconds` more for what must not come."""
         with patch.object(reminders, "CHECK_SECONDS", 0.01):
             task = asyncio.create_task(reminders.watch(self.ctx))
+            end = time.monotonic() + 10
+            while until and not until() and time.monotonic() < end:
+                await asyncio.sleep(0.01)
             await asyncio.sleep(seconds)
             task.cancel()
             await asyncio.gather(task, return_exceptions=True)
@@ -338,7 +342,7 @@ class ReminderTimelines(Turns):
             self.here, self.model = here, model
             self.add(f"R{n}")
             want.append(f"R{n}")
-            await self.clock(0.12)
+            await self.clock(0.12, until=lambda: not self.left())
         notices = " ".join(str(e.get("notice")) for e in self.shown if e.get("type") == "unprompted")
         for n, name in enumerate(want):
             by_voice = n % 4 == 0
