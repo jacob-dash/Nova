@@ -137,24 +137,24 @@
   <!-- Stays empty while she can speak; shows her line only when her voice is off. -->
   <div id="caption" aria-live="polite"></div>
 
-  <!-- Shown while a picture is dragged over the window. -->
-  <div id="drop-hint" hidden><span>Drop it to show her</span></div>
+  <!-- Shown while a picture or file is dragged over the window. -->
+  <div id="drop-hint" hidden><span>Drop it for her</span></div>
 
   <div id="bar">
     <div id="nameplate"><span id="name">…</span><span id="state">waking up</span></div>
     <form id="composer">
-      <!-- Pictures waiting to go with your next message. -->
+      <!-- Pictures and files waiting to go with your next message. -->
       <div id="attachments" hidden></div>
       <button type="button" id="btn-mic" title="Turn hands-free listening on or off (Mouse Button 5, from any window)" aria-label="Microphone">
         <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="9" y="3" width="6" height="11" rx="3"/><path d="M5 11a7 7 0 0 0 14 0M12 18v3"/></svg>
       </button>
-      <button type="button" id="btn-image" class="tool-btn" title="Show her a picture (you can also paste one or drop it anywhere)" aria-label="Attach a picture">
+      <button type="button" id="btn-image" class="tool-btn" title="Give her a picture, or a PDF, DOCX, LOG, TXT or MD file to read (you can also paste or drop it anywhere)" aria-label="Attach a picture or file">
         <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="3"/><circle cx="8.5" cy="9.5" r="1.6"/><path d="M21 15l-5-5-9 9"/></svg>
       </button>
       <button type="button" id="btn-screen" class="tool-btn" title="Let her look at all your monitors right now" aria-label="Show her your screens">
         <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="2.5" y="4" width="19" height="12" rx="2"/><path d="M8 20h8M12 16v4"/></svg>
       </button>
-      <input type="file" id="file-image" accept="image/*" multiple hidden>
+      <input type="file" id="file-image" accept="image/*,.pdf,.docx,.log,.txt,.md,application/pdf,application/vnd.openxmlformats-officedocument.wordprocessingml.document,text/plain,text/markdown" multiple hidden>
       <textarea id="input" rows="1" placeholder="Say something…"></textarea>
       <button type="submit" id="btn-send" data-tv-autofocus title="Send" aria-label="Send">
         <svg class="icon-send" viewBox="0 0 24 24" aria-hidden="true"><path d="M21 3L10 14M21 3l-7 18-4-7-7-4z"/></svg>

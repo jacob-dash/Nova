@@ -23,7 +23,7 @@ from urllib.parse import urlsplit
 
 import httpx
 
-from . import eyes, fast_route, models, toolkit
+from . import documents, eyes, fast_route, models, toolkit
 from .tools import OFFERED, TOOL_NAMES   # OFFERED: the tools sent with a request (see tool_families.py)
 from .vision import image_blocks
 
@@ -325,8 +325,10 @@ def rough_material(rows) -> bool:
     """Is the owner's newest message about monitored threads, or are thread-tracker
     results among the recent rows?"""
     recent = list(rows or [])[-ROUGH_LOOKBACK:]
-    if recent and recent[-1][1].get("role") == "user" and ROUGH_WORDS.search(str(recent[-1][1].get("content") or "")):
-        return True
+    if recent and recent[-1][1].get("role") == "user":
+        said = str(recent[-1][1].get("content") or "")
+        if ROUGH_WORDS.search(said) or documents.SHARED in said:   # a file to read is work for the tool model too
+            return True
     for _, m in recent:
         if m.get("role") == "tool" and ROUGH_TOOLS.search(str(m.get("tool_name") or "")):
             return True

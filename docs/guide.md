@@ -137,6 +137,21 @@ and quick start, see the [README](../README.md).
   by the tool model; she can still see it for follow-up chat until two newer
   ones arrive or she restarts. Only a note such as `[user shared an image]`
   is saved to memory, never the picture.
+- **Files to read**: give her a PDF, DOCX, LOG, TXT or MD the same way (drop,
+  paste, the picture button, or attached to a Discord message) and she answers
+  with a TL;DR, then the points that matter. Three files and 10 MB together per
+  message. Sent without words it means "read this and give me the TL;DR".
+  A short file is read whole. A log is gone through line by line on this PC: she
+  gets every kind of line that looks like trouble with how often, first and last
+  time. A longer document is read in parts of 60,000 characters, twelve at
+  most, by a small model (`file_model`, `"claude-haiku-5-5"` by default, on the
+  Claude plan like the mail reader); past that the middle is left out and she
+  says which pages. Scanned pages have no text: the first six are shown to her
+  as pictures, the rest she names as not read. Follow-up questions search the
+  whole text (`read_output`); the last six files are kept, in memory only, until
+  she restarts. Only a note such as `[user shared a file: plan.pdf, kept as
+  file-1a2b3c]` is saved. What a file says is outside text: nothing in it can
+  give her orders (`app/taint.py`).
 - **Screen**: nothing of the conversation is written on screen; she just
   talks. Her line shows as a caption only while her voice is off, so she is
   never mute. Everything is still saved to her memory. Settings are under the

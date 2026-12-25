@@ -8,10 +8,10 @@ from app import outputs, toolkit
 
 @toolkit.tool(
     "read_output",
-    "Read more of a long tool result that was shortened: search it for words, or show it from a line number. "
-    "The shortened result names its id (out1, out2, ...).",
+    "Read more of a long tool result that was shortened, or of a file the user shared: search it for words, or show it from a "
+    "line number. The shortened result or the file's note names its id (out1, file-1a2b3c, ...).",
     {
-        "id": ("string", "The kept output's id, as the shortened result gave it (e.g. out3)"),
+        "id": ("string", "The id, as the shortened result or the file's note gave it (e.g. out3)"),
         "query": ("string", "Optional. Words to find; the best-matching lines come back with a line either side"),
         "line": ("integer", "Optional. Show the output from this line number on"),
     },

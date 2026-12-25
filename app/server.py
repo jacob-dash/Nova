@@ -44,6 +44,7 @@ from . import captcha, instant_commands, live_control, monitor_client, recall, u
 from . import trigger_sources, triggers
 from . import t3_digest, tracked_channel
 from . import context_budget
+from . import documents, outputs
 from .sphere_kit import build_info, health, write_atomic, write_json
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -78,6 +79,8 @@ user_model = usermodel.UserModel(ROOT / 'data')      # what she has concluded ab
 rules = approvals.Rules(ROOT / 'data', CFG)         # deny rules, always-allow, the wait for an answer (app/approvals.py)
 on_usage(memory.add_usage)  # every model call logs its tokens and estimated cost
 voice = Voice(CFG)
+recent_passages = documents.Recent(keep=12, instead=True)  # what she looked up in them (read_output)
+recent_files = documents.Recent()  # what the files of the last few messages say; memory only as well
 recent_images = vision.Recent()  # pictures of the last few messages; memory only, never stored
 turn_lock = asyncio.Lock()
 # No /docs, /redoc or /openapi.json: the docs page loads scripts from a CDN into
@@ -457,6 +460,12 @@ def summarize_later():
 _cli_tasks = set()
 
 
+def shown_rows() -> list:
+    """The conversation as she is shown it: a shared file's text stands with its message for a while
+    (app/documents.py), and is not in her memory."""
+    return recent_passages.shown(recent_files.shown(memory.context_rows()))
+
+
 def ready_cli(delay=0.0):
     """With "backend": "cli", keep the Claude CLI process running and in step
     with the conversation between turns, so a reply never waits on it."""
@@ -466,7 +475,7 @@ def ready_cli(delay=0.0):
     async def go():
         await asyncio.sleep(delay)
         await cli.prepare(
-            CFG, system_prompt, memory.context_rows, turn_lock.locked,
+            CFG, system_prompt, shown_rows, turn_lock.locked,
             lambda: recent_images.for_rows(memory.context_rows()),
         )
 
@@ -714,7 +723,7 @@ class Session:
         await self.cancel()
 
     async def run_turn(self, user_text=None, nudge=None, tools=True, images=None, screens=False, delivery=None,
-                       quoted=None):
+                       quoted=None, files=None):
         """One turn. Returns a TurnEnd: whether she got her words out, and if not, why."""
         end = TurnEnd()
         try:
@@ -753,8 +762,32 @@ class Session:
                     self.wary = self.wary or self.job is None
                     self.seen += [quoted]
                     self.sources.append("(quoted)")
+                shared, scans, file_note = "", [], ""
+                if user_text and files:
+                    self.keep = True   # reading a long file is work: talk meanwhile waits for it (hear)
+                    try:
+                        shared, scans, file_note, own = await self._read_files(files, said if quoted else user_text)
+                    except asyncio.CancelledError:   # stopped, or the owner wrote again: she still knows what was sent
+                        memory.add_message({"role": "user", "content": f"{user_text}\n{documents.note_for((name, '') for name, _ in files)}"})
+                        raise
+                    if shared or scans:
+                        # Whoever wrote the file is not the owner: from here on this is a turn that has read outside text.
+                        self.tainted = True
+                        self.seen.append(own)
+                        self.sources.append("(file)")
+                    images, screens = list(images or [])[:vision.MAX_IMAGES] + scans, False
                 self.turn_log, self.skills_used, self.last_reply = [], [], ""
-                if user_text and images:
+                if file_note:
+                    # The note is stored; what the file says is only shown to her (shown_rows).
+                    note = vision.note_for(images) if images else ""
+                    row = memory.add_message({"role": "user", "content": "\n".join(p for p in (user_text, file_note, note) if p)})
+                    if images:
+                        recent_images.add(row, images)
+                    if shared:
+                        recent_files.add(row, shared, own)
+                    if shared or scans:
+                        note_outside(row, True, "(file)")
+                elif user_text and images:
                     if screens:
                         self.last_screen_at = time.time()
                     # Only a note about the pictures is stored; she sees the real
@@ -765,7 +798,7 @@ class Session:
                 elif user_text:
                     row = memory.add_message({"role": "user", "content": user_text})
                 if quoted:
-                    note_outside(row, True, "(quoted)")
+                    note_outside(row, True, "(file)" if shared or scans else "(quoted)")
                     user_text = said   # the tool hint (tools.suggest) reads the owner's own words only
                 if user_text and self.job is None:
                     trigger_sources.push("chat", user_text)   # keyword triggers on what the owner says (app/triggers.py)
@@ -804,7 +837,7 @@ class Session:
 
     async def _respond(self, nudge, tools=True, shared_images=(), delivery=None, user_text=None):
         # The nudge (unprompted chatter) is shown to the model but never stored.
-        rows = memory.context_rows()
+        rows = shown_rows()
         note = delivery_context(delivery)
         if tools and user_text:
             # An on-demand tool that clearly fits this message is named, so she
@@ -880,6 +913,32 @@ class Session:
                 return
             turn.add_results(*await self._run_tools(calls, shared_images=shared_images))
 
+    async def _read_files(self, files, asked):
+        """Files the owner shared ([(name, bytes)]): (what they say, scanned pages as pictures, the note to store,
+        what of it are the files' own words: an address a helper model wrote down is not one the file holds)."""
+        said, scans, names, own = [], [], [], []
+        await self.send(type="files", names=[name for name, _ in files])
+        see = models.can_see(CFG, "tools")
+        for name, data in files:
+            try:
+                found = await documents.extract(name, data, pictures=see)
+            except documents.Unreadable as e:
+                names.append((name, None))
+                said.append(f"The file {name} could not be read: {e}. Tell the user.")
+                await self.send(type="error", message=f"Couldn't read {name}: {e}.")
+                continue
+            key = await asyncio.to_thread(outputs.keep_file, name, found["text"])
+            names.append((name, key))
+            room = documents.SCANNED_PAGES - len(scans)
+            if len(found["images"]) > room:
+                found["notes"].append(f"But of these pictures the last {len(found['images']) - room} are left out, too many at once: NOT read.")
+            said.append(await documents.digest(CFG, found, name, key, asked, complete_once))
+            if not found.get("helped"):
+                own.append(said[-1])
+            for picture in found["images"][:room]:
+                scans.append(await asyncio.to_thread(vision.from_scan, picture["data"], CFG, f"{name}, page {picture['page']}:"))
+        return "\n\n".join(said + [documents.HOW]), scans, documents.note_for(names), "\n\n".join(own)
+
     def _lead_in(self):
         """One of LEAD_INS, not the one used last."""
         last = getattr(self, "_last_lead_in", None)
@@ -920,11 +979,14 @@ class Session:
             if not ok:
                 self.sequence_failed = True
             item = companion.get('activity', call['id'])
-            companion.put('activity', dict(item, state='done' if ok else 'failed', result=text[:12000]))
+            # What a shared file says is not stored: a stub is, and the passage is shown to her from memory.
+            passage = real['name'] == 'read_output' and str(real['args'].get('id')).strip().startswith('file-')
+            kept = documents.passage_stub(real['args']) if passage and ok else text
+            companion.put('activity', dict(item, state='done' if ok else 'failed', result=kept[:12000]))
             if ok and real['name'] not in {'run_routine', 'save_routine', 'where_were_we', 'quiet_company', 'ongoing_topic', 'edit_memory', 'remember', 'forget'}:
                 self.successful_steps.append(dict(tool=real['name'], args=real['args']))
             if not nested:   # what the skill review reads afterwards (app/skills.py)
-                self.turn_log.append(dict(tool=real['name'], args=real['args'], ok=ok, result=text[:600],
+                self.turn_log.append(dict(tool=real['name'], args=real['args'], ok=ok, result=kept[:600],
                                           outside=taint.brings_outside_text(real['name'], text, real['args'])))
                 if ok and real['name'] == 'skill' and str(real['args'].get('action')).lower() == 'view':
                     self.skills_used.append(skill_library.slug(real['args'].get('name')))
@@ -934,10 +996,12 @@ class Session:
                               origin=('nested' if nested else (self.remote or ('web' if self.web else 'page'))))
             row = None if nested else memory.add_message({
                 "role": "tool", "tool_name": call["name"],
-                "tool_call_id": call["id"], "content": text,
+                "tool_call_id": call["id"], "content": kept,
             })
             if row is not None:
                 note_outside(row, outside, real["name"])
+                if kept is not text:
+                    recent_passages.add(row, text)
             if shots:  # kept in memory only, never in the database
                 if row is not None:
                     recent_images.add(row, shots)
@@ -1120,8 +1184,11 @@ def outside_rows() -> list:
     """That text with where each piece came from: (tool name, text). A row from before a restart
     goes by the name it was stored under, so a use_tool or family call is an unknown source."""
     found = []
-    for row, message in memory.context_rows():
+    for row, message in shown_rows():
         role, content = message.get("role"), str(message.get("content") or "")
+        filed = role == "user" and documents.is_note_of_read(content)
+        if row in recent_files.own:
+            content = recent_files.own[row]
         if row in _ROW_OUTSIDE:
             outside = _ROW_OUTSIDE[row]
         elif role == "tool":
@@ -1131,9 +1198,9 @@ def outside_rows() -> list:
             outside = (taint.brings_outside_text(name, content) or name == "use_tool" or bool(getattr(entry, "family", None))) \
                 and not content.startswith("Not run:")
         else:
-            outside = role == "user" and QUOTED_NOTE in content
+            outside = role == "user" and (QUOTED_NOTE in content or filed)   # filed: a resumed CLI session still knows the file
         if outside:
-            source = _ROW_SOURCE.get(row) or (str(message.get("tool_name") or "?") if role == "tool" else "(quoted)")
+            source = _ROW_SOURCE.get(row) or (str(message.get("tool_name") or "?") if role == "tool" else "(file)" if filed else "(quoted)")
             found.append((source, content[:200000]))
     return found
 
@@ -1422,7 +1489,25 @@ async def websocket(ws: WebSocket):
             kind = msg.get("type")
             if kind in ("user", "touch", "approval"):
                 toolkit.ctx.last_heard = time.time()  # they are here (see plugins/reminders.py)
-            if kind == "user" and (msg.get("images") or msg.get("screen")):
+            if kind == "user" and msg.get("files"):
+                # A PDF, DOCX, log or text file dropped or picked on the page, or sent in Discord (app/documents.py).
+                # Pictures may come with it. It is read inside her turn, so Stop ends the reading too.
+                try:
+                    files = await asyncio.to_thread(documents.from_message, msg["files"])
+                    images = None
+                    if msg.get("images"):
+                        if not models.can_see(CFG, "tools"):
+                            raise ValueError("the tool model is not set to see pictures (Models, under the gear)")
+                        images = await asyncio.to_thread(vision.from_upload, msg["images"], CFG)
+                except Exception as e:
+                    await session.send(type="error", message=f"Couldn't give her that: {e}.")
+                    await session.send(type="done")
+                    continue
+                if images:
+                    await session.send(type="images", images=vision.thumbs(images), screens=False)
+                await session.hear(user_text=str(msg.get("text") or "").strip() or documents.ASK, images=images, files=files,
+                                   quoted=msg.get("quoted") if isinstance(msg.get("quoted"), str) else None, delivery=msg.get('delivery'))
+            elif kind == "user" and (msg.get("images") or msg.get("screen")):
                 # Pictures dropped, pasted or picked on the page, or "look at my screens".
                 text, screens = str(msg.get("text", "")).strip(), bool(msg.get("screen"))
                 try:
@@ -1650,6 +1735,8 @@ async def status():
         "sleep_after_minutes": CFG.get("sleep_after_minutes", 3),
         "image_max_edge": int(CFG.get("image_max_edge") or vision.MAX_EDGE),
         "max_images": vision.MAX_IMAGES,
+        "max_files": documents.MAX_FILES,
+        "max_file_bytes": documents.MAX_BYTES,
         # busy: a reply under way on any page; waiting: messages queued behind it (api.spherein.space /v1/nova/status)
         "busy": busy(),
         "waiting": sum(len(getattr(s, "waiting", None) or ()) for s in sessions),

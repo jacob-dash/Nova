@@ -15,6 +15,14 @@ use tokio_tungstenite::tungstenite::Message;
 const LINE_WAIT: Duration = Duration::from_secs(15); // her /ws not open by then counts as failed
 const QUOTED_MOST: usize = 1500; // characters of a replied-to post that are passed on
 
+/// What comes with a message of the owner's, each as base64: pictures, and
+/// files with their names.
+#[derive(Default)]
+pub struct Given {
+    pub images: Vec<String>,
+    pub files: Vec<(String, String)>,
+}
+
 /// A part of her reply, as it arrives.
 pub enum Reply {
     /// A finished part: what she says before a tool, then after it.
@@ -238,12 +246,12 @@ impl Nova {
     /// Say text to her. Her reply arrives on the returned channel, part by
     /// part, and the channel closes when she is done. auto_approve false makes
     /// every tool that is not marked safe ask, as the page's switch does.
-    /// images: pictures that come with the message, each as base64.
+    /// given: the pictures and files that come with the message.
     /// quoted: the post of hers the message replies to, or "" for none. It
     /// travels in its own field, apart from the owner's words: such a post
     /// can hold anyone's text (a lookup result, an alert), and Nova must not
     /// take that for something the owner wrote.
-    pub async fn ask(self: &Rc<Self>, text: &str, auto_approve: bool, images: &[String], quoted: &str) -> Result<mpsc::UnboundedReceiver<Reply>> {
+    pub async fn ask(self: &Rc<Self>, text: &str, auto_approve: bool, given: &Given, quoted: &str) -> Result<mpsc::UnboundedReceiver<Reply>> {
         self.connect().await?;
         let (out, replies) = mpsc::unbounded_channel();
         // A reply still under way is cut off by the new message. Nova then sends a
@@ -253,8 +261,12 @@ impl Nova {
         let mut message = json!({ "type": "user", "text": text, "delivery": null });
         // Pictures go the way the page sends them: base64 in the same message.
         // Nova checks and shrinks them and shows them to her (app/vision.py).
-        if !images.is_empty() {
-            message["images"] = images.iter().map(|data| json!({ "data": data })).collect();
+        // Files (PDF, DOCX, logs, text) go the same way with their names; she reads them (app/documents.py).
+        if !given.files.is_empty() {
+            message["files"] = given.files.iter().map(|(name, data)| json!({ "name": name, "data": data })).collect();
+        }
+        if !given.images.is_empty() {
+            message["images"] = given.images.iter().map(|data| json!({ "data": data })).collect();
         }
         if let Some(quoted) = quoted_field(quoted) {
             message["quoted"] = json!(quoted);

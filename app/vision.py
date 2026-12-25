@@ -67,6 +67,13 @@ def from_upload(items, cfg) -> list:
     return images
 
 
+def from_scan(data, cfg, label) -> dict:
+    """A scanned page of a shared file (app/documents.py), already a JPEG of our own making."""
+    img = Image.open(io.BytesIO(base64.b64decode(data)))
+    img.load()
+    return _pack(img, cfg, label)
+
+
 def capture_screens(cfg) -> list:
     """One screenshot per monitor, ordered left to right. Blocking; run in a thread."""
     import mss
