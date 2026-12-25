@@ -24,6 +24,8 @@ NOTES = [
     "The user wants the shop report as a table.",
     "Robin likes jazz while cooking.",
     "The user wants the kitchen lamp dimmed after ten.",
+    "The user's name is Alex.",
+    "The hive inspector comes on February 9.",
 ]
 
 NOW = datetime(2026, 12, 24, 18, 0).timestamp()
@@ -245,6 +247,12 @@ class Asked(unittest.TestCase):
         for query in ("kitchen floor tiles delivery", "train to Lakeside ticket price", "does the user own a violin",
                       "zeppelin", "what does the user want", "and the", "December 3", ""):
             self.assertEqual(self.notes(query), [], query)
+
+    def test_a_question_of_small_words_or_a_date_still_finds_its_note(self):
+        for query in ("name", "user's name", "what is my name"):
+            self.assertEqual(self.notes(query), ["The user's name is Alex."], query)
+        self.assertEqual(self.notes("what does the user like"), ["Robin likes jazz while cooking."])
+        self.assertEqual(self.notes("February 9"), ["The hive inspector comes on February 9."])
 
     def test_notes_leave_the_word_table_alone(self):
         self.memory.search("kettle")
