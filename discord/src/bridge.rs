@@ -3,6 +3,7 @@
 // is handed to the call helper (bridge.mjs, started for the length of the call
 // and gone again afterwards), which is told what the owner writes meanwhile.
 use crate::discord::{run_gateway, Account, Event, Fatal};
+use crate::dropthread;
 use crate::nova::{Notice, Nova, Reply};
 use crate::polls::{self, Poll};
 use crate::text::{self, pieces, u16len, MESSAGE_ROOM};
@@ -1844,12 +1845,33 @@ impl App {
         }
     }
 
+    /// !drop from the owner. In the channel of a tracked 4chan thread the thread tracker stops relaying it and
+    /// then deletes the channel; there is an answer only when that did not work. Anywhere else: silence.
+    async fn drop_thread(&self, account: &Account, msg: &Value) {
+        let channel = id_text(&msg["channel_id"]);
+        if msg["guild_id"].is_null() || !self.first_time(msg["id"].as_str().unwrap_or("")) {
+            return;
+        }
+        let answer = dropthread::ask(&self.web, &self.cfg, &channel).await;
+        log!("!drop: {}", dropthread::for_log(&answer));
+        // Without an answer only the channel itself can tell whether it is a tracked thread's.
+        let topic = if answer.is_err() { account.channel(&channel).await.topic } else { None };
+        if let Some(words) = dropthread::words(&answer, topic.as_deref()) {
+            if let Err(e) = account.send(&channel, &words, true).await {
+                log!("could not answer !drop: {e}");
+            }
+        }
+    }
+
     /// A message from the owner, read by either account. Nobody else's gets here.
     async fn message(self: &Rc<Self>, account: Rc<Account>, msg: Value) {
         if msg["guild_id"].is_null() {
             self.tell_helper(json!({ "type": "awake" })); // writing in a DM: a wake-up call can stop ringing
         }
         let words = msg["content"].as_str().unwrap_or("").trim().to_string();
+        if dropthread::is_command(&msg) {
+            return self.drop_thread(&account, &msg).await;
+        }
         let shared = shared_in(&msg); // pictures count in the owner's DM, and elsewhere when she is mentioned
         let id = id_text(&msg["channel_id"]);
         let message = msg["id"].as_str().unwrap_or("").to_string();
@@ -2596,5 +2618,116 @@ mod tests {
             assert!(!end.killed && !end.hung);
             assert_eq!(end.code, Some(0));
         });
+    }
+
+    const OWNER: &str = "100000000000000001";
+    const HERE: &str = "700000000000000001";
+
+    /// A stand-in for Discord and the thread tracker at once: notes what is asked, as "METHOD path body".
+    async fn stand_in(answer: (u16, Value), topic: &'static str) -> (String, Rc<RefCell<Vec<String>>>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = format!("http://{}", listener.local_addr().unwrap());
+        let asked = Rc::new(RefCell::new(Vec::new()));
+        let seen = asked.clone();
+        spawn_local(async move {
+            while let Ok((mut socket, _)) = listener.accept().await {
+                let mut raw = Vec::new();
+                let (head, body) = loop {
+                    let mut part = [0u8; 4096];
+                    let n = socket.read(&mut part).await.unwrap_or(0);
+                    raw.extend_from_slice(&part[..n]);
+                    let text = String::from_utf8_lossy(&raw).into_owned();
+                    let Some((head, body)) = text.split_once("\r\n\r\n") else {
+                        if n == 0 { break (String::new(), String::new()) } else { continue }
+                    };
+                    let length = head.lines().find_map(|l| l.to_lowercase().strip_prefix("content-length: ").and_then(|v| v.parse::<usize>().ok())).unwrap_or(0);
+                    if body.len() >= length || n == 0 {
+                        break (head.to_string(), body.to_string());
+                    }
+                };
+                let words: Vec<&str> = head.split(' ').collect();
+                let path = words.get(1).copied().unwrap_or("").to_string();
+                let key = if head.to_lowercase().contains("x-admin-token: tok\r\n") || head.to_lowercase().ends_with("x-admin-token: tok") { " with the token" } else { "" };
+                seen.borrow_mut().push(format!("{} {path} {body}{key}", words[0]));
+                let (status, reply) = match path.as_str() {
+                    "/api/drop" => answer.clone(),
+                    p if p.ends_with("/messages") => (200, json!({})),
+                    _ => (200, json!({ "id": HERE, "type": 0, "name": "general-a", "topic": topic })),
+                };
+                let reply = reply.to_string();
+                let _ = socket.write_all(format!("HTTP/1.1 {status} X\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply}", reply.len()).as_bytes()).await;
+            }
+        });
+        (address, asked)
+    }
+
+    /// What one message leads to, asked of the stand-in, through the real way in (App::event), sent twice.
+    fn after(change: Value, answer: (u16, Value), topic: &'static str) -> Vec<String> {
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        tokio::task::LocalSet::new().block_on(&runtime, async move {
+            static RUN: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+            let (address, asked) = stand_in(answer, topic).await;
+            let dir = std::env::temp_dir().join(format!("nova-bridge-drop-{}-{}", std::process::id(), RUN.fetch_add(1, std::sync::atomic::Ordering::Relaxed)));
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join("token.txt"), "tok\n").unwrap();
+            let set = HashMap::from([("DISCORD_THREAD_TRACKER_URL".to_string(), address.clone()), ("DISCORD_THREAD_TRACKER_KEY_FILE".to_string(), dir.join("token.txt").to_string_lossy().into_owned())]);
+            let at = |name: &str| dir.join(name);
+            let cfg = Cfg { set, token: String::new(), bot_token: String::new(), owner: OWNER.into(), here: at("here"), root: at("root"), home: at("home"), work: at("work"), env_file: at("env"), log_file: at("log"), nova: address.clone() };
+            let (notices, _noticed) = mpsc::unbounded_channel();
+            let app = Rc::new(App { nova: Nova::new(address.clone(), notices), cfg, web: reqwest::Client::new(), user: RefCell::new(None), bot: RefCell::new(None), test: None, voice: false, st: RefCell::new(State::default()) });
+            let mut msg = json!({ "id": "9", "channel_id": HERE, "guild_id": "55", "content": "!drop", "attachments": [], "author": { "id": OWNER } });
+            for (key, value) in change.as_object().unwrap() {
+                msg[key] = value.clone();
+            }
+            // Both her accounts read a server's messages.
+            for bot in [false, true] {
+                app.event(Account::at(&address, "t", bot), Event::Message(msg.clone())).await;
+            }
+            let _ = std::fs::remove_dir_all(&dir);
+            let asked = asked.borrow().clone();
+            asked
+        })
+    }
+
+    const OURS: &str = "Relay of the /a/ thread matching \"general\" (4chan thread tracker).";
+
+    #[test]
+    fn drop_asks_the_tracker_once_and_is_silent_when_it_worked_or_nothing_is_tracked() {
+        let asked = vec![format!("POST /api/drop {{\"channel_id\":\"{HERE}\"}} with the token")];
+        for answer in [json!({ "tracked": true, "dropped": true, "channel_deleted": true }), json!({ "tracked": false }), json!({}), json!([])] {
+            assert_eq!(after(json!({}), (200, answer.clone()), OURS), asked, "{answer}");
+        }
+        // No answer from the tracker in a channel that is not one of its own: silence too.
+        let seen = after(json!({}), (503, json!({ "error": "x" })), "Chat about anything");
+        assert!(!seen.iter().any(|a| a.contains("/messages")), "{seen:?}");
+    }
+
+    #[test]
+    fn only_the_owner_writing_exactly_drop_in_a_server_reaches_the_tracker() {
+        for change in [
+            json!({ "author": { "id": "100000000000000002" } }),
+            json!({ "content": "!drop it" }),
+            json!({ "content": "!Drop" }),
+            json!({ "content": "please !drop" }),
+            json!({ "content": "!drops" }),
+            json!({ "content": "drop" }),
+            json!({ "attachments": [{ "id": "1", "url": "https://cdn.discordapp.com/a.txt", "filename": "a.txt" }] }),
+            json!({ "guild_id": null }), // our DM: nothing at all, Nova is not asked either
+        ] {
+            let seen = after(change.clone(), (200, json!({ "tracked": true, "dropped": true, "channel_deleted": true })), OURS);
+            assert!(!seen.iter().any(|a| a.starts_with("POST")), "{change}: {seen:?}");
+        }
+    }
+
+    #[test]
+    fn drop_says_there_what_did_not_work() {
+        let said = |answer: (u16, Value)| after(json!({}), answer, OURS).into_iter().filter(|a| a.contains("/messages")).collect::<Vec<_>>();
+        let failed = said((200, json!({ "tracked": true, "dropped": false, "error": "the change could not be saved" })));
+        assert_eq!(failed.len(), 1);
+        assert!(failed[0].contains("Not dropped, and nothing was deleted: the change could not be saved."), "{failed:?}");
+        let kept = said((200, json!({ "tracked": true, "dropped": true, "channel_deleted": false, "kept": "the tracker did not make this channel" })));
+        assert!(kept.len() == 1 && kept[0].contains("Tracking dropped. The channel stays: the tracker did not make this channel."), "{kept:?}");
+        let down = said((503, json!({ "error": "not loaded" })));
+        assert!(down.len() == 1 && down[0].contains("Not dropped, and nothing was deleted: the thread tracker is not working."), "{down:?}");
     }
 }

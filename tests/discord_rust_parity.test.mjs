@@ -25,7 +25,7 @@ vm.runInContext([
   between('const COMMANDS =', 'let sherlockRunning ='),
   between('function imageWords(', '/** Make a picture:'),
   between('const UNIT_MS =', '/** A moment as Discord shows it'),
-  'globalThis.js = { COMMANDS, commandIn, lookupWords, privateLookup, helpText, imageWords, parseReminder, parseDaily, dailyWords, okQuestion, YES, NO };',
+  'globalThis.js = { isDrop, dropWords, COMMANDS, commandIn, lookupWords, privateLookup, helpText, imageWords, parseReminder, parseDaily, dailyWords, okQuestion, YES, NO };',
 ].join('\n'), context);
 const { js } = context;
 const plain = (value) => JSON.parse(JSON.stringify(value ?? null));
@@ -120,4 +120,20 @@ test('pictures, answers and the OK question are read the same way', { skip: !bui
   ];
   const asked = rust(calls.map(([call, reason]) => ({ fn: 'question', call, reason })));
   calls.forEach(([call, reason], i) => assert.equal(asked[i], js.okQuestion(call, reason), call.name));
+});
+
+test('!drop is recognised and worded the same way', { skip: !built && 'nova-bridge.exe is not built' }, () => {
+  const messages = ['!drop', '!Drop', ' !drop', '!drop ', '!drop it', 'drop', ''].flatMap((content) => [{ content, attachments: [] }, { content, attachments: [{}] }]);
+  const seen = rust(messages.map((message) => ({ fn: 'drop', message })));
+  messages.forEach((m, i) => assert.equal(seen[i], js.isDrop(m.content, m.attachments.length), JSON.stringify(m)));
+  assert.equal(seen.filter(Boolean).length, 1);
+
+  const topics = ['Relay of the /a/ thread matching "x" (4chan thread tracker).', 'Chat', '', undefined];
+  const cases = topics.flatMap((topic) => [
+    ...['no clear answer', 'it answered 503'].map((failed) => ({ failed, topic })),
+    ...[{ tracked: false }, {}, { tracked: true, dropped: false, error: 'e' }, { tracked: true }, { tracked: true, dropped: true, channel_deleted: true },
+      { tracked: true, dropped: true, channel_deleted: false, kept: 'k' }].map((answer) => ({ answer, topic })),
+  ]);
+  const said = rust(cases.map((c) => ({ fn: 'dropwords', ...c })));
+  cases.forEach((c, i) => assert.equal(said[i], js.dropWords(c.answer, c.failed, c.topic), JSON.stringify(c)));
 });
