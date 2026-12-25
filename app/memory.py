@@ -15,10 +15,8 @@ from pathlib import Path
 from . import memory_search
 from .db import Unavailable, _add_agg, _usage_agg, clean, database
 
-# Words of a question that say nothing about which memory is meant.
-_COMMON = frozenset("the and for are was were has have had does did what who whom whose when where which why how that this "
-                    "these those with from about you your his her their they them user user's any all can could would "
-                    "should tell remember know said say".split())
+# Words that say nothing about which saved note is meant: most notes start with "The user wants".
+_NOTE_WORDS = re.compile(r"\b(user|owner)(['\u2019]?s)?\b|\bwants\b", re.I)
 TURN_SECONDS = 3600     # the owner's newest message is what she is answering for this long
 WAIT_FOR_LOAD = 5.0     # at start, how long to wait for the first load before going on without it
 
@@ -144,6 +142,18 @@ class Memory:
         with self._vocabulary_lock:                 # another search may add words to the table meanwhile
             return memory_search.Question(query, self._words(last), now, asked)
 
+    def _held(self, last):
+        """(the lines in RAM up to line `last`, the table of their words), for when the database is down."""
+        with self.lock:
+            held = {i: (i, ts, role, content) for i, ts, role, content in self.mem["recent"]}
+            held.update({i: (i, ts, role, content) for i, _, ts, role, content in self.mem["rows"]
+                         if role in ("user", "assistant") and content})
+        rows = sorted(r for r in held.values() if r[0] <= last)
+        vocabulary = memory_search.Vocabulary()
+        for row in rows:
+            vocabulary.add_line(row[3])
+        return rows, vocabulary
+
     def search(self, query: str, limit=8, in_turn=False, upto=None, now=None, min_cover=memory_search.MIN_COVER):
         """The old conversations a text is about, best first: {"id", "ts", "role", "content", "at", "reply": the
         line that goes with it or None, "score", "cover"}. Nothing when it was never talked about.
@@ -181,32 +191,29 @@ class Memory:
         except Unavailable:
             pass
         # The database is down: the lines held in RAM only.
-        with self.lock:
-            held = {i: (i, ts, role, content) for i, ts, role, content in self.mem["recent"]}
-            held.update({i: (i, ts, role, content) for i, _, ts, role, content in self.mem["rows"]
-                         if role in ("user", "assistant") and content})
-        rows = sorted(r for r in held.values() if r[0] <= last)
-        vocabulary = memory_search.Vocabulary()
-        for row in rows:
-            vocabulary.add_line(row[3])
+        rows, vocabulary = self._held(last)
         question = memory_search.Question(query, vocabulary, now, asked)
         if not question.terms:
             return memory_search.in_time(question, rows, limit) if question.span else []
         return memory_search.answered(memory_search.rank(question, rows, lambda ids: rows, limit, min_cover), asked)
 
     # ---- facts ------------------------------------------------------------
-    def search_facts(self, query: str, limit=8):
-        """Saved memories that share a word with the query, best matches first. The prompt shows only the
-        newest ones (app/context_budget.py); this is how she reaches the rest."""
-        words = [w for w in dict.fromkeys(re.findall(r"\w{3,}", query.lower())) if w not in _COMMON]
-        found = []
-        for fact in self.facts():
-            text = set(re.findall(r"\w{3,}", fact["text"].lower()))
-            hits = sum(any(t.startswith(w) or (len(t) > 3 and w.startswith(t)) for t in text) for w in words)
-            if hits:
-                found.append((hits, fact["ts"], fact))
-        found.sort(key=lambda f: f[:2], reverse=True)
-        return [fact for _, _, fact in found[:limit]]
+    def search_facts(self, query: str, limit=8, in_turn=False, now=None, min_cover=memory_search.NOTE_COVER):
+        """Saved memories that a text is about, best first, judged like the conversations (search): a word rarely
+        said counts for more, and a note must hold enough of the question. The prompt shows only the newest ones
+        (app/context_budget.py); this is how she reaches the rest."""
+        facts = self.facts()
+        if not facts:
+            return []
+        current = self._current_turn(now)[0] if in_turn else None
+        last = current - 1 if current else 1 << 62
+        try:
+            with self._vocabulary_lock:
+                vocabulary = self._words(last).with_lines(f["text"] for f in facts)
+        except Unavailable:
+            vocabulary = self._held(last)[1].with_lines(f["text"] for f in facts)
+        question = memory_search.Question(_NOTE_WORDS.sub(" ", query), vocabulary, now)
+        return memory_search.rank_notes(question, facts, limit, min_cover)
 
     def facts(self):
         with self.lock:

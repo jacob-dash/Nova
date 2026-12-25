@@ -1,6 +1,6 @@
 """Measure how well Nova finds old conversations (Memory.search, app/memory.py).
 
-    python -m evals.memory_search <folder> [--set dev|held|all] [--by query|question] [--old] [--down] [--show]
+    python -m evals.memory_search <folder> [--set dev|held|all] [--by query|question] [--old] [--down] [--show] [--notes]
 
 <folder> holds two private files, never in this repo (they are the owner's conversations):
 
@@ -16,7 +16,8 @@ The rows go into a throwaway PostgreSQL schema (nova_test_msearch_<pid>_..., dro
 it by hand, it holds the conversations), never the live one. Each question is asked as
 it is in use: only what was said before it exists, and the question itself is the newest line. A result is right
 when its line lies in the right conversation. Only numbers and question ids are printed; --show adds the results'
-line ids. --old measures the search as it was until 2026-12-25; --down the answer while PostgreSQL is away.
+line ids. --notes measures the notes she saved (Memory.search_facts) with two more private files: notes.json
+([[id, ts, text, pinned], ...]) and note_questions.json (as questions.json, "answers" being note ids). --old measures the search as it was until 2026-12-25; --down the answer while PostgreSQL is away.
 """
 import argparse
 import json
@@ -45,6 +46,22 @@ def old_search(memory, query, limit=8):
         "WHERE fts @@ to_tsquery('simple', %s) AND role IN ('user','assistant') "
         "ORDER BY ts_rank(fts, to_tsquery('simple', %s)) DESC, id DESC LIMIT %s", (expression, expression, limit), timeout=3)
     return [{"id": i, "ts": ts, "role": role, "content": content} for i, ts, role, content in rows]
+
+
+def old_search_facts(memory, query, limit=8):
+    """The notes before: every note that shares a word with the query, the most shared words first."""
+    common = set("the and for are was were has have had does did what who whom whose when where which why how that this "
+                 "these those with from about you your his her their they them user user's any all can could would "
+                 "should tell remember know said say".split())
+    words = [w for w in dict.fromkeys(re.findall(r"\w{3,}", query.lower())) if w not in common]
+    found = []
+    for fact in memory.facts():
+        text = set(re.findall(r"\w{3,}", fact["text"].lower()))
+        hits = sum(any(t.startswith(w) or (len(t) > 3 and w.startswith(t)) for t in text) for w in words)
+        if hits:
+            found.append((hits, fact["ts"], fact))
+    found.sort(key=lambda f: f[:2], reverse=True)
+    return [fact for _, _, fact in found[:limit]]
 
 
 class Store:
@@ -93,7 +110,7 @@ class Store:
 
 
 def right(hit, answers):
-    return any(a <= hit["id"] <= b for a, b in answers)
+    return any(a == hit["id"] if isinstance(a, int) else a[0] <= hit["id"] <= a[1] for a in answers)
 
 
 def measure(store, questions, search):
@@ -108,7 +125,7 @@ def measure(store, questions, search):
         took = (time.perf_counter() - started) * 1000
         place = next((n for n, h in enumerate(hits, 1) if right(h, q["answers"])), None)
         out.append(dict(id=q["id"], kind=q["kind"], set=q["set"], nothing=not q["answers"], place=place,
-                        hits=len(hits), ms=took, ids=[h["id"] for h in hits]))
+                        hits=len(hits), wrong=sum(not right(h, q["answers"]) for h in hits), ms=took, ids=[h["id"] for h in hits]))
     return sorted(out, key=lambda r: r["id"])
 
 
@@ -132,22 +149,30 @@ def main():
     parser.add_argument("--old", action="store_true")
     parser.add_argument("--down", action="store_true")
     parser.add_argument("--show", action="store_true")
+    parser.add_argument("--notes", action="store_true")
     args = parser.parse_args()
     if args.old and args.by == "recall":
         parser.error("--old measures the search only")
+    if args.notes and args.by == "recall":
+        parser.error("recall does not look at the notes")
     folder = Path(args.folder)
     corpus = json.loads((folder / "corpus.json").read_text(encoding="utf-8"))
-    questions = [q for q in json.loads((folder / "questions.json").read_text(encoding="utf-8"))
+    questions = [q for q in json.loads((folder / ("note_questions.json" if args.notes else "questions.json")).read_text(encoding="utf-8"))
                  if args.set in ("all", q["set"])]
     store = Store(corpus)
     try:
         memory = store.memory
+        if args.notes:
+            notes = json.loads((folder / "notes.json").read_text(encoding="utf-8"))
+            memory.mem["facts"] = {i: (ts, text, pinned) for i, ts, text, pinned in notes}
         ids = {(round(ts, 3), content): i for i, ts, _, content in store.rows}
 
         def search(q, now):
             if args.by == "recall":
                 return [{"id": ids.get((round(ts, 3), content), -1)} for ts, _, content in recall.find(memory, q["question"], now=now)]
             text = q[args.by]
+            if args.notes:
+                return old_search_facts(memory, text) if args.old else memory.search_facts(text, in_turn=True, now=now)
             return old_search(memory, text) if args.old else memory.search(text, in_turn=True, now=now)
 
         if args.down:
@@ -169,6 +194,8 @@ def main():
             part = [r for r in records if r["set"] == name]
             if part:
                 report(part, name)
+                if args.notes:
+                    print(f"  notes listed that do not answer: {sum(r['wrong'] for r in part)}")
         for kind in dict.fromkeys(r["kind"] for r in records):
             report([r for r in records if r["kind"] == kind], f"  {kind}") if any(
                 r["kind"] == kind and not r["nothing"] for r in records) else None

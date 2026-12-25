@@ -26,8 +26,14 @@ class WriteFileTest(unittest.TestCase):
             self.assertIsNotNone(tools.write_refusal(path), path)
 
     def test_ordinary_files_are_written(self):
-        for path in (tools.DESKTOP / "notes.txt", tools.ROOT / "data" / "note.txt", tools.HOME / "plugins" / "a.py"):
-            self.assertIsNone(tools.write_refusal(path), path)
+        # As if she were installed in an ordinary folder: a checkout under ~/.t3 is refused as a whole, rightly.
+        root = tools.HOME / "nova"
+        folders = [root / f.relative_to(tools.ROOT) if f.is_relative_to(tools.ROOT) else f for f in tools.CODE_FOLDERS]
+        with patch.object(tools, "ROOT", root), patch.object(tools, "CODE_FOLDERS", folders):
+            for path in (tools.DESKTOP / "notes.txt", root / "data" / "note.txt", tools.HOME / "plugins" / "a.py"):
+                self.assertIsNone(tools.write_refusal(path), path)
+            for path in (root / "app" / "server.py", root / "data" / "inbox" / "team.txt", tools.HOME / ".t3" / "x.txt"):
+                self.assertIsNotNone(tools.write_refusal(path), path)
 
     def test_code_that_runs_later_is_not_written(self):
         local = tools._HOME_DATA

@@ -15,6 +15,17 @@ from app import memory_search as ms
 from app import tools
 from app.memory import Memory
 
+# What she saved about the owner
+NOTES = [
+    "The user keeps bees and wants the hive checked every Sunday.",
+    "The user wants replies short, without exclamation marks.",
+    "The user's boat is called Marigold and lies in Harbor Town.",
+    "The user paints model trains and prefers enamel paint.",
+    "The user wants the shop report as a table.",
+    "Robin likes jazz while cooking.",
+    "The user wants the kitchen lamp dimmed after ten.",
+]
+
 NOW = datetime(2026, 12, 24, 18, 0).timestamp()
 DAY = 86400
 
@@ -129,6 +140,8 @@ class Asked(unittest.TestCase):
             time.sleep(0.02)
         for ts, role, content in sorted(TALK + FILLER, key=lambda r: r[0]):
             cls.say(role, content, at(ts))
+        for text in NOTES:
+            m.add_fact(text)
         assert m.db.flush()
 
     @classmethod
@@ -215,6 +228,30 @@ class Asked(unittest.TestCase):
             self.memory.search("kettle")
         self.assertEqual(free, [False])
 
+    def notes(self, query):
+        self.memory.db.state = "down" if self.down else "up"
+        try:
+            return [f["text"] for f in self.memory.search_facts(query)]
+        finally:
+            self.memory.db.state = "up"
+
+    def test_the_note_that_answers_comes_first(self):
+        for query, word in (("boat name", "Marigold"), ("which paint for my trains", "enamel"), ("bee hives", "bees"),
+                            ("exclamation marks in replies", "short"), ("what music does Robin like", "jazz"),
+                            ("shop report table format", "table"), ("painting", "enamel"), ("enamle", "enamel")):
+            self.assertIn(word, (self.notes(query) or [""])[0], query)
+
+    def test_a_note_that_shares_one_small_part_of_the_question_stays_out(self):
+        for query in ("kitchen floor tiles delivery", "train to Lakeside ticket price", "does the user own a violin",
+                      "zeppelin", "what does the user want", "and the", "December 3", ""):
+            self.assertEqual(self.notes(query), [], query)
+
+    def test_notes_leave_the_word_table_alone(self):
+        self.memory.search("kettle")
+        before = {w: (e[0], e[1]) for w, e in self.memory._vocabulary.words.items()}
+        self.notes("Marigold boat")
+        self.assertEqual({w: (e[0], e[1]) for w, e in self.memory._vocabulary.words.items()}, before)
+
     def test_other_alphabets_in_any_case(self):
         self.assertIn("urn", self.first("самовар"))
 
@@ -277,6 +314,13 @@ class ToolTest(unittest.TestCase):
         self.assertIn("\n  assistant: The nonstop leaves", text)
         self.assertNotIn("again?", text)
         self.assertIn("Nothing found", asyncio.run(tools.run_tool("search_memory", {"query": "zeppelin"}, self.memory, {})))
+
+    def test_the_tool_shows_only_notes_about_the_question(self):
+        text = asyncio.run(tools.run_tool("search_memory", {"query": "boat Marigold"}, self.memory, {}))
+        self.assertIn("The user's boat is called Marigold", text)
+        self.assertEqual(text.count("Memory #"), 1)
+        text = asyncio.run(tools.run_tool("search_memory", {"query": "kitchen floor tiles delivery"}, self.memory, {}))
+        self.assertIn("Nothing found", text)
 
 
 if __name__ == "__main__":
