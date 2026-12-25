@@ -79,6 +79,7 @@ class Store:
             time.sleep(0.05)
         if self.memory.db.schema == "public":
             raise SystemExit("refusing to run on the live schema")
+        self.cut = None          # the last line left, once a question from an earlier day took the later ones away
         self._insert(self.rows)
 
     def _insert(self, rows):
@@ -87,6 +88,9 @@ class Store:
 
     def ask(self, question, asof):
         """Make the store look as it did when the question was asked; returns the time of asking."""
+        if self.cut and (asof or 1 << 60) > self.cut:
+            raise ValueError("the lines this question needs are gone from the store: ask the newest questions first")
+        self.cut = asof or self.cut
         with self.memory.db.connection() as conn:
             conn.execute("DELETE FROM messages WHERE id > %s", (asof or self.rows[-1][0],))
         if asof:

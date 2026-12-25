@@ -33,6 +33,9 @@ AGAIN = 0.15             # what the same words in the lines around it add
 SAME_TALK = 1800         # results this close in time are one conversation
 MIN_COVER = 0.5          # the share of the question (by weight) a result must hold
 NOTE_COVER = 0.5         # the same for a saved note
+RARE_LINES = 10          # a word in no more lines and notes than this is specific: a note that has it is not dropped
+RARE = 0.01              # or in no more than this share of them, once there are many
+RARE_NOTES = 2           # but only so many notes are added for that alone
 COMMON = 0.08            # a word in more lines than this only helps to rank, it finds nothing by itself
 VARIANTS = 40            # forms of one word looked for at most
 
@@ -268,6 +271,7 @@ class Term:
         self.lines = min(vocabulary.lines, sum(vocabulary.words[f][0] for f in self.forms))
         total = max(vocabulary.lines, 1)
         self.worth = math.log(1 + (total - self.lines + 0.5) / (self.lines + 0.5))
+        self.rare = self.lines <= max(RARE_LINES, RARE * total)
         self.common = self.lines > max(COMMON * total, 20)
         self.index_forms = [raw for f in self.forms for raw in vocabulary.words[f][1]]
         groups = {}
@@ -425,10 +429,11 @@ def rank_notes(question, notes, limit=8, min_cover=NOTE_COVER):
     """The saved notes ({"id", "ts", "text", ...}) that a question is about, best first; between equals the newer one.
 
     A note has no lines around it that could hold the rest of the question, and words she adds herself ("browser
-    preference") were often never said and would outweigh the one that counts. So half of the words will do too."""
+    preference") were often never said and would outweigh the one that counts. So half of the words will do too.
+    And a note that shares only a rare word ("peanuts") comes after those: one too many is better than one missed."""
     if not question.terms or not question.total:
         return []
-    scored = []
+    scored, rare = [], []
     for note in notes:
         text = fold(note["text"])
         found = [t.match(text) for t in question.terms]
@@ -436,7 +441,12 @@ def rank_notes(question, notes, limit=8, min_cover=NOTE_COVER):
         words = sum(any(found[k] for k in group) for group in question.groups) / len(question.groups)
         if max(weight, words) >= min_cover:
             scored.append((weight + words, note["ts"], note["id"], note))
-    return [s[-1] for s in sorted(scored, key=lambda s: s[:3], reverse=True)[:limit]]
+        elif any(m and t.rare for m, t in zip(found, question.terms)):
+            rare.append((weight + words, note["ts"], note["id"], note))
+
+    def best(some):
+        return [s[-1] for s in sorted(some, key=lambda s: s[:3], reverse=True)]
+    return (best(scored) + best(rare)[:RARE_NOTES])[:limit]
 
 
 def answered(hits, asked):

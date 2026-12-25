@@ -24,7 +24,9 @@ NOTES = [
     "The user wants the shop report as a table.",
     "Robin likes jazz while cooking.",
     "The user wants the kitchen lamp dimmed after ten.",
+    "The user keeps the coding thread open all day.",
     "The user's name is Alex.",
+    "The user is allergic to peanuts.",
     "The hive inspector comes on February 9.",
 ]
 
@@ -243,8 +245,21 @@ class Asked(unittest.TestCase):
                             ("shop report table format", "table"), ("painting", "enamel"), ("enamle", "enamel")):
             self.assertIn(word, (self.notes(query) or [""])[0], query)
 
-    def test_a_note_that_shares_one_small_part_of_the_question_stays_out(self):
-        for query in ("kitchen floor tiles delivery", "train to Lakeside ticket price", "does the user own a violin",
+    def test_a_note_with_a_rare_word_of_the_question_is_never_dropped(self):
+        for query in ("peanuts food restrictions diet", "snack ideas party guests without peanuts please",
+                      "peantus food restrictions diet", "peanut butter sandwich lunch"):
+            self.assertIn("The user is allergic to peanuts.", self.notes(query), query)
+        # after the notes that hold more of the question, and only a few of them
+        found = self.notes("shop report table peanuts")
+        self.assertEqual(found[0], "The user wants the shop report as a table.")
+        self.assertIn("The user is allergic to peanuts.", found[1:])
+        self.assertEqual(len(self.notes("peanuts marigold jazz enamel exclamation hive dimmed")), ms.RARE_NOTES)
+
+    def test_the_price_of_that_is_a_note_too_many(self):
+        self.assertEqual(self.notes("kitchen floor tiles delivery"), ["The user wants the kitchen lamp dimmed after ten."])
+
+    def test_a_note_that_shares_one_usual_word_stays_out(self):
+        for query in ("coding course window cleaning price", "does the user own a violin",
                       "zeppelin", "what does the user want", "and the", "December 3", ""):
             self.assertEqual(self.notes(query), [], query)
 
@@ -327,7 +342,7 @@ class ToolTest(unittest.TestCase):
         text = asyncio.run(tools.run_tool("search_memory", {"query": "boat Marigold"}, self.memory, {}))
         self.assertIn("The user's boat is called Marigold", text)
         self.assertEqual(text.count("Memory #"), 1)
-        text = asyncio.run(tools.run_tool("search_memory", {"query": "kitchen floor tiles delivery"}, self.memory, {}))
+        text = asyncio.run(tools.run_tool("search_memory", {"query": "coding violin lesson budget"}, self.memory, {}))
         self.assertIn("Nothing found", text)
 
 
