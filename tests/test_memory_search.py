@@ -4,10 +4,12 @@ Measured on real questions with evals/memory_search.py (private files); these te
 import asyncio
 import json
 import tempfile
+import threading
 import time
 import unittest
 from datetime import datetime
 from pathlib import Path
+from unittest.mock import patch
 
 from app import memory_search as ms
 from app import tools
@@ -37,6 +39,8 @@ TALK = [
     ("2026-12-02 15:01", "assistant", "It is a metal urn for boiling water for tea."),
     ("2026-12-03 21:00", "user", "Which song goes na na na hey hey goodbye?"),
     ("2026-12-03 21:01", "assistant", "That song is by Steam, from 1969."),
+    ("2026-12-08 10:00", "user", "The tea_timer step failed again in brew_kettle.py, look at steep.py too."),
+    ("2026-12-08 10:01", "assistant", "It waits for the water now."),
     ("2026-12-10 10:00", "user", "The doorbell should ring in the attic."),
     ("2026-12-10 10:01", "assistant", "Done, the microphone there is on too."),
     ("2026-12-22 08:00", "user", "What are the top sellers in my shop now?"),
@@ -82,6 +86,27 @@ class WordsTest(unittest.TestCase):
         year = datetime.fromtimestamp(ms.when("january", datetime(2027, 2, 1).timestamp())[1][0]).year
         self.assertEqual(year, 2027)
         self.assertEqual(datetime.fromtimestamp(ms.when("in december", datetime(2027, 2, 1).timestamp())[1][0]).year, 2026)
+
+    def test_a_number_or_a_name_is_not_taken_for_a_date(self):
+        for text in ("it returns 0 may be a bug", "port 0 dec", "hex dec oct converter", "version 12 may break the build",
+                     "what did June want to see", "what did April say about the trip"):
+            rest, span, _ = ms.when(text, NOW)
+            self.assertEqual((rest.split(), span), (text.split(), None))
+
+    def test_a_month_with_its_year_and_since(self):
+        for text in ("kettle October 2025", "kettle in October 2025"):
+            rest, span, _ = ms.when(text, NOW)
+            self.assertEqual((rest.split(), datetime.fromtimestamp(span[0]).strftime("%Y-%m")), (["kettle"], "2025-10"))
+        self.assertGreater(ms.when("kettle since May", NOW)[1][1], NOW)
+
+    def test_long_lines_in_another_alphabet_are_quick(self):
+        words = ms.Vocabulary()
+        words.add("самовар", 5)
+        rows = [(n, NOW + n, "user", "Самовар " + "чайник " * 2800) for n in range(1, 301)]
+        words.lines = 300
+        started = time.perf_counter()
+        self.assertTrue(ms.rank(ms.Question("самовар", words, NOW), rows, lambda ids: rows))
+        self.assertLess(time.perf_counter() - started, 1.2)
 
     def test_an_excerpt_shows_the_part_that_matched(self):
         text = "a " * 600 + "the kettle" + " b" * 600
@@ -160,6 +185,36 @@ class Asked(unittest.TestCase):
     def test_misspelt(self):
         self.assertIn("$310", self.first("flgiht to Laekside"))
 
+    def test_names_with_an_underscore_or_a_dot(self):
+        for query in ("tea_timer", "tea_timer failed", "brew_kettle.py", "steep.py"):
+            self.assertIn("tea_timer", self.first(query), query)
+
+    def test_a_question_nobody_answered_is_not_an_old_conversation(self):
+        self.addCleanup(self.unsay, self.say("user", "Where is Zanzibar?", NOW - 9000))
+        self.assertEqual(self.find("Where is Zanzibar?"), [])
+
+    def test_a_turn_nobody_typed_searches_everything(self):
+        """A reminder that is due: the owner's newest message is hours old and no part of it."""
+        self.memory.db.state = "down" if self.down else "up"
+        try:
+            hits = self.memory.search("top sellers scarves", in_turn=True, now=NOW + 5 * 3600)
+        finally:
+            self.memory.db.state = "up"
+        self.assertIn("scarves", hits[0]["content"] + hits[0]["reply"]["content"])
+
+    def test_the_word_table_stays_locked_while_it_is_read(self):
+        """Another search adds words to it, and Python refuses to walk a table that grows."""
+        free, build = [], ms.Question
+
+        def watched(*args):
+            other = threading.Thread(target=lambda: free.append(self.memory._vocabulary_lock.acquire(blocking=False)))
+            other.start()
+            other.join()
+            return build(*args)
+        with patch.object(ms, "Question", watched):
+            self.memory.search("kettle")
+        self.assertEqual(free, [False])
+
     def test_other_alphabets_in_any_case(self):
         self.assertIn("urn", self.first("самовар"))
 
@@ -216,7 +271,7 @@ class ToolTest(unittest.TestCase):
         Asked.tearDownClass()
 
     def test_the_tool_shows_the_line_and_its_answer(self):
-        self.addCleanup(self.unsay, self.say("user", "what was the flight from Harbor Town again?", NOW))
+        self.addCleanup(self.unsay, self.say("user", "what was the flight from Harbor Town again?", time.time()))
         text = asyncio.run(tools.run_tool("search_memory", {"query": "flight Harbor Town"}, self.memory, {}))
         self.assertIn("] user: Find me a flight", text)
         self.assertIn("\n  assistant: The nonstop leaves", text)

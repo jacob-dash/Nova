@@ -69,7 +69,7 @@ def _usable(role: str, content: str) -> bool:
     return not (role == "assistant" and content.lstrip().startswith("Not run"))
 
 
-def find(memory, text: str, limit=MAX_LINES) -> list:
+def find(memory, text: str, limit=MAX_LINES, now=None) -> list:
     """Lines of older conversation about the same things as text: (ts, role, content), each conversation's line
     followed by the one that goes with it (what she answered, or what the owner had said). Blocking."""
     text = str(text or "").split("[written in")[0].strip()   # without the Discord bridge's note on where it was said
@@ -85,7 +85,7 @@ def find(memory, text: str, limit=MAX_LINES) -> list:
     if upto <= 0:
         return []
     out, seen = [], set()
-    for hit in memory.search(text, limit, in_turn=True, upto=upto):
+    for hit in memory.search(text, limit, in_turn=True, upto=upto, now=now):
         for line in (hit, hit["reply"]):
             if not line or not _usable(line["role"], line["content"]):
                 continue

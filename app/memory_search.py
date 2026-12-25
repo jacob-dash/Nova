@@ -60,6 +60,8 @@ MONTHS = {name: n for n, names in enumerate((
 _MONTH = "|".join(sorted(MONTHS, key=len, reverse=True))
 _COUNT = {"a": 1, "an": 1, "one": 1, "two": 2, "three": 3, "four": 4, "five": 5, "six": 6, "couple of": 2, "a couple of": 2,
           "few": 3, "a few": 3}
+_ACCENTS = re.compile(r"[\u0300-\u036f]")
+_JAMO = re.compile(r"[\u1100-\u11ff\u3099\u309a]")
 _CJK = re.compile(r"[\u3040-\u30ff\u3400-\u9fff\uac00-\ud7af]")
 
 
@@ -68,7 +70,14 @@ def fold(text) -> str:
     text = str(text).casefold()
     if text.isascii():
         return text
-    return "".join(c for c in unicodedata.normalize("NFKD", text) if not unicodedata.combining(c))
+    if not unicodedata.is_normalized("NFKD", text):
+        text = _ACCENTS.sub("", unicodedata.normalize("NFKD", text))
+    return unicodedata.normalize("NFC", text) if _JAMO.search(text) else text      # Korean and Japanese letters whole again
+
+
+def tokens(text) -> set:
+    """The words of a folded text much as PostgreSQL's parser cuts them: tea_timer is two, brew.py is one."""
+    return set(re.findall(r"[^\W_]+", text)) | set(re.findall(r"\w+(?:\.\w+)+", text))
 
 
 def stem(word) -> str:
@@ -125,19 +134,21 @@ def when(text, now=None):
             low = low[:found.start()] + " " + low[found.end():]
         return found
 
-    def past(month, number=None):
-        year = now.year if (month, number or 1) <= (now.month, now.day) else now.year - 1
-        return datetime(year, month, number) if number else _month(year, month)
+    def past(name, number=None, year=None):
+        month = MONTHS[name.lower()]
+        year = int(year) if year else now.year if (month, int(number or 1)) <= (now.month, now.day) else now.year - 1
+        return _month(year, month) if number is None else datetime(year, month, int(number))
 
     try:
         if found := take(r"\b(20\d\d)-(\d\d?)-(\d\d?)\b"):
             start = datetime(*map(int, found.groups()))
             span = start, start + day
-        elif found := take(rf"\b(?:on |since |the )*({_MONTH})\.? (?:the )?(\d\d?)(?:st|nd|rd|th)?\b(?!:)"):
-            start = past(MONTHS[found[1].lower()], int(found[2]))
+        elif found := take(rf"\b(?:on |since |the )*({_MONTH})\.? (?:the )?(\d\d?)(?:st|nd|rd|th)?\b(?!:)(?:,? (20\d\d)\b)?"):
+            start = past(*found.groups())
             span = start, start + day
-        elif found := take(rf"\b(?:on |the )*(\d\d?)(?:st|nd|rd|th)? (?:of )?({_MONTH})\b"):
-            start = past(MONTHS[found[2].lower()], int(found[1]))
+        elif found := take(rf"\b(?:on |the )*(\d\d?)(?:st|nd|rd|th)? (?:of )?({_MONTH})\b(?:,? (20\d\d)\b)?") if not re.search(
+                r"\b\d\d? (may|march|mar)\b", low, re.I) else None:       # "version 12 may break"
+            start = past(found[2], found[1], found[3])
             span = start, start + day
         elif found := take(r"\b(\d+|an?|one|two|three|four|five|six|(?:a )?few|(?:a )?couple(?: of)?) (day|week|month)s? ago\b"):
             word = re.sub(r"couple$", "couple of", found[1].lower())
@@ -160,11 +171,14 @@ def when(text, now=None):
             span = _month(now.year, now.month)
         elif take(r"\blast month\b"):
             span = _month(*((now.year, now.month - 1) if now.month > 1 else (now.year - 1, 12)))
-        elif found := take(rf"\b(?:back )?(?:in|during|since|early|late|mid|last) ({_MONTH})\b") or take(
-                rf"\b((?!may\b|mar\b|march\b)(?:{_MONTH}))\b"):
-            span = past(MONTHS[found[1].lower()])
-    except (ValueError, OverflowError):      # "February 31": no such day
-        span = None
+        elif found := take(rf"\bsince ({_MONTH})\b(?: (20\d\d)\b)?"):
+            span = past(found[1], None, found[2])[0], today + day
+        # Alone, only the names that are nothing else: April and June are people, "may" and "dec" are words.
+        elif found := take(rf"\b(?:back )?(?:in|during|early|late|mid|last) ({_MONTH})\b(?: (20\d\d)\b)?") or take(
+                r"\b(january|february|july|august|september|october|november|december)\b(?: (20\d\d)\b)?"):
+            span = past(found[1], None, found[2])
+    except (ValueError, OverflowError):      # "February 31": no such day, so not a date
+        span, low = None, str(text)
     order = None
     if take(r"\b(first time|for the first time|originally|the first)\b"):
         order = "first"
@@ -192,7 +206,7 @@ class Vocabulary:
 
     def add_line(self, content):
         self.lines += 1
-        for word in set(re.findall(r"\w+", content)):
+        for word in tokens(fold(content)):
             self.add(word)
 
     def forms(self, word) -> dict:
@@ -244,8 +258,8 @@ class Term:
         groups = {}
         for form, good in self.forms.items():
             groups.setdefault(good, []).append(form)
-        self.patterns = [(good, re.compile(r"(?<!\w)(?:" + "|".join(map(re.escape, sorted(forms, key=len, reverse=True)))
-                                           + r")(?!\w)")) for good, forms in sorted(groups.items(), reverse=True)]
+        self.patterns = [(good, re.compile(r"(?<![^\W_])(?:" + "|".join(map(re.escape, sorted(forms, key=len, reverse=True)))
+                                           + r")(?![^\W_])")) for good, forms in sorted(groups.items(), reverse=True)]
 
     def match(self, folded) -> float:
         for good, pattern in self.patterns:
@@ -271,7 +285,13 @@ class Question:
         rest, self.span, self.order = when(text[:MAX_TEXT], now)
         if asked and not self.span and not self.order:
             _, self.span, self.order = when(asked[:MAX_TEXT], now)
-        words = [w.strip("_") for w in re.findall(r"\w+", fold(rest))]
+        words = []
+        for run in re.findall(r"\w+(?:\.\w+)*", fold(rest)):
+            parts = re.findall(r"[^\W_]+", run)
+            if run in vocabulary.words or len(parts) < 2:
+                words.append(run.strip("_"))
+            else:                             # tea_timer, brew.py: the parts, without a "py" nobody ever said alone
+                words += [w for w in parts if len(w) > 2 or w in vocabulary.words] or parts
         words = [w for w in dict.fromkeys(words) if len(w) >= 2 or _CJK.search(w)]
         useful = [w for w in words if w not in STOP]
         if len(useful) > MAX_WORDS:           # a long message: its rarest words (looking one up takes about 2 ms)
@@ -324,11 +344,11 @@ def rank(question, rows, around, limit=8, min_cover=MIN_COVER):
     terms = question.terms
     if not terms:
         return []
-    seen = {}
+    seen, folded = {}, {}
 
     def matches(row):
         if row[0] not in seen:
-            text = fold(row[3][:20000])
+            folded[row[0]] = text = fold(row[3][:20000])
             seen[row[0]] = [t.match(text) for t in terms]
         return seen[row[0]]
 
@@ -378,11 +398,17 @@ def rank(question, rows, around, limit=8, min_cover=MIN_COVER):
         if any(abs(o["ts"] - row[1]) <= SAME_TALK and abs(o["id"] - row[0]) <= 4 * NEAR_IDS for o in out):
             continue
         out.append({"id": row[0], "ts": row[1], "role": row[2], "content": row[3], "score": score, "cover": cover,
-                    "at": min((t.place(fold(row[3][:20000])) for t in terms if t.match(fold(row[3][:20000]))), default=0),
+                    "at": min((t.place(folded[row[0]]) for t, m in zip(terms, matches(row)) if m), default=0),
                     "reply": _partner(row, near)})
         if len(out) >= limit:
             break
     return out
+
+
+def answered(hits, asked):
+    """Without the lines that only ask the same as now and got no answer (a turn that was stopped, then repeated)."""
+    mine = re.findall(r"\w+", fold(asked))
+    return [h for h in hits if h["reply"] or not mine or re.findall(r"\w+", fold(h["content"])) != mine]
 
 
 def _partner(row, near):

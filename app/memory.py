@@ -19,6 +19,7 @@ from .db import Unavailable, _add_agg, _usage_agg, clean, database
 _COMMON = frozenset("the and for are was were has have had does did what who whom whose when where which why how that this "
                     "these those with from about you your his her their they them user user's any all can could would "
                     "should tell remember know said say".split())
+TURN_SECONDS = 3600     # the owner's newest message is what she is answering for this long
 WAIT_FOR_LOAD = 5.0     # at start, how long to wait for the first load before going on without it
 
 
@@ -30,7 +31,7 @@ class Memory:
             folder = folder.parent
         self.db = database(folder)
         self.lock = self.db.lock
-        self._vocabulary, self._vocabulary_lock = memory_search.Vocabulary(), threading.Lock()
+        self._vocabulary, self._vocabulary_lock = memory_search.Vocabulary(), threading.RLock()
         self._wait(WAIT_FOR_LOAD)
 
     def _wait(self, timeout):
@@ -104,25 +105,27 @@ class Memory:
         with self.lock:
             return list(reversed(list(self.mem["recent"])[-limit:]))
 
-    def _current_turn(self):
+    def _current_turn(self, now=None):
         """(id of the first line of the turn she is in, the owner's words in it): the newest message of the
         owner's with what follows it. It is in front of her, so no search should find it. (None, "") when
-        nothing was said yet."""
+        there is none: nothing was said yet, or she is at work on her own (a reminder) long after the last message."""
+        now = time.time() if now is None else now
         with self.lock:
-            recent = list(self.mem["recent"])[-40:]
+            recent = list(self.mem["recent"])
         n = next((k for k in range(len(recent) - 1, -1, -1) if recent[k][2] == "user"), None)
-        if n is None:
+        if n is None or now - recent[n][1] > TURN_SECONDS:
             return None, ""
         said = [recent[n][3]]
         while n > 0 and recent[n - 1][2] == "user" and recent[n][1] - recent[n - 1][1] < 60:
             n -= 1                                  # one message heard in two parts
             said.insert(0, recent[n][3])
-        return recent[n][0], " ".join(said)
+        # Without the post they reply to and the bridge's note on where it was said.
+        return recent[n][0], " ".join(s.split("(The user is replying")[0].split("[written in")[0].strip() for s in said)
 
     def _words(self, last):
         """The table of every word said up to line `last` (app/memory_search.py), brought up to date from the index.
         The question being asked must not be in it: a misspelt word in it would count as a word that was said."""
-        with self._vocabulary_lock:
+        with self._vocabulary_lock:                 # held by _question() too
             vocabulary = self._vocabulary
             newest = self.db.query("SELECT coalesce(max(id), 0) FROM messages WHERE id <= %s", (last,), timeout=3)[0][0]
             if newest < vocabulary.upto:            # another store was loaded under it (tests, a restored copy)
@@ -137,19 +140,23 @@ class Memory:
                 vocabulary.upto = newest
             return vocabulary
 
+    def _question(self, query, last, now, asked):
+        with self._vocabulary_lock:                 # another search may add words to the table meanwhile
+            return memory_search.Question(query, self._words(last), now, asked)
+
     def search(self, query: str, limit=8, in_turn=False, upto=None, now=None, min_cover=memory_search.MIN_COVER):
         """The old conversations a text is about, best first: {"id", "ts", "role", "content", "at", "reply": the
         line that goes with it or None, "score", "cover"}. Nothing when it was never talked about.
         in_turn: she is answering the owner, so their newest message is the question and is left out. upto: only lines
         up to this id. How it ranks: app/memory_search.py."""
         limit = max(1, min(100, int(limit)))
-        current, asked = self._current_turn() if in_turn else (None, "")
+        current, asked = self._current_turn(now) if in_turn else (None, "")
         before = current - 1 if current else 1 << 62
         last = before if upto is None else min(before, upto)
         try:
             if self.db.up():
                 self.db.flush(1.0)      # lines just said are found too, as with SQLite
-            question = memory_search.Question(query, self._words(before), now, asked)
+            question = self._question(query, before, now, asked)
             columns = "id, extract(epoch FROM ts)::float8, role, content"
             lines = "role IN ('user','assistant') AND content <> '' AND id <= %s"
             if not question.terms:
@@ -170,7 +177,7 @@ class Memory:
                 near = sorted({i + k for i in ids for k in range(-memory_search.NEAR_IDS, memory_search.NEAR_IDS + 1)})
                 return self.db.query(f"SELECT {columns} FROM messages WHERE {lines} AND id = ANY(%s)", (last, near), timeout=3)
 
-            return memory_search.rank(question, rows, around, limit, min_cover)
+            return memory_search.answered(memory_search.rank(question, rows, around, limit, min_cover), asked)
         except Unavailable:
             pass
         # The database is down: the lines held in RAM only.
@@ -185,7 +192,7 @@ class Memory:
         question = memory_search.Question(query, vocabulary, now, asked)
         if not question.terms:
             return memory_search.in_time(question, rows, limit) if question.span else []
-        return memory_search.rank(question, rows, lambda ids: rows, limit, min_cover)
+        return memory_search.answered(memory_search.rank(question, rows, lambda ids: rows, limit, min_cover), asked)
 
     # ---- facts ------------------------------------------------------------
     def search_facts(self, query: str, limit=8):
