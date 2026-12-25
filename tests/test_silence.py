@@ -244,12 +244,27 @@ class ReminderTimelines(Turns):
         items.append(dict(id=len(items) + 1, text=text, due=time.time() - ago, repeat="", created=0, **more))
         reminders._save(self.ctx, items)
 
-    async def clock(self, seconds=0.3):
-        with patch.object(reminders, "CHECK_SECONDS", 0.01):
+    async def clock(self, looks=5, until=lambda: True):
+        """Runs the reminder clock until it has looked `looks` more times after until() came true, however long a
+        busy PC takes for that. It is stopped between two looks, never in the middle of one."""
+        look, enough, seen = reminders.look, asyncio.Event(), 0
+
+        async def counted(ctx, now=None):
+            nonlocal seen
+            if seen == looks:
+                enough.set()
+                await asyncio.Event().wait()     # until the clock is cancelled below
+            if until():
+                seen += 1
+            await look(ctx, now)
+
+        with patch.object(reminders, "CHECK_SECONDS", 0.001), patch.object(reminders, "look", counted):
             task = asyncio.create_task(reminders.watch(self.ctx))
-            await asyncio.sleep(seconds)
-            task.cancel()
-            await asyncio.gather(task, return_exceptions=True)
+            try:
+                await asyncio.wait_for(enough.wait(), 120)   # only a clock that has stopped takes this long
+            finally:
+                task.cancel()
+                await asyncio.gather(task, return_exceptions=True)
 
     def left(self):
         return [i["text"] for i in reminders._load(self.ctx)]
@@ -318,7 +333,7 @@ class ReminderTimelines(Turns):
     async def test_a_list_that_stays_unreadable_is_told_once(self):
         (self.dir / "reminders.json").write_text("[{oops", encoding="utf-8")
         with patch.object(reminders, "BROKEN_AFTER", 0.05):
-            await self.clock()
+            await self.clock(until=lambda: self.dms)
         self.assertEqual(len(self.dms), 1)
         self.assertIn("reminders", self.dms[0].lower())
 
@@ -338,7 +353,7 @@ class ReminderTimelines(Turns):
             self.here, self.model = here, model
             self.add(f"R{n}")
             want.append(f"R{n}")
-            await self.clock(0.12)
+            await self.clock()
         notices = " ".join(str(e.get("notice")) for e in self.shown if e.get("type") == "unprompted")
         for n, name in enumerate(want):
             by_voice = n % 4 == 0
@@ -505,16 +520,18 @@ class OtherFindings(unittest.TestCase):
 
     def test_a_watcher_that_dies_is_told_and_started_again(self):
         async def go():
-            runs, dms = [], []
+            runs, dms, again = [], [], asyncio.Event()
 
             async def job(ctx):
                 runs.append(1)
+                if len(runs) > 3:
+                    again.set()
                 raise RuntimeError("C:/secret/path")
             with patch.object(server.toolkit, "jobs", [("plugins/x.py", job)]), patch.object(server, "_plugin_jobs", []), \
                     patch.object(server, "PLUGIN_RETRY", 0.01), \
                     patch.object(server.discord_outbox, "post", lambda text, kind="note": dms.append(text)):
                 await server.start_plugins()
-                await asyncio.sleep(0.2)
+                await asyncio.wait_for(again.wait(), 120)   # only a watcher that is not started again takes this long
                 await server.stop_plugins()
             return runs, dms
         runs, dms = asyncio.run(go())
