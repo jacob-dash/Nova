@@ -121,6 +121,17 @@ async function setUpVolume() {
   } catch { /* an older server: the browser's own memory will do */ }
 }
 
+// Which body she wears here. Only the ones in the list, and only on this browser; '' is config.json's avatar_model.
+function setUpBody() {
+  const pick = $('opt-body');
+  try { pick.value = localStorage.getItem('opt-body') || ''; } catch { /* no storage: the default */ }
+  if (pick.selectedIndex < 0) pick.value = '';
+  pick.addEventListener('change', () => {
+    try { localStorage.setItem('opt-body', pick.value); } catch { return; }
+    location.reload();
+  });
+}
+
 // "Silent replies" and its choice, kept like the volume: in the browser and on
 // the server, for the Market Wall window. Off by default, so she speaks.
 async function setUpSilent() {
@@ -1659,6 +1670,7 @@ async function init() {
 
   setUpImages();
   setUpBackdrop();
+  setUpBody();
   setUpVolume();
   setUpSilent();
   setUpTools();
@@ -1674,7 +1686,7 @@ async function init() {
   Avatar.onShown = (ms, away) => {
     if (ms > 500) tell(`avatar took ${(ms / 1000).toFixed(1)} s to appear (hidden ${Math.round(away / 60000)} min, page up ${Math.round(performance.now() / 60000)} min)`);
   };
-  Avatar.keep(status.avatar_model,
+  Avatar.keep($('opt-body').value || status.avatar_model,
     (why, tries) => {
       console.error('avatar', why);
       if (tries === 1) addNote(`Her avatar ${why}. Trying again…`);

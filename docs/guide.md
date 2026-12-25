@@ -1060,15 +1060,23 @@ the reason and she uses captions.
 
 ## Avatar
 
-Nova uses the animated Hiyori Momose model, a Live2D sample model: brown
-twin-tails, red ribbons, a cream cardigan and blue bow.
-The companion and Discord call view both use
-[`model/hiyori/Hiyori.model3.json`](../web/model/hiyori/Hiyori.model3.json).
+`avatar_model` in `config.json` is her body on the page and in Discord calls (restart
+her after changing it). **Body** under the gear tries another on
+that browser only.
+
+Hiyori Momose, a Live2D sample model: brown twin-tails, red ribbons, a cream
+cardigan and blue bow
+([`model/hiyori/Hiyori.model3.json`](../web/model/hiyori/Hiyori.model3.json)).
 
 The experimental fox model and editable artwork remain saved in
 `web/model/nova-fox/` and `art/nova-fox/`. To use it again, set `avatar_model` to
 `model/nova-fox/NovaFox.model3.json` in `config.json` and restart the companion.
 [Experimental model credits](../web/model/nova-fox/CREDITS.txt)
+
+Nova Neko (`web/model/nova-neko/`, source in `art/nova-neko/`) is a waist-up
+girl with animal ears, cut from a drawing:
+`model/nova-neko/NovaNeko.model3.json`. Her model and artwork are kept on the
+owner's PC and are not in the repository; without them that choice does not load.
 
 Her body follows what is going on: she turns to watch you type, leans in while
 listening, looks away while thinking, puts her head down and gets busy while a
