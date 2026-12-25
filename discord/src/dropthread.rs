@@ -11,9 +11,11 @@ const TRACKER: &str = "http://127.0.0.1:8875";
 const WAIT: Duration = Duration::from_secs(300); // the tracker tries a slow Discord several times over
 const UNSURE: &str = "no clear answer"; // it was asked, so it may have done it
 
-/// Whether this message is the command: exactly !drop, with nothing else in it. Deleting cannot be undone.
+/// Whether this message is the command: exactly !drop, with nothing else in it, typed as a message (type 0) or a
+/// reply (19). Discord's own notices are other types: a new Discord thread's has its name as the content.
+/// Deleting cannot be undone.
 pub fn is_command(msg: &Value) -> bool {
-    msg["content"] == "!drop" && msg["attachments"].as_array().is_none_or(|a| a.is_empty())
+    msg["content"] == "!drop" && matches!(msg["type"].as_i64(), Some(0 | 19)) && msg["attachments"].as_array().is_none_or(|a| a.is_empty())
 }
 
 /// The tracker's answer for a channel, or why there is none.

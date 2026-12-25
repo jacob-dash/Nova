@@ -123,10 +123,10 @@ test('pictures, answers and the OK question are read the same way', { skip: !bui
 });
 
 test('!drop is recognised and worded the same way', { skip: !built && 'nova-bridge.exe is not built' }, () => {
-  const messages = ['!drop', '!Drop', ' !drop', '!drop ', '!drop it', 'drop', ''].flatMap((content) => [{ content, attachments: [] }, { content, attachments: [{}] }]);
+  const messages = ['!drop', '!Drop', ' !drop', '!drop ', '!drop it', 'drop', ''].flatMap((content) => [0, 19, 18, 7].flatMap((type) => [{ content, type, attachments: [] }, { content, type, attachments: [{}] }]));
   const seen = rust(messages.map((message) => ({ fn: 'drop', message })));
-  messages.forEach((m, i) => assert.equal(seen[i], js.isDrop(m.content, m.attachments.length), JSON.stringify(m)));
-  assert.equal(seen.filter(Boolean).length, 1);
+  messages.forEach((m, i) => assert.equal(seen[i], js.isDrop(m.content, m.attachments.length, m.type), JSON.stringify(m)));
+  assert.equal(seen.filter(Boolean).length, 2);
 
   const topics = ['Relay of the /a/ thread matching "x" (4chan thread tracker).', 'Chat', '', undefined];
   const cases = topics.flatMap((topic) => [
