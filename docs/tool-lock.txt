@@ -105,6 +105,7 @@ Allowed in a locked turn (sorted HARMLESS, no outbound address check):
 Allowed only when the address was already written (section 2c):
    read_web_page, scrape_page, crawl_site, extract_web_data, open (links), browser_control,
    expand_url, web_archive, capture_public_page, youtube_transcript, whois_lookup, find_subdomains,
+   subdomain_scan,
    map_domain_hosts, osint_lookup, oracle_research and the other OUTBOUND tools.
 
 Blocked even though the call itself only reads:
