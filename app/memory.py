@@ -212,7 +212,10 @@ class Memory:
                 vocabulary = self._words(last).with_lines(f["text"] for f in facts)
         except Unavailable:
             vocabulary = self._held(last)[1].with_lines(f["text"] for f in facts)
-        question = memory_search.Question(_NOTE_WORDS.sub(" ", query), vocabulary, now)
+        text = _NOTE_WORDS.sub(" ", query)
+        question = memory_search.Question(text, vocabulary, now)
+        if not question.terms:                      # "what is my name", "December 3"
+            question = memory_search.Question(text, vocabulary, now, small=True)
         return memory_search.rank_notes(question, facts, limit, min_cover)
 
     def facts(self):

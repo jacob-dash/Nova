@@ -1,8 +1,8 @@
 """Finding old conversations: how the words of a question are matched, weighed and ranked.
 
 Memory.search and Memory.search_facts (the notes she saved; app/memory.py) and the older lines shown with a message
-(app/recall.py) use this. No model
-and no change to the database: PostgreSQL's full-text index gives the candidate lines, and this module decides.
+(app/recall.py) use this. No model and no change to the database: PostgreSQL's full-text index gives the candidate
+lines, and this module decides.
 
  - Every word ever said, with the number of lines it is in, is held as a small table (Vocabulary; about 1 MB for
    8,000 words), read from the index once and then only added to. A word of the question is looked up there: the same
@@ -47,6 +47,8 @@ these they thing things think this those time to told too up us use used very wa
 whether which while who whom whose why will with within without would yeah yes you your yours
 don doesn didn isn wasn aren weren won wouldn couldn shouldn ve ll re im ive
 """.split())
+# Of these, the ones a saved note can be about ("what is my name"), for a question that has no other word.
+SMALL = frozenset("name like long made need call chat look send right old".split())
 # Past forms that share too few letters with the word itself for stem() to bring them together.
 IRREGULAR = {past: word for word, pasts in {
     "buy": "bought", "sell": "sold", "pay": "paid", "send": "sent", "build": "built", "break": "broke broken", "write": "wrote written",
@@ -293,9 +295,10 @@ def _same(a, b):
 class Question:
     """What a search looks for."""
 
-    def __init__(self, text, vocabulary, now=None, asked=""):
-        """asked: the owner's own message, for its time words when the search text has none."""
-        rest, self.span, self.order = when(text[:MAX_TEXT], now)
+    def __init__(self, text, vocabulary, now=None, asked="", small=False):
+        """asked: the owner's own message, for its time words when the search text has none.
+        small: look for the words of SMALL and of a date too."""
+        rest, self.span, self.order = (text[:MAX_TEXT], None, None) if small else when(text[:MAX_TEXT], now)
         if asked and not self.span and not self.order:
             _, self.span, self.order = when(asked[:MAX_TEXT], now)
         words = []
@@ -306,7 +309,7 @@ class Question:
             else:                             # tea_timer, brew.py: the parts, without a "py" nobody ever said alone
                 words += [w for w in parts if len(w) > 2 or w in vocabulary.words] or parts
         words = [w for w in dict.fromkeys(words) if len(w) >= 2 or _CJK.search(w)]
-        useful = [w for w in words if w not in STOP]
+        useful = [w for w in words if w not in STOP or small and w in SMALL]
         if len(useful) > MAX_WORDS:           # a long message: its rarest words (looking one up takes about 2 ms)
             rarest = sorted(useful, key=lambda w: vocabulary.words.get(w, (0,))[0])[:MAX_WORDS]
             useful = [w for w in useful if w in rarest]
