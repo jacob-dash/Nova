@@ -72,6 +72,15 @@
     <label title="Run commands, write files and start T3 Code work without asking first. Tools marked 'always asks' under Tools still ask."><input type="checkbox" id="opt-auto" checked> Auto-approve actions</label>
     <label title="Let her start conversations when you go quiet"><input type="checkbox" id="opt-idle"> Unprompted chatter</label>
     <label title="Let her say something when you pat, boop or poke her. She reacts with her body either way."><input type="checkbox" id="opt-touch" checked> Talk back when touched</label>
+    <div id="body-row" title="Which Live2D model she wears on this page. Default is the one in config.json, which Discord calls use too.">
+      <label for="opt-body">Body</label>
+      <select id="opt-body">
+        <option value="">Default</option>
+        <option value="model/hiyori/Hiyori.model3.json">Hiyori</option>
+        <option value="model/nova-fox/NovaFox.model3.json">Nova Fox</option>
+        <option value="model/nova-neko/NovaNeko.model3.json">Nova Neko</option>
+      </select>
+    </div>
     <div id="backdrop-row" title="The scene behind her. Untick for the plain pastel look.">
       <label><input type="checkbox" id="opt-backdrop" checked> Background</label>
       <select id="opt-scene" aria-label="Background scene"></select>
