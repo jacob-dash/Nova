@@ -1092,7 +1092,7 @@ The experimental fox model and editable artwork remain saved in
 [Experimental model credits](../web/model/nova-fox/CREDITS.txt)
 
 Nova Neko (`web/model/nova-neko/`, source in `art/nova-neko/`) is a waist-up
-girl with animal ears, cut from a drawing:
+girl with animal ears, redrawn upright in layers so that she moves like Hiyori:
 `model/nova-neko/NovaNeko.model3.json`. Her model and artwork are kept on the
 owner's PC and are not in the repository; without them that choice does not load.
 

@@ -26,6 +26,30 @@ Avatar.load('MODEL').then(() => { m.internalModel.eyeBlink = undefined; window.u
 </script>"""
 
 
+# step(ms) draws that much of her at 60 frames a second, however long each one takes to draw.
+STEPPED = """(() => {
+  const now = performance.now.bind(performance), raf = window.requestAnimationFrame.bind(window);
+  let held = null, queue = new Map(), last = 1e6;
+  performance.now = () => held ?? now();
+  window.requestAnimationFrame = (f) => {
+    const id = ++last;
+    queue.set(id, f);
+    raf(() => { if (held === null && queue.delete(id)) f(now()); });
+    return id;
+  };
+  window.cancelAnimationFrame = (id) => queue.delete(id);
+  window.step = (ms) => {
+    held ??= now();
+    for (const end = held + ms; held < end;) {
+      held += 1000 / 60;
+      const due = queue;
+      queue = new Map();
+      for (const f of due.values()) f(held);
+    }
+  };
+})()"""
+
+
 class AvatarModels(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
         from playwright.async_api import async_playwright
@@ -36,7 +60,7 @@ class AvatarModels(unittest.IsolatedAsyncioTestCase):
         await self.browser.close()
         await self.driver.stop()
 
-    async def open(self, model, query="", size=(900, 1000)):
+    async def open(self, model, query="", size=(900, 1000), script=""):
         async def serve(route):
             path = route.request.url.split("nova.test/", 1)[1].split("?")[0]
             if not path:
@@ -46,6 +70,7 @@ class AvatarModels(unittest.IsolatedAsyncioTestCase):
                 return await route.fulfill(status=404)
             await route.fulfill(body=file.read_bytes(), content_type=mimetypes.guess_type(file)[0] or "application/octet-stream")
         page = await self.browser.new_page(viewport={"width": size[0], "height": size[1]})
+        await page.add_init_script(script)
         self.errors = []
         page.on("pageerror", lambda e: self.errors.append(str(e)))
         await page.route("http://nova.test/**", serve)
@@ -96,24 +121,29 @@ class AvatarModels(unittest.IsolatedAsyncioTestCase):
     @needs_neko
     async def test_gestures_swing_her_hair(self):
         """Hair and ribbon once hung still: the scale was tiny, and physics ran before the gesture was laid on."""
-        page = await self.open(NEKO)
-        peaks = await page.evaluate("""async () => {
+        page = await self.open(NEKO, size=(300, 340), script=STEPPED)
+        # Stepped: a busy PC draws only a few frames a second, and the physics swings less then.
+        await page.evaluate("""() => {
           m.internalModel.motionManager.groups.idle = undefined;
           m.internalModel.motionManager.stopAllMotions();
-          const top = { ParamHairFront: 0, ParamHairSide: 0, ParamClothSway: 0 };
-          m.internalModel.on('beforeModelUpdate', () => { for (const id in top) top[id] = Math.max(top[id], Math.abs(drawn[id])); });
+          window.frames = 0;
+          window.peak = {};
+          window.fresh = () => { for (const id of ['ParamHairFront', 'ParamSideL3', 'ParamBackR3', 'ParamRibbon']) peak[id] = 0; };
+          fresh();
+          m.internalModel.on('beforeModelUpdate', () => { frames++; for (const id in peak) peak[id] = Math.max(peak[id], Math.abs(drawn[id])); });
+          step(100);
           Avatar.gesture('dance');
-          await new Promise((ok) => setTimeout(ok, 4500));
-          const swung = { ...top };
-          await new Promise((ok) => setTimeout(ok, 2500));
-          for (const id in top) top[id] = 0;
-          await new Promise((ok) => setTimeout(ok, 500));
-          return [swung, top];
         }""")
-        for name, peak in peaks[0].items():
-            self.assertGreater(peak, 0.15, name)
-        for name, still in peaks[1].items():
-            self.assertLess(still, 0.15, name)        # and it comes to rest
+        peaks = []
+        for ms in (4500, 5000, 500):
+            await page.evaluate("fresh()")
+            await page.evaluate("(ms) => step(ms)", ms)
+            peaks.append(await page.evaluate("({ ...peak })"))
+        self.assertGreater(await page.evaluate("frames"), 250)
+        for name, peak in peaks[0].items():           # the locks are in degrees
+            self.assertGreater(peak, 0.2 if name in ("ParamHairFront", "ParamRibbon") else 5, name)
+        for name, still in peaks[2].items():
+            self.assertLess(still, 0.2 if name in ("ParamHairFront", "ParamRibbon") else 2, name)   # and it comes to rest
         await page.close()
 
     @needs_neko
