@@ -23,6 +23,7 @@ NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 DISTRO = "sphere"
 PODS_EVERY = 60        # seconds between pod lists
 TASKS_EVERY = 30       # seconds between task looks
+SETTLE = 120           # seconds a pod may be not ready (a rollout, one slow probe) before it counts
 KEEP_LAST = 300        # seconds a look that ran out of time may answer with the last good one
 _cache = {}            # key -> (when, value); ("good", key) -> the last look that got an answer
 
@@ -94,15 +95,24 @@ def _leftover(meta, phase):
                                      if isinstance(o, dict))
 
 
+# One-off runs of foreign or model-written code (Nova's run_code, cve proofs). They start, exit with whatever code
+# the program gave and are deleted by their caller: none of it says anything about the cluster. On 2026-12-24 one
+# proof that exited 2 and was not deleted kept it "degraded" for 9 hours.
+RUNS = ("sandbox",)
+# What a pod waits for while it is merely starting; any other reason (CrashLoopBackOff, ImagePullBackOff) counts at once.
+STARTING = ("ContainerCreating", "PodInitializing")
+
+
 def summarize_pods(doc):
-    """{pods, ready, restarts, bad: [ns/name: why], each: [(ns/name, ready)]} from `kubectl get pods -A -o json`."""
+    """{pods, ready, restarts, bad: [ns/name: why], starting: {ns/name: why}, each: [(ns/name, ready)]} from
+    `kubectl get pods -A -o json`. starting: not ready, with nothing yet that says it failed (see _settled)."""
     pods = ready = restarts = 0
-    bad, each = [], []
+    bad, starting, each = [], {}, []
     for pod in doc.get("items", []):
         meta, status = pod.get("metadata", {}), pod.get("status", {})
         phase = status.get("phase")
-        if phase == "Succeeded" or _leftover(meta, phase):
-            continue                       # finished jobs (helm-install, backups), replaced pods
+        if phase == "Succeeded" or _leftover(meta, phase) or meta.get("namespace") in RUNS:
+            continue                       # finished jobs (helm-install, backups), replaced pods, sandbox runs
         pods += 1
         name = f"{meta.get('namespace')}/{meta.get('name')}"
         containers = status.get("containerStatuses") or []
@@ -112,14 +122,24 @@ def summarize_pods(doc):
         if phase == "Running" and is_ready:
             ready += 1
             continue
-        why = phase or "unknown"
-        for c in containers:
-            waiting = (c.get("state") or {}).get("waiting") or {}
-            if waiting.get("reason"):
-                why = waiting["reason"]
-                break
-        bad.append(f"{name}: {why}")
-    return {"pods": pods, "ready": ready, "restarts": restarts, "bad": bad, "each": each}
+        waits = [w for w in (((c.get("state") or {}).get("waiting") or {}).get("reason") for c in containers) if w]
+        failing = [w for w in waits if w not in STARTING]
+        why = (failing or waits or [phase or "unknown"])[0]
+        if failing or phase == "Failed":
+            bad.append(f"{name}: {why}")
+        else:
+            starting[name] = why
+    return {"pods": pods, "ready": ready, "restarts": restarts, "bad": bad, "starting": starting, "each": each}
+
+
+def _settled(look):
+    """Moves the pods that have been "starting" for SETTLE seconds of looks into bad."""
+    now, before = time.monotonic(), _cache.get("starting", {})
+    since = _cache["starting"] = {name: before.get(name, now) for name in look["starting"]}
+    for name, when in since.items():
+        if now - when >= SETTLE:
+            look["bad"].append(f"{name}: {look['starting'].pop(name)}")
+    return look
 
 
 async def pods():
@@ -135,7 +155,7 @@ async def pods():
             text = (err or out).decode("utf-8", "replace").replace("\x00", "").strip()
             return _good("pods", {"error": (text.splitlines() or ["kubectl failed"])[-1][:160]})
         try:
-            return _good("pods", summarize_pods(json.loads(out)))
+            return _good("pods", _settled(summarize_pods(json.loads(out))))
         except ValueError as e:
             return {"error": f"unreadable pod list: {e}"[:160]}
     return await _cached("pods", PODS_EVERY, look)
@@ -162,7 +182,7 @@ async def cluster_check(service):
         result["detail"] = f"kubectl did not answer: {look['error']}"
         return result
     result["metrics"] = {"pods": look["pods"], "ready": look["ready"], "restarts": look["restarts"]}
-    result["data"] = {"not_ready": look["bad"][:10]}
+    result["data"] = {"not_ready": look["bad"][:10], "starting": list(look["starting"])[:10]}
     db = _db_state()
     if look["bad"]:
         result.update(status="degraded", detail=f"{len(look['bad'])} of {look['pods']} pods not ready: "
@@ -170,6 +190,8 @@ async def cluster_check(service):
     elif db and db.get("state") == "down":
         result.update(status="degraded", detail=f"All {look['pods']} pods ready, but PostgreSQL can't be reached "
                                                 "from Windows (hostlink port 5432); Nova is spooling her writes")
+    elif look["starting"]:
+        result.update(status="up", detail=f"{look['ready']} of {look['pods']} pods ready, the rest starting")
     else:
         result.update(status="up", detail=f"All {look['pods']} pods ready")
     if db:
@@ -297,7 +319,7 @@ SCRAPES = {"cloudflared": _cloudflared, "cnpg": _cnpg}
 async def pods_check(service):
     """One part of the cluster (PostgreSQL, Valkey, the tunnel connectors, ...), from the same pod list as
     cluster_check: service["pods"] lists "<namespace>/<name prefix>" of its pods. Up when every one of them
-    is ready, degraded when only some are, down when none is (or the cluster is not running). The details
+    is ready (or one is only starting, see SETTLE), degraded when only some are, down when none is (or the cluster is not running). The details
     are fixed phrases: the status page shows them as they are (app/statuspage.py DETAILS)."""
     result = dict(id=service["id"], name=service["name"], status="down", latency_ms=None, metrics={},
                   detail="Not running", data={}, checked="k3s pods (kubectl in WSL), shared with the cluster check")
@@ -314,6 +336,8 @@ async def pods_check(service):
     result["data"] = {"not_ready": [name for name, ok in mine if not ok][:10]}
     if not ready:
         result["detail"] = "No pod ready"
+    elif ready < len(mine) and all(ok or name in look["starting"] for name, ok in mine):
+        result.update(status="up", detail="A pod is starting")
     elif ready < len(mine):
         result.update(status="degraded", detail="Some pods not ready")
     else:

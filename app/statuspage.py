@@ -183,7 +183,7 @@ STATUSES = ("up", "degraded", "down", "unknown")
 # The checks' own wording (app/dashboard.py); anything else becomes PROBLEM.
 DETAILS = ("Healthy", "Responding", "No response", "Port open", "Reports it is not ok", "Connected",
            "Not running", "Not set up (game_link)", "Running, not on a server", "Joining", "Idle, game closed",
-           "Tunnel task running", "All pods ready", "Some pods not ready", "No pod ready",   # app/cluster.py
+           "Tunnel task running", "All pods ready", "A pod is starting", "Some pods not ready", "No pod ready",   # app/cluster.py
            "Connector without edge connections", "Connections near the limit", "WAL archiving failing",
            "Reporting", "Not reporting", "Low disk space")                                   # app/pcs.py
 PROBLEM = "Reports a problem"
@@ -240,7 +240,8 @@ def _pick(source, keys, length=40):
 
 def _detail(text):
     text = str(text or "")
-    return (text if text in DETAILS or re.fullmatch(r"HTTP \d{3}|Reconnecting \(\d{1,3} min\)|All \d{1,4} pods ready", text)
+    return (text if text in DETAILS or re.fullmatch(r"HTTP \d{3}|Reconnecting \(\d{1,3} min\)|All \d{1,4} pods ready"
+                                                r"|\d{1,4} of \d{1,4} pods ready, the rest starting", text)
             else PROBLEM if text else None)
 
 
