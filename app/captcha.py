@@ -12,6 +12,12 @@ item goes back into the queue. While the tab is open live the desk also looks by
 itself and runs the same re-check once the check is gone, so Done is often not
 needed.
 
+On a phone a swipe scrolls the tab, a pinch zooms the picture (only there: the
+tab is never told), a tap clicks, and a finger held still, or any finger while
+"Drag" is on, holds the mouse button for sliders and press-and-hold. The tab
+gets mouse events whatever the owner uses, and positions as a part of the
+picture, so the site learns nothing about the screen it is solved on.
+
 Checks are only ever solved by the owner: there is no solver service, and a
 captcha_solver key in config.json is ignored. A site that refuses the browser
 outright is marked blocked and the owner is told; nobody tries another way in.
@@ -708,7 +714,8 @@ CSP = ("default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' 
 HEADERS = {"Cache-Control": "no-store", "X-Robots-Tag": "noindex, nofollow", "Referrer-Policy": "no-referrer",
            "X-Content-Type-Options": "nosniff", "Strict-Transport-Security": "max-age=31536000"}
 STATIC = {"/": ("index.html", "text/html; charset=utf-8"), "/app.js": ("app.js", "text/javascript; charset=utf-8"),
-          "/style.css": ("style.css", "text/css; charset=utf-8")}
+          "/style.css": ("style.css", "text/css; charset=utf-8"),
+          "/sphere-ui.css": ("../status/sphere-ui.css", "text/css; charset=utf-8")}   # the shared theme's one copy here
 
 
 def _view(row, desk):
@@ -815,7 +822,7 @@ def build_app(desk, verify=None):
         return j({"error": "Something went wrong on Nova's side. Try again."}, 500)
 
     app = Starlette(exception_handlers={HTTPException: http_error, Exception: crashed}, routes=[
-        Route("/healthz", health), Route("/", page), Route("/app.js", page), Route("/style.css", page),
+        Route("/healthz", health), *(Route(path, page) for path in STATIC),
         Route("/api/items", listing), Route("/api/stats", stats),
         Route("/api/items/{id}/{what:str}", act, methods=["POST"]),
         WebSocketRoute("/api/items/{id}/live", live_view),
@@ -921,6 +928,7 @@ async def _stream(ws, live, disconnect, desk=None, item_id=None):
     if desk is not None and (live.auto_task is None or live.auto_task.done()):
         live.auto_task = asyncio.create_task(desk._watch_clear(item_id, live))
     cdp, size, frames, pacer = None, {"w": 0, "h": 0}, asyncio.Queue(maxsize=1), Pacer()
+    held = {}   # mouse buttons down on the tab, each with where it was last
 
     def on_frame(params):
         if frames.full():   # only the newest picture is worth sending; the older one is acked unsent
@@ -980,7 +988,7 @@ async def _stream(ws, live, disconnect, desk=None, item_id=None):
         while True:
             try:
                 message = json.loads(await ws.receive_text())
-            except disconnect:
+            except (disconnect, RuntimeError):   # RuntimeError: end_with_item closed it while a message was being handled
                 break
             except (ValueError, KeyError):
                 continue
@@ -994,8 +1002,11 @@ async def _stream(ws, live, disconnect, desk=None, item_id=None):
                     except Exception:
                         pass
                 continue
+            if isinstance(message, dict) and message.get("t") == "ping":   # the page asks whether this still lives
+                await ws.send_text(json.dumps({"t": "pong", "n": int(_num(message.get("n", 0), 0, 1e9))}))
+                continue
             try:
-                await _input(cdp, message, size)
+                await _input(cdp, message, size, held)
             except Exception:
                 pass   # one bad event never ends the view
     except disconnect:
@@ -1010,6 +1021,11 @@ async def _stream(ws, live, disconnect, desk=None, item_id=None):
             live.auto_task.cancel()   # nobody watching: Done is his again
             live.auto_task = None
         if cdp is not None:
+            for button, spot in held.items():   # the view ended in the middle of a press: the job never gets a tab with a button down
+                try:
+                    await cdp.send("Input.dispatchMouseEvent", {"type": "mouseReleased", "button": button, "buttons": 0, "clickCount": 1, **spot})
+                except Exception:
+                    pass
             try:
                 await cdp.send("Page.stopScreencast")
                 await cdp.detach()
@@ -1028,20 +1044,30 @@ def _num(value, low, high):
     return min(max(value, low), high)
 
 
-async def _input(cdp, m, size):
+async def _input(cdp, m, size, held):
     kind = m.get("t")
     mods = int(_num(m.get("mod", 0), 0, 15))
     if kind in ("m", "w"):
-        x, y = _num(m["x"], 0, 1) * size["w"], _num(m["y"], 0, 1) * size["h"]
+        # Whole pixels, as a mouse on that PC gives: a broken number tells how large the picture was where it was touched.
+        x, y = (min(round(_num(m[k], 0, 1) * size[side]), max(int(size[side]) - 1, 0)) for k, side in (("x", "w"), ("y", "h")))
     if kind == "m" and m.get("e") in MOUSE:
         button = m.get("b") if m.get("b") in BUTTONS else "none"
         event = {"type": MOUSE[m["e"]], "x": x, "y": y, "modifiers": mods, "button": button,
                  "buttons": int(_num(m.get("bs", 0), 0, 7)), "clickCount": int(_num(m.get("c", 0), 0, 3))}
+        if event["type"] == "mousePressed" and button != "none":
+            held[button] = {"x": x, "y": y}
+        elif event["type"] == "mouseReleased":
+            held.pop(button, None)
+        else:
+            for spot in held.values():
+                spot.update(x=x, y=y)
         await cdp.send("Input.dispatchMouseEvent", event)
     elif kind == "w":
+        # A finger's way comes as a fraction of the picture (fx, fy), a wheel's as pixels.
+        dx, dy = ((_num(m.get("fx", 0), -5, 5) * size["w"], _num(m.get("fy", 0), -5, 5) * size["h"])
+                  if "fx" in m or "fy" in m else (_num(m.get("dx", 0), -5000, 5000), _num(m.get("dy", 0), -5000, 5000)))
         await cdp.send("Input.dispatchMouseEvent", {"type": "mouseWheel", "x": x, "y": y, "modifiers": mods,
-                                                    "deltaX": _num(m.get("dx", 0), -5000, 5000),
-                                                    "deltaY": _num(m.get("dy", 0), -5000, 5000)})
+                                                    "deltaX": round(dx), "deltaY": round(dy)})
     elif kind == "k" and m.get("e") in ("down", "up"):
         key, code = str(m.get("key", ""))[:32], str(m.get("code", ""))[:32]
         text = str(m.get("text", ""))[:4]

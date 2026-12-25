@@ -2,9 +2,11 @@
 <html lang="en">
 <head>
 <meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, interactive-widget=resizes-content">
+<meta name="theme-color" content="#1b1a18">
 <meta name="robots" content="noindex, nofollow">
 <title>Human checks</title>
+<link rel="stylesheet" href="/sphere-ui.css">
 <link rel="stylesheet" href="/style.css">
 </head>
 <body>
@@ -29,16 +31,17 @@
     <button id="reconnect" class="inline" hidden>Reconnect</button></div>
   <div id="stage">
     <div id="waiting" class="waiting">Connecting to the tab...</div>
-    <img id="screen" alt="Live view of the paused tab" draggable="false" tabindex="0" hidden>
+    <div id="frame" hidden><img id="screen" alt="Live view of the paused tab" draggable="false" tabindex="0" hidden></div>
   </div>
-  <p class="hint muted"><span class="fine">Click the page, then type. Ctrl+V pastes.</span><span class="coarse">Tap the
-    page, then type in the box below.</span> A passed check is noticed by itself; Done re-checks at once.</p>
+  <p class="hint muted"><span class="fine">Click the page, then type. Ctrl+V pastes.</span><span class="coarse">Swipe
+    scrolls, pinch zooms, tap clicks. To slide or hold something, keep the finger still for a moment first, or turn on Drag.</span> A passed check is noticed by itself; Done re-checks at once.</p>
   <form id="typebar">
-    <input id="typed" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="Type into the focused field">
-    <button type="submit">Send</button>
+    <button type="button" id="drag" aria-pressed="false" title="A finger holds the mouse button and drags, instead of scrolling">Drag</button>
+    <input id="typed" autocomplete="off" autocapitalize="off" spellcheck="false" autocorrect="off" enterkeyhint="enter"
+      aria-label="Type into the focused field" placeholder="Type here">
     <button type="button" id="backspace" title="Backspace">Del</button>
     <button type="button" id="tabkey" title="Tab">Tab</button>
-    <button type="button" id="enter">Enter</button>
+    <button type="submit" id="enter">Enter</button>
   </form>
 </main>
 <script src="/app.js"></script>

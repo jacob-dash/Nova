@@ -36,7 +36,7 @@ window.seen = [];
 const keep = e => { const o = {}; for (const k in e) { const v = e[k];
   if (v === null || ['string', 'number', 'boolean'].includes(typeof v)) o[k] = v; } window.seen.push(o); };
 for (const t of ['pointerdown', 'pointerup', 'mousedown', 'mouseup', 'click', 'keydown', 'keyup', 'input',
-                 'paste', 'focus', 'blur', 'resize', 'visibilitychange']) addEventListener(t, keep, true);
+                 'paste', 'focus', 'blur', 'resize', 'visibilitychange', 'wheel', 'pointermove', 'touchstart']) addEventListener(t, keep, true);
 window.env = () => ({ua: navigator.userAgent, langs: navigator.languages.join(','), w: innerWidth, h: innerHeight,
   sw: screen.width, sh: screen.height, ref: document.referrer, cookie: document.cookie,
   tz: Intl.DateTimeFormat().resolvedOptions().timeZone});
@@ -227,6 +227,13 @@ class Privacy(unittest.IsolatedAsyncioTestCase):
                                       "ip": MARKERS["ip"]}))
             await ws.send(json.dumps({"t": "k", "e": "up", "key": "a", "code": "KeyA", "kc": 65}))
             await ws.send(json.dumps({"t": "text", "v": "bc", "cookie": MARKERS["cookie"]}))
+            # A swipe on a phone, and a wheel: a part of the picture, or pixels; neither keeps its odd fraction.
+            for way in ({"fx": 0.0123456, "fy": 0.2345678, "zoom": 3.37, "dpr": 2.625}, {"dx": 0, "dy": 33.3333}):
+                await ws.send(json.dumps({"t": "w", "x": 0.7, "y": 0.8, **way, "ua": MARKERS["ua"]}))
+            for _ in range(50):
+                if len(await self.page.evaluate("seen.filter(e => e.type === 'wheel')")) == 2:
+                    break
+                await asyncio.sleep(0.1)
             for _ in range(50):
                 if await self.page.input_value("#t") == "abc" and any("/clicked" in r["line"] for r in Site.log):
                     break
@@ -242,6 +249,9 @@ class Privacy(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(env, self.env_before, "the page's environment changed while it was being solved")
         clicks = [e for e in seen if e.get("type") == "click"]
         self.assertEqual((clicks[0]["clientX"], clicks[0]["clientY"]), (200, 150))
+        self.assertEqual([(e["deltaX"], e["deltaY"], e["deltaMode"]) for e in seen if e.get("type") == "wheel"],
+                         [(10, 141, 0), (0, 33, 0)])
+        self.assertEqual({e["pointerType"] for e in seen if e.get("type", "").startswith("pointer")}, {"mouse"})
         self.assertTrue(all(e.get("isTrusted") for e in seen if e.get("type") in ("click", "keydown")))
 
     async def test_nothing_about_the_solver_is_kept_or_sent_on(self):
