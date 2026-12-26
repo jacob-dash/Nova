@@ -52,6 +52,11 @@ and quick start, see the [README](../README.md).
   small card at the top left. Actions run without asking by default; untick
   *Auto-approve actions* under the gear to be asked first, and then answer
   with the buttons or by saying "yes" / "go ahead" or "no".
+- **The coordinator**: "get the page bug on the manga site fixed" goes to one
+  standing T3 Code thread that puts the task on the NewsMap board, starts the
+  right agent and keeps a log; "what's running?" reads that log. Which thread
+  it is stands in `data/coordinator.json` (`app/coordinator.py`); without that
+  file she starts threads herself, as below.
 - **T3 Code**: she can hand work to T3 Code's coding agents and check on it:
   "put this in T3 Code: add a dark mode to NewsMap", "how's that going?",
   "what did the agent say?". She can list projects and threads, start a

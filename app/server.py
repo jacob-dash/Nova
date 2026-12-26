@@ -40,7 +40,7 @@ from .tools import (DESKTOP, HOME, IMAGE_TOOLS, NO_WINDOW, approval_level, built
                     resolve_call, run_tool, validate_args)
 from .voice import FISH_RATE, SOUNDS, Voice
 from .hearing import wav_delivery, delivery_context
-from . import captcha, instant_commands, live_control, monitor_client, recall, usermodel, wake
+from . import captcha, coordinator, instant_commands, live_control, monitor_client, recall, usermodel, wake
 from . import trigger_sources, triggers
 from . import t3_digest, tracked_channel
 from . import context_budget
@@ -222,6 +222,7 @@ def system_prompt(spoken=""):
         "idle a day or more, in one project or all) and can settle instead of "
         "archive. For only some threads "
         "(say, the old tests), find their ids first with t3_projects and the project.\n"
+        + (coordinator.PROMPT + "\n" if coordinator.load() else "") +
         "NewsMap is the user's live world-news map on this PC. When they ask what is "
         "happening in the world or about a place or topic in the news, look it up "
         "with newsmap_news instead of answering from memory, and when they ask about "

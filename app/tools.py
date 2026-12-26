@@ -8,7 +8,7 @@ import subprocess
 import time
 from pathlib import Path
 
-from . import memory_search, models, newsmap, outputs, t3, t3_queue, tool_families, toolkit, web
+from . import coordinator, memory_search, models, newsmap, outputs, t3, t3_queue, tool_families, toolkit, web
 
 ROOT = Path(__file__).resolve().parent.parent
 PLUGINS = ROOT / "plugins"   # add-on tools: one .py file each, see toolkit.py
@@ -1029,8 +1029,12 @@ async def run_tool(name: str, args: dict, memory, cfg) -> str:
                 return await t3_queue.shared().add(args["project"], args["message"], args.get("model") or "", args["after"])
             return await t3.start_thread(args["project"], args["message"], cfg, args.get("model") or "")
         if name == "t3_send":
+            if coordinator.means(args["thread"]):
+                return await coordinator.send(args["message"])
             return await t3.send_to_thread(args["thread"], args["message"])
         if name == "t3_show":
+            if coordinator.means(args["thread"]):
+                return _clip(await coordinator.show(), name, args)
             return _clip(await t3.show_thread(args["thread"]), name, args)
         if name == "t3_archive":
             return _clip(await t3.archive_threads(

@@ -290,6 +290,42 @@
     "fixtures": [{"tool": "generate_image", "result": "Image saved. The user already has it."}]
   },
   {
+    "id": "hand_work_to_coordinator",
+    "prompt": "The manga site forgets which page I was on when I come back. Get that fixed, would you?",
+    "expected_tools": ["t3_send"],
+    "allowed_tools": ["t3_show"],
+    "forbidden_tools": ["t3_start", "run_powershell"],
+    "answer_contains": [],
+    "fixtures": [{"tool": "t3_send", "args": {"thread": "coordinator"}, "result": "Handed to the coordinator. It takes it as its next turn: the task goes on the board and in its log."}]
+  },
+  {
+    "id": "feature_wish_to_coordinator",
+    "prompt": "I want the flights page to remember my last search. Oh, and the music player should show lyrics.",
+    "expected_tools": ["t3_send"],
+    "allowed_tools": ["t3_show"],
+    "forbidden_tools": ["t3_start", "run_powershell"],
+    "answer_contains": [],
+    "fixtures": [{"tool": "t3_send", "args": {"thread": "coordinator"}, "result": "Handed to the coordinator. It takes it as its next turn: the task goes on the board and in its log."}]
+  },
+  {
+    "id": "coordinator_status",
+    "prompt": "What does the coordinator have running, and is anything waiting on me?",
+    "expected_tools": ["t3_show"],
+    "allowed_tools": ["coding_agents"],
+    "forbidden_tools": ["t3_send", "t3_start", "run_powershell"],
+    "answer_contains": ["manga"],
+    "fixtures": [{"tool": "t3_show", "args": {"thread": "coordinator"}, "result": "The coordinator's log:\n## Running\n- Manga remembers the page (manga)\n## Queued\n- none\n## Waiting on the owner\n- none\n\nThe thread now:\nCoordinator: completed"}]
+  },
+  {
+    "id": "named_thread_is_still_t3_start",
+    "prompt": "Start a T3 thread in the Flights project on Opus: add a price chart to the results page.",
+    "expected_tools": ["t3_start"],
+    "allowed_tools": ["t3_projects"],
+    "forbidden_tools": ["t3_send", "run_powershell"],
+    "answer_contains": [],
+    "fixtures": [{"tool": "t3_start", "result": "Started a thread in Flights on Claude Opus."}]
+  },
+  {
     "id": "settle_old_threads",
     "prompt": "Can we settle all the T3 threads that are more than a day old?",
     "expected_tools": ["t3_archive"],
