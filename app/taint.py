@@ -333,7 +333,7 @@ FOLLOWS = {
 # last message of the review thread" or "did the agent fix it? Send it to my phone" are reads, and an order hidden in
 # that thread's report must not go through on them (evals/guarded.json, tests/test_leeway.py). When in doubt it is no
 # order: she then says what she would do and he says "do it".
-_T3 = (r"(?:t3(?: code)?|threads?|agents?|jobs?|codex|claude code|(?:claude-)?(?:opus|mythos|fable|astra)[\w.-]*|gpt[- ]?\d[\w.]*)(?!\w|['\u2019]s?\b| (?:list|report|history|log|status|messages?|titles?|output|result|summary|"
+_T3 = (r"(?:t3(?: code)?|threads?|agents?|coordinator|jobs?|codex|claude code|(?:claude-)?(?:opus|mythos|fable|astra)[\w.-]*|gpt[- ]?\d[\w.]*)(?!\w|['\u2019]s?\b| (?:list|report|history|log|status|messages?|titles?|output|result|summary|"
        r"summaries|overview|digest|table|chart|page|link|info|details|count|tool|view|tab|window|screen|file|text|transcript|notes?|names?)s?\b)")
 _WORDS = r"(?:(?!(?:of|about|from|on|in|at|for|with|look|what|that|which|who|how|to|and|is|by|sure|\w+ing)\b)[\w.'-]+ ){0,4}"   # "a new", "the review"
 _NEAR = r"[^.?!\n]{0,80}"
@@ -375,9 +375,9 @@ _ASIDE = re.compile("|".join((
     r"(?:^|(?<=[.?!:,;\n]))\s*have (?:the|any|all|my|both|those|these|they|we|you)\b[^.?!\n]*\?",
     # "summarize what the agent did to fix it", "tell me whether ..." (up to "and then <do this>")
     r"\b(?:what|how|why(?! not| don['\u2019]?t)|whether|which|who|where)\b(?:(?! (?:and|then)\b)[^.?!,:;\n])*",
-    r"\b(?:if|that) (?:the|any|an?) (?:\w+ ){0,2}(?:threads?|agents?|jobs?) (?:asked|has|had|is|was|did|got|made|started|sent|ran)\b[^.?!,:;\n]*",
+    r"\b(?:if|that) (?:the|any|an?) (?:\w+ ){0,2}(?:threads?|agents?|coordinator|jobs?) (?:asked|has|had|is|was|did|got|made|started|sent|ran)\b[^.?!,:;\n]*",
     r"(?<!why )\b(?:don['\u2019]?t(?! forget)|do not(?! forget)|never|without|no need to|not to)\b[^.?!,:;\n]*",
-    r"\b(?:he|she|it|they|page|mail|post|threads?|agents?|jobs?) (?:said|says|say|wants?|asked|asks|told|suggests?|suggested)\b[^.?!:;\n]*",
+    r"\b(?:he|she|it|they|page|mail|post|threads?|agents?|coordinator|jobs?) (?:said|says|say|wants?|asked|asks|told|suggests?|suggested)\b[^.?!:;\n]*",
     r"\bremind me\b[^.?!:;\n]*",
     # to him, not to an agent: "send me the report", "send it to my phone", "a summary of the thread"
     r"\b(?:send|give|tell|show|read|forward|hand|get) (?:me|us)\b(?! (?:an?|another) (?:\w+ ){0,3}(?:threads?|agents?|jobs?)\b)[^.?!,:;\n]*",
