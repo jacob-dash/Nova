@@ -48,6 +48,24 @@ pub struct ChannelInfo {
     pub topic: Option<String>,
 }
 
+/// Discord's answer to one plain request (Account::asked).
+pub struct Answer {
+    pub status: u16,
+    pub body: Value,
+    /// How long Discord wants to be left alone before the next request of this kind.
+    pub wait: Option<Duration>,
+}
+
+/// When something with this id was made, in ms: Discord's ids hold it.
+pub fn snowflake_ms(id: u64) -> u64 {
+    (id >> 22) + DISCORD_EPOCH
+}
+
+/// The lowest id something made at that moment can have.
+pub fn snowflake_at(ms: u64) -> u64 {
+    ms.saturating_sub(DISCORD_EPOCH) << 22
+}
+
 pub enum Event {
     Ready,
     Message(Value),
@@ -209,6 +227,30 @@ impl Account {
             return Ok(value);
         }
         Err(anyhow!("Discord kept asking me to slow down"))
+    }
+
+    /// One request with no words in it, sent once: for work that is in no hurry
+    /// (tidy.rs) and keeps to Discord's own waiting times in full. Only for the
+    /// bot account; a user account is never automated this way.
+    pub async fn asked(&self, method: reqwest::Method, path: &str) -> Result<Answer, String> {
+        if !self.bot {
+            return Err("this is only done with a bot account".into());
+        }
+        let reply = self.request(method, path).send().await.map_err(|e| format!("Discord could not be reached ({})", e.without_url()))?;
+        let status = reply.status().as_u16();
+        let header = |name: &str| reply.headers().get(name).and_then(|v| v.to_str().ok()).map(str::to_string);
+        let seconds = |text: Option<String>| text.and_then(|t| t.trim().parse::<f64>().ok());
+        let (after, left, reset) = (seconds(header("retry-after")), header("x-ratelimit-remaining"), seconds(header("x-ratelimit-reset-after")));
+        let text = reply.text().await.map_err(|_| "Discord's answer broke off".to_string())?;
+        let body: Value = serde_json::from_str(&text).unwrap_or(Value::Null);
+        let wait = match status {
+            // The longer of the two, should they ever differ.
+            429 => Some(body["retry_after"].as_f64().unwrap_or(0.0).max(after.unwrap_or(0.0))).filter(|s| *s > 0.0),
+            _ if left.as_deref() == Some("0") => reset,
+            _ => None,
+        };
+        let wait = wait.filter(|s| s.is_finite() && *s >= 0.0).map(|s| Duration::from_secs_f64(s.min(7.0 * 86_400.0)));
+        Ok(Answer { status, body, wait })
     }
 
     fn message(content: &str, _quiet: bool) -> Value {

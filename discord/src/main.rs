@@ -50,6 +50,7 @@ mod keywatch;
 mod nova;
 mod polls;
 mod text;
+mod tidy;
 
 use std::collections::HashMap;
 use std::io::Write;
@@ -103,7 +104,7 @@ pub struct Cfg {
 }
 
 impl Cfg {
-    fn load() -> Cfg {
+    pub fn load() -> Cfg {
         let home = PathBuf::from(std::env::var_os("LOCALAPPDATA").or_else(|| std::env::var_os("USERPROFILE")).unwrap_or_default()).join("waifu");
         let work = home.join("discord-bridge");
         let env_file = home.join("discord.env");
