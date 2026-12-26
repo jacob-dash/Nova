@@ -996,6 +996,65 @@ impl App {
         }
     }
 
+    // ------------------------------------------------------ tidying the DM ----
+    /// Her own posts older than a week go from the owner's DM with the bot (tidy.rs decides
+    /// everything). DISCORD_CLEANUP* are read anew at every round, so switching it on, off or to
+    /// a dry run needs no restart; settings that cannot be read are the same as off.
+    async fn keep_tidy(self: Rc<Self>) {
+        let mut job: Option<crate::tidy::Tidy> = None;
+        let mut said = String::new();
+        let mut say = |now: String| {
+            if said != now {
+                if !now.is_empty() {
+                    log!("cleanup: {now}");
+                }
+                said = now;
+            }
+        };
+        const LOOK: Duration = Duration::from_secs(60);
+        loop {
+            let set = match crate::tidy::settings(&Cfg::load()) {
+                Ok(None) => { say(String::new()); None }
+                Err(why) => { say(why); None }
+                Ok(Some(set)) => Some(set),
+            };
+            // The bot account and no other: owner_channel would fall back to the call account.
+            let bot = self.bot.borrow().clone();
+            let (Some(set), Some(account)) = (set, bot.clone().filter(|b| b.bot && b.ready.get())) else {
+                if set.is_some() && bot.is_none() {
+                    say("it is on, but there is no bot account (DISCORD_BOT_TOKEN); the call account is a user account and is never used for this, so nothing is read or deleted".into());
+                }
+                tokio::time::sleep(LOOK).await;
+                continue;
+            };
+            say(format!("on, {} days{}", set.days, if set.dry { ", a dry run: it only counts" } else { "" }));
+            let outbox = self.cfg.root.join("data").join("discord").join("outbox");
+            let (busy, asking) = (self.clone(), self.clone());
+            let place = crate::tidy::Place {
+                account,
+                owner: self.cfg.owner.clone(),
+                data: self.cfg.root.join("data"),
+                pictures: ["images", "screenshots"].iter().map(|name| self.cfg.home.join(name)).collect(),
+                busy: Box::new(move || {
+                    !busy.st.borrow().posting.is_empty()
+                        || std::fs::read_dir(&outbox).is_ok_and(|list| list.flatten().any(|e| MESSAGE_NAME.is_match(&e.file_name().to_string_lossy())))
+                }),
+                asking: Box::new(move || asking.st.borrow().asking.is_some()),
+            };
+            let job = job.get_or_insert_with(|| crate::tidy::Tidy::new(self.cfg.work.join("cleanup.json")));
+            let wait = job.round(set, &place, now_ms() as u64).await;
+            // A long wait is cut short only by changed settings.
+            let until = Instant::now() + wait;
+            loop {
+                let left = until.saturating_duration_since(Instant::now());
+                tokio::time::sleep(left.min(LOOK)).await;
+                if left <= LOOK || crate::tidy::settings(&Cfg::load()) != Ok(Some(set)) {
+                    break;
+                }
+            }
+        }
+    }
+
     // ----------------------------------------- pictures the owner shows her ----
     // Each is downloaded from Discord's own file servers (nowhere else,
     // whatever address the message carries) into a folder beside the log,
@@ -2427,6 +2486,13 @@ pub async fn run(cfg: Cfg, test: Option<Test>) -> Result<()> {
                     _ => app.sweep_shared(),
                 }
             }
+        });
+    }
+    {
+        let app = app.clone();
+        spawn_local(async move {
+            tokio::time::sleep(Duration::from_secs(120)).await; // first whatever waits after a start
+            app.keep_tidy().await;
         });
     }
     {

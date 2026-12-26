@@ -285,6 +285,10 @@ Anything in Nova can send you a DM the same way: `app/discord_outbox.post(text)`
 leaves a file in `data/discord/outbox/` that the Discord bridge posts and
 deletes.
 
+Her own posts older than a week can be deleted from that DM once a day, with the
+bot account only (`DISCORD_CLEANUP`, off by default, and first only counting):
+[Tidying the Discord DM](discord-cleanup.md).
+
 **On her page, and on your phone:** the terminal button beside the gear opens the
 **T3 Code jobs** sheet, made for the phone where T3 Code itself is not at hand.
 The button carries the number of jobs under way and turns pink when one is
