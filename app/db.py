@@ -641,7 +641,7 @@ def database(data_dir=None):
                 raise ValueError(f"bad schema name {schema!r}")
             ephemeral = schema != "public"
             files = folder
-            if ephemeral and folder == LIVE_DATA:
+            if (ephemeral or throwaway_pg.testing()) and folder == LIVE_DATA:
                 # Her own folder holds the spool she replays into the live database: a test must neither add
                 # to it nor replay it into its throwaway schema.
                 files = Path(tempfile.mkdtemp(prefix="nova-test-data-"))
