@@ -130,7 +130,6 @@ STATUS_DEFAULTS = {
     "hostlink": {"public": True, "status_group": "infra", "status_order": 5, "status_name": "Hostlink"},
     "registry": {"public": True, "status_group": "infra", "status_order": 6, "status_name": "Registry"},
     "anubis": {"public": True, "status_group": "infra", "status_order": 7, "status_name": "Bot check"},
-    "decepticon": {"public": True, "status_group": "tools", "status_name": "Decepticon"},
 }
 
 

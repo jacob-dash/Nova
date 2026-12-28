@@ -193,7 +193,7 @@ class StatusPortTest(unittest.TestCase):
         """What the page showed when these were lists in this file (2026-12-09)."""
         infra = {"cluster", "postgres", "valkey", "tunnel", "hostlink", "registry", "anubis"}   # STATUS_DEFAULTS
         self.assertEqual(LAYOUT.public, {"newsmap", "nova", "flights", "anime", "zenith", "music", "manga", "west",
-                                         "homepage", "auth", "orbi", "partychat", "decepticon"} | infra)
+                                         "homepage", "auth", "orbi", "partychat"} | infra)
         self.assertEqual(LAYOUT.signed_out, LAYOUT.public)   # everyone sees every public service (2026-12-19)
         self.assertEqual(LAYOUT.groups, (
             ("home", "spherein.space", ("homepage", "auth")),
@@ -202,12 +202,11 @@ class StatusPortTest(unittest.TestCase):
             ("flights", "Flights", ("flights",)),
             ("media", "Media", ("west", "anime", "manga", "music")),
             ("games", "Games", ("zenith", "orbi", "partychat")),
-            ("tools", "Tools", ("decepticon",)),
             ("infra", "Infrastructure", ("cluster", "postgres", "valkey", "tunnel", "hostlink", "registry", "anubis"))))
         self.assertEqual(LAYOUT.names, {"homepage": "Homepage", "auth": "Sign-in", "newsmap": "NewsMap", "nova": "Nova",
                                         "flights": "Flights", "west": "West", "anime": "Anime", "manga": "Manga",
                                         "music": "Music", "zenith": "Noosphere", "orbi": "Orbi", "partychat": "Party chat",
-                                        "decepticon": "Decepticon", "cluster": "k3s", "postgres": "PostgreSQL",
+                                        "cluster": "k3s", "postgres": "PostgreSQL",
                                         "valkey": "Valkey", "tunnel": "Tunnel", "hostlink": "Hostlink",
                                         "registry": "Registry", "anubis": "Bot check"})
         # a config.json entry overrides its site; a private site (vpn) and the unmarked ones stay off
@@ -225,7 +224,7 @@ class StatusPortTest(unittest.TestCase):
             {"id": "vpn", "public": True, "status_group": "tools", "status_order": 1, "status_name": "VPN"},
             {"id": "partychat", "mode": "enforce"}])
         moved = statuspage.layout(cfg)
-        self.assertIn(("tools", "Tools", ("vpn", "decepticon")), moved.groups)
+        self.assertIn(("tools", "Tools", ("vpn",)), moved.groups)
         self.assertEqual([g[0] for g in moved.groups][-3:], ["games", "tools", "infra"])   # GROUP_NAMES order
         self.assertIn("tools", statuspage.GROUP_COLORS)
         # a site's mode no longer decides who sees it: signed out shows every public one

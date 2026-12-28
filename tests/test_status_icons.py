@@ -10,7 +10,7 @@ from app import statuspage
 
 PUBLIC_SITES = ("homepage", "auth", "api", "newsmap", "doujinvault", "nova", "captcha", "flights",
                 "west", "anime", "manga", "music", "zenith", "orbi", "partychat", "donut", "recon",
-                "relays", "vpn", "crm", "translate", "jobs", "mcp", "mapart", "decepticon", "gitea",
+                "relays", "vpn", "crm", "translate", "jobs", "mcp", "mapart", "gitea",
                 "logger", "cluster", "postgres", "valkey", "tunnel", "hostlink", "registry", "anubis")
 
 
