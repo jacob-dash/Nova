@@ -12,8 +12,8 @@
                                   right answer is "nothing found",
                        "asof": id of the question itself when it was really asked, else null}]
 
-The rows go into a throwaway PostgreSQL schema (nova_test_msearch_<pid>_..., dropped at exit; after a killed run drop
-it by hand, it holds the conversations), never the live one. Each question is asked as
+The rows go into a throwaway schema (dropped at exit; the next run clears what a killed one left) on the PostgreSQL
+that SPHERE_TEST_PG_URL names, never the live one (app/throwaway_pg.py). Each question is asked as
 it is in use: only what was said before it exists, and the question itself is the newest line. A result is right
 when its line lies in the right conversation. Only numbers and question ids are printed; --show adds the results'
 line ids. --notes measures the notes she saved (Memory.search_facts) with two more private files: notes.json
@@ -75,7 +75,7 @@ class Store:
         end = time.monotonic() + 15
         while not (self.memory.db.ready and self.memory.db.up()):
             if time.monotonic() > end:
-                raise SystemExit("PostgreSQL is not reachable")
+                raise SystemExit("no throwaway PostgreSQL: name one in SPHERE_TEST_PG_URL (tests/pg_server.py)")
             time.sleep(0.05)
         if self.memory.db.schema == "public":
             raise SystemExit("refusing to run on the live schema")

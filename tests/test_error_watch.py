@@ -10,7 +10,7 @@ from types import SimpleNamespace
 from unittest import mock
 
 import tests  # noqa: F401  (throwaway schema, empty registry)
-from app import discord_outbox, error_watch as errors
+from app import discord_outbox, error_watch as errors, throwaway_pg
 
 CONF = dict(errors.DEFAULTS)
 TABLE = """create table sphere_errors (fingerprint text primary key, app text, kind text, message text default '',
@@ -197,7 +197,7 @@ class Tool(Base):
 class Postgres(Base):
     def test_her_role_reads_and_resolves(self):
         """The server test/errors.test.js of the auth repo wrote to: database west, role nova."""
-        url = os.environ["ERRORS_TEST_PG"]
+        url = throwaway_pg.refuse_live(os.environ["ERRORS_TEST_PG"], any_name=True)
         apps = {"west": "west", "other": "other"}
         found, failed = errors.read(apps, url, resolved=True)
         self.assertEqual((failed, found["other"]), ([], []))

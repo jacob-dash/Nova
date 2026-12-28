@@ -11,6 +11,9 @@ tools at import, so `unittest discover` in one process clashes), a few at a
 time. Node suites run with `node --test`, the Rust bridge with `cargo test`,
 and "lint" is `ruff check` (pyproject.toml) when ruff is installed
 (requirements-dev.txt). Exit code is the number of failed suites.
+
+The Python suites get a throwaway PostgreSQL (pg_server.py), or the one
+SPHERE_TEST_PG_URL names; never the live server.
 """
 import concurrent.futures
 import importlib.util
@@ -20,6 +23,8 @@ import subprocess
 import sys
 import time
 from pathlib import Path
+
+import pg_server
 
 ROOT = Path(__file__).resolve().parent.parent
 TESTS = ROOT / "tests"
@@ -74,6 +79,17 @@ def main():
     if "--list" in args:
         print("\n".join(name for name, _, _ in todo))
         return 0
+    if not any(name.startswith("test_") for name, _, _ in todo):
+        return play(todo, verbose)
+    with pg_server.server() as address:
+        if address:
+            os.environ[pg_server.ENV] = address
+        else:
+            print(f"no throwaway PostgreSQL to start ({pg_server.ENV}, SPHERE_TEST_PG_BIN): the tests that need one are skipped")
+        return play(todo, verbose)
+
+
+def play(todo, verbose):
     started = time.monotonic()
     failed = []
     workers = max(2, min(6, (os.cpu_count() or 4) // 2))

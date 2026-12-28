@@ -1,6 +1,7 @@
 """migrate() waits for another process that is migrating, past the role's lock_timeout (Review 09: the
 nova role has lock_timeout 5 s). 500 ms set on the session stands in for the role's value, so the test
-changes no role. Throwaway schema (tests/__init__.py); skipped when PostgreSQL can't be reached."""
+changes no role. Throwaway server and schema (tests/__init__.py); skipped without one."""
+import os
 import threading
 import time
 import unittest
@@ -20,10 +21,10 @@ def reachable():
         return False
 
 
-@unittest.skipUnless(reachable(), "PostgreSQL not reachable")
+@unittest.skipUnless(reachable(), "no throwaway PostgreSQL (SPHERE_TEST_PG_URL)")
 class MigrateWaitsPastLockTimeout(unittest.TestCase):
     def test_second_migrator_waits_for_the_first(self):
-        schema = f"nova_test_mig_{int(time.time() * 1000)}"
+        schema = f"{os.environ['NOVA_PG_SCHEMA']}_mig_{int(time.time() * 1000)}"
         conn = dbm.open_connection(URL, schema)
         holder = dbm.open_connection(URL)
         try:

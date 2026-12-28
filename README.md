@@ -167,6 +167,10 @@ bridge, `-v` to see the output of passing suites. One suite by hand:
 node --test tests/speech_text.test.mjs
 ```
 
+The suites that need a database get a throwaway PostgreSQL, never Nova's own: `run_all.py` starts one for the run
+(from `SPHERE_TEST_PG_BIN`, PATH, or the auth repo's `embedded-postgres`), or uses the server `SPHERE_TEST_PG_URL`
+names. One such suite by hand: `python tests\pg_server.py tests.test_db`.
+
 With `pip install -r requirements-dev.txt` the run also has a `lint` suite
 (`ruff check`, set up in `pyproject.toml` to report mistakes, not style).
 

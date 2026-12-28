@@ -27,6 +27,8 @@ from datetime import datetime, timezone
 from pathlib import Path
 from urllib.parse import urlsplit
 
+from . import throwaway_pg
+
 ROOT = Path(__file__).resolve().parent.parent
 INFRA = ROOT.parent
 BACKUP_DIR = INFRA / "data" / "sphere-k8s" / "backups"
@@ -425,6 +427,8 @@ def memory_text(found: list[dict]) -> str:
 # ---- sign-ins --------------------------------------------------------------------------------------
 
 def read_url(path: Path = GATEWAY_ENV) -> str | None:
+    if path == GATEWAY_ENV and throwaway_pg.testing():
+        return None      # the gateway's live records are not for a test to read
     try:
         for line in Path(path).read_text(encoding="utf-8-sig").splitlines():
             if line.startswith("DATABASE_URL="):

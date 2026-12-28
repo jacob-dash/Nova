@@ -140,7 +140,7 @@ class Asked(unittest.TestCase):
         end = time.monotonic() + 10
         while not (m.db.ready and m.db.up()):
             if time.monotonic() > end:
-                raise unittest.SkipTest("PostgreSQL is not reachable")
+                raise unittest.SkipTest("no throwaway PostgreSQL (SPHERE_TEST_PG_URL)")
             time.sleep(0.02)
         for ts, role, content in sorted(TALK + FILLER, key=lambda r: r[0]):
             cls.say(role, content, at(ts))

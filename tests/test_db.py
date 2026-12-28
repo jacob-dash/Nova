@@ -1,7 +1,7 @@
-"""app/db.py against the real PostgreSQL (throwaway schemas, see tests/__init__.py): the first load,
+"""app/db.py against a throwaway PostgreSQL (SPHERE_TEST_PG_URL, see tests/__init__.py): the first load,
 the spool while the database is down and its replay, ids made before the first load, a refused
 write not blocking the rest, and the one-time SQLite import being safe to run twice.
-Skipped when PostgreSQL can't be reached."""
+Skipped without one: python tests/pg_server.py tests.test_db starts it."""
 import json
 import os
 import sqlite3
@@ -27,7 +27,7 @@ def reachable():
 
 
 ONLINE = reachable()
-DOWN_URL = "postgresql://nova:x@127.0.0.1:1/nova?connect_timeout=1"
+DOWN_URL = "postgresql://nova:x@127.0.0.1:1/nova_test?connect_timeout=1"
 
 
 def wait(predicate, seconds=30):
@@ -43,7 +43,7 @@ def schema_name(tag):
     return f"{os.environ['NOVA_PG_SCHEMA']}_{tag}_{int(time.time() * 1000) % 10**8}"
 
 
-@unittest.skipUnless(ONLINE, "PostgreSQL is not reachable")
+@unittest.skipUnless(ONLINE, "no throwaway PostgreSQL (SPHERE_TEST_PG_URL)")
 class DatabaseTests(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()

@@ -60,7 +60,7 @@ class StoredTest(unittest.TestCase):
         self.temp = tempfile.TemporaryDirectory()
         self.memory = Memory(Path(self.temp.name) / "memory.db")
         if not wait(lambda: self.memory.db.ready and self.memory.db.up()):
-            self.skipTest("PostgreSQL is not reachable")
+            self.skipTest("no throwaway PostgreSQL (SPHERE_TEST_PG_URL)")
 
     def tearDown(self):
         self.memory.close()

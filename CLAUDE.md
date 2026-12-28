@@ -10,8 +10,10 @@ tasks, other services) are in the owner's private notes (SPHERE.md), not here.
 - Python is Nova's venv (see SPHERE.md for where it is); run from the repo root.
 - One module per process: `python -m unittest tests.test_<name>`. Several modules import the same
   plugin twice when loaded together.
-- `tests/__init__.py` gives every run a throwaway PostgreSQL schema (`NOVA_PG_SCHEMA`), dropped at exit,
-  and an empty site registry. Always import tests through the `tests` package. Never import `app.db`
+- Tests never use the live PostgreSQL. `tests/__init__.py` gives every run a throwaway schema (`NOVA_PG_SCHEMA`) on the
+  server `SPHERE_TEST_PG_URL` names, and an empty site registry; a live-looking address is refused, and without one the
+  stores live in RAM and the database tests are skipped. `python tests/pg_server.py tests.test_db` starts a server for
+  the modules you name, `tests/run_all.py` for the whole run (`app/throwaway_pg.py` has the rules). Always import tests through the `tests` package. Never import `app.db`
   against the live data folder outside Nova (a probe once imported into the live database while she ran).
 - Do not run `tests/test_hytale_nova.py` (it reaches the live game proxy) or `tests/run_all.py`
   without a filter (it includes that module).
@@ -30,7 +32,8 @@ tasks, other services) are in the owner's private notes (SPHERE.md), not here.
   tool counts as both.
 - After adding or moving a tool, run `python -m app.evaluate --cli` (fixtures only).
 - `python -m app.evaluate --guarded` plays conversations with injected instructions through her real loop, taint guard
-  and approvals (`evals/guarded.json`; `--role chat` with her real model). Set `NOVA_PG_SCHEMA=nova_test_eval_<n>` first.
+  and approvals (`evals/guarded.json`; `--role chat` with her real model). Set `NOVA_PG_SCHEMA=nova_test_eval_<n>` first
+  (without `SPHERE_TEST_PG_URL` her stores are then in RAM only).
 
 ## Running Nova
 - Do not restart her unless the task needs it. Restart with NewsMap's `scripts/stop-nova.ps1`;

@@ -23,7 +23,8 @@ Why it is built this way
   schema_migrations. Times are timestamptz (floats of seconds in Python), JSON is jsonb.
 
 Tests (tests/__init__.py) set NOVA_PG_SCHEMA: then every data folder gets its own throwaway schema
-(dropped when the process ends) and nothing touches the live tables."""
+(dropped when the process ends) on the server SPHERE_TEST_PG_URL names, or no database when it is not
+set. The connection string above is never used for them (throwaway_pg.py)."""
 import atexit
 import hashlib
 import json
@@ -40,6 +41,8 @@ try:
     import psycopg
 except ImportError:          # the stores still work from RAM and the spool; status() says why
     psycopg = None
+
+from . import throwaway_pg
 
 ROOT = Path(__file__).resolve().parent.parent
 LIVE_DATA = (ROOT / "data").resolve()
@@ -153,7 +156,10 @@ def dumps(value):
 
 
 def read_url():
-    """DATABASE_URL from NOVA_DATABASE_URL or the env file; None when there is none."""
+    """DATABASE_URL from NOVA_DATABASE_URL or the env file; None when there is none. In a test process:
+    the throwaway server's, or None."""
+    if throwaway_pg.testing():
+        return throwaway_pg.url()
     url = os.environ.get("NOVA_DATABASE_URL")
     if url:
         return url
@@ -168,7 +174,10 @@ def read_url():
 
 
 def open_connection(url, schema="public"):
-    """A connection to Nova's database, autocommit, with short timeouts."""
+    """A connection to Nova's database, autocommit, with short timeouts. A throwaway schema, or any
+    connection of a test process, is refused on the live server (throwaway_pg.LiveDatabase)."""
+    throwaway = schema != "public" or throwaway_pg.testing()
+    key = throwaway_pg.hold(url) if throwaway else None
     kw = {"connect_timeout": CONNECT_TIMEOUT, "autocommit": True, "application_name": "nova",
           "options": f"-c search_path={schema} -c statement_timeout=10000"}
     # libpq tries ::1 first for "localhost" and waits out the whole timeout there (hostlink listens
@@ -178,7 +187,7 @@ def open_connection(url, schema="public"):
         kw["hostaddr"] = "127.0.0.1"
     conn = psycopg.connect(url, **kw)
     if schema != "public":
-        conn.execute(f'CREATE SCHEMA IF NOT EXISTS "{schema}"')
+        throwaway_pg.make_schema(conn, schema, key)
     return conn
 
 
@@ -629,7 +638,7 @@ def database(data_dir=None):
             if not re.fullmatch(r"[a-z_][a-z0-9_]{0,62}", schema):
                 raise ValueError(f"bad schema name {schema!r}")
             ephemeral = schema != "public"
-            db = Database(folder, read_url(), schema, ephemeral=ephemeral)
+            db = Database(folder, throwaway_pg.url() if ephemeral else read_url(), schema, ephemeral=ephemeral)
             _databases[key] = db
             if ephemeral:
                 _ephemeral.append(db)
@@ -656,15 +665,15 @@ def forget(data_dir):
 
 @atexit.register
 def _drop_test_schemas():
-    """Throwaway schemas (tests) are removed when the process ends."""
+    """Throwaway schemas (tests) are removed when the process ends; one that is killed leaves them to
+    the next (throwaway_pg.sweep)."""
     if not _ephemeral or psycopg is None:
         return
-    url = read_url()
-    if not url:
-        return
     try:
-        kw = {"hostaddr": "127.0.0.1"} if urlsplit(url).hostname == "localhost" else {}
-        with psycopg.connect(url, connect_timeout=CONNECT_TIMEOUT, autocommit=True, **kw) as conn:
+        url = throwaway_pg.url()
+        if not url:
+            return
+        with throwaway_pg.connect(url) as conn:
             for db in _ephemeral:
                 db.closed = True
                 conn.execute(f'DROP SCHEMA IF EXISTS "{db.schema}" CASCADE')
