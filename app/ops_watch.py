@@ -245,9 +245,10 @@ def without_advice(text: str) -> str:
 
 
 def base_backup_status(doc, conf: dict, now: float | None = None) -> dict | None:
-    """{"age", "problems": [(key, text)], "waiting": [...]} from the operator's Backup objects (kubectl's JSON list), or None when
-    `doc` is no such list: then nothing is known, which is neither fine nor a problem. "waiting" holds what is no problem yet because a
-    backup is running (a PC that was off starts the missed one at boot), but keeps an alert open that was told.
+    """{"age", "problems": [(key, text)], "waiting": [(key, text)]} from the operator's Backup objects (kubectl's JSON
+    list), or None when `doc` is no such list: then nothing is known, which is neither fine nor a problem. "waiting"
+    is no problem yet because a backup is running (a PC that was off starts the missed one at boot), but it keeps an
+    alert open that was told.
 
     The objects and not the cluster's status fields: those stay empty for backups made through a plugin."""
     now = now or time.time()
@@ -268,8 +269,7 @@ def base_backup_status(doc, conf: dict, now: float | None = None) -> dict | None
             running = True
     problems = []
     if ended and ended[1] == "failed":
-        left = (f"The newest good one is {_age_text(now - good)} old; together with the archived WAL it can still be "
-                "restored." if good else "There is no good one.")
+        left = (f"The newest good one is {_age_text(now - good)} old." if good else "There is no good one.")
         problems.append(("basebackup:failed", f"The last base backup of the PostgreSQL cluster failed (started "
                          f"{_utc(ended[0])}). {left}{WHAT_TO_DO} start one by hand at a quiet time, or wait for the next "
                          "nightly one. Delete no older backup until one has succeeded."))

@@ -178,8 +178,7 @@ async def look(ctx, conf, now=None):
             problems += base["problems"] + [(k, text) for k, text in base["waiting"] if k in open_before]
             state.pop("base_unread", None)
         else:   # the same for the base backups while the cluster can't be reached
-            problems += [(k, v["text"]) for k, v in open_before.items()
-                         if k.startswith("basebackup:") and k != "basebackup:unread"]
+            problems += [(k, v["text"]) for k, v in open_before.items() if k.startswith("basebackup:")]
             problems += ops.base_backup_unread(state, conf, now)
         new, cleared = ops.reconcile(state, problems, now, {"memory:": conf["memory_clear_hours"] * 3600})
         state["jobs_seen"] = sorted({*(state.get("jobs_seen") or []), *jobs})

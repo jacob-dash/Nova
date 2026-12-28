@@ -475,6 +475,9 @@ class Plugin(unittest.TestCase):
         self.assertEqual(sent(), [])
         self.assertEqual(look(now + 27 * 3600), ["basebackup:unread"])
         self.assertEqual(len(sent()), 1)
+        # The PC was off, the cluster is still away: that is not "back to normal".
+        self.assertEqual(look(now + 40 * 3600), ["basebackup:unread"])
+        self.assertEqual(len(sent()), 1)
 
     def test_a_pc_that_was_off_is_no_day_of_looks(self):
         look, sent = self.rounds()
