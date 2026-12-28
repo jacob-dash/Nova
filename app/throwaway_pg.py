@@ -102,6 +102,11 @@ def hold(address):
         return key
 
 
+def held(address):
+    """Whether hold() has found this server to be a throwaway one."""
+    return address in _held
+
+
 def make_schema(conn, schema, key):
     with conn.transaction():
         if conn.execute("SELECT count(*) FROM pg_namespace WHERE nspname = %s", (schema,)).fetchone()[0]:

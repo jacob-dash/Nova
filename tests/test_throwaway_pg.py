@@ -88,6 +88,23 @@ class Refused(unittest.TestCase):
         self.assertEqual(conn.execute.call_count, 1)               # nothing was made
         conn.close.assert_called()
 
+    def test_a_check_that_fails_counts_as_a_no(self):
+        address = "postgresql://nova:x@127.0.0.1:55498/nova_test"
+        for error in (db.psycopg.errors.InsufficientPrivilege("no rights"), db.psycopg.OperationalError("gone")):
+            conn = mock.MagicMock()
+            conn.execute.side_effect = error
+            with mock.patch.object(db.psycopg, "connect", return_value=conn), self.assertRaises(type(error)):
+                db.open_connection(address, "nova_test_x")
+            self.assertEqual(conn.execute.call_count, 1)
+            self.assertFalse(throwaway_pg.held(address))
+
+    def test_the_clean_up_at_the_end_skips_a_server_that_was_not_checked(self):
+        with mock.patch.dict(os.environ, {throwaway_pg.ENV: "postgresql://nova:x@127.0.0.1:55497/nova_test"}), \
+                mock.patch.object(db, "_ephemeral", [mock.MagicMock(schema="nova_test_x")]), \
+                mock.patch.object(db.psycopg, "connect") as connect:
+            db._drop_test_schemas()
+        connect.assert_not_called()
+
 
 class NeverHerOwnAddress(unittest.TestCase):
     """Port 1 stands in for her connection string: nothing listens there."""

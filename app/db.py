@@ -671,7 +671,7 @@ def _drop_test_schemas():
         return
     try:
         url = throwaway_pg.url()
-        if not url:
+        if not url or not throwaway_pg.held(url):      # never checked, so nothing of ours is there
             return
         with throwaway_pg.connect(url) as conn:
             for db in _ephemeral:
