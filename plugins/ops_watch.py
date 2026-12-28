@@ -158,6 +158,7 @@ async def look(ctx, conf, now=None):
     problems += backup["problems"]
     jobs = await asyncio.to_thread(ops.job_reports, folder)
     problems += ops.job_problems(jobs, state.get("jobs_seen"), conf, now)
+    problems += await asyncio.to_thread(ops.idle_sign_problems, folder)
     base = ops.base_backup_status(await base_backup_doc(), conf, now)
     result = await asyncio.to_thread(ops.read_restore, folder)
     restore = ops.restore_status(result, conf, _baseline(state, result), now)

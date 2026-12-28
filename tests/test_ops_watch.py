@@ -57,6 +57,12 @@ class OtherCopies(unittest.TestCase):
         self.assertIn("not finished for 2 days", got["backup:job:offsite"])
         self.assertIn("no readable report", got["backup:job:secrets"])
 
+    def test_the_off_site_copy_waits_for_an_idle_pc_so_it_may_be_older(self):
+        self.report("offsite", hours=33); self.report("gitea", hours=33)
+        self.assertEqual(list(self.problems()), ["backup:job:gitea"])
+        self.report("offsite", hours=35)
+        self.assertIn("backup:job:offsite", self.problems())
+
     def test_a_job_that_never_reported_is_quiet_and_one_that_stopped_reporting_is_not(self):
         self.report("offsite")
         self.assertEqual(self.problems(), {})
@@ -184,8 +190,8 @@ class BaseBackups(unittest.TestCase):
         self.assertEqual(self.keys(self.failed(3), self.good(1)), [])
 
     def test_too_old(self):
-        self.assertEqual(self.keys(self.good(27)), ["basebackup:stale"])
-        self.assertEqual(self.keys(self.good(25)), [])
+        self.assertEqual(self.keys(self.good(35)), ["basebackup:stale"])
+        self.assertEqual(self.keys(self.good(33)), [])   # one at 01:00, the next one not before 08:10 the day after
         self.assertEqual(self.keys(self.good(38), self.failed(1)), ["basebackup:failed", "basebackup:stale"])
 
     def test_one_that_is_running_gets_its_time(self):
@@ -205,12 +211,25 @@ class BaseBackups(unittest.TestCase):
         self.assertEqual(self.keys(self.failed(1)), ["basebackup:failed", "basebackup:none"])
 
     def test_other_clusters_do_not_count(self):
-        self.assertEqual(self.keys(self.good(1, cluster="lab"), self.good(30)), ["basebackup:stale"])
+        self.assertEqual(self.keys(self.good(1, cluster="lab"), self.good(36)), ["basebackup:stale"])
 
     def test_an_answer_that_is_not_a_list_is_unknown(self):
         for doc in (None, {}, {"items": None}, {"kind": "Status"}, []):
             self.assertIsNone(ops.base_backup_status(doc, CONF, self.now))
         self.assertIn("unknown", ops.base_backup_text(None))
+
+
+class IdleSign(unittest.TestCase):
+    """backups/idle-sign.json: nights in a row that started without knowing whether the PC is idle."""
+
+    def test_told_from_the_second_night_on(self):
+        folder = Path(tempfile.mkdtemp())
+        self.assertEqual(ops.idle_sign_problems(folder), [])   # no such file: nothing waits for an idle hour
+        for text, keys in (('{"missing_nights": 0}', []), ('{"missing_nights": 1}', []), ("half a li", []), ("[]", []),
+                           ('{"missing_nights": 2}', ["backup:idle-sign"]), ('{"missing_nights": 5}', ["backup:idle-sign"])):
+            (folder / "idle-sign.json").write_text(text)
+            self.assertEqual([k for k, _ in ops.idle_sign_problems(folder)], keys, text)
+        self.assertIn("5 nights", ops.idle_sign_problems(folder)[0][1])
 
 
 class Restore(unittest.TestCase):
@@ -422,6 +441,11 @@ class Plugin(unittest.TestCase):
         patch.start()
         self.addCleanup(patch.stop)
 
+    def test_the_round_looks_at_the_idle_sign(self):
+        look, _ = self.rounds()
+        with mock.patch.object(ops, "idle_sign_problems", lambda folder: [("backup:idle-sign", "x")]):
+            self.assertEqual(look(time.time()), ["backup:idle-sign"])
+
     def rounds(self):
         """look(now) for a watcher whose other checks are all fine; and the messages sent so far."""
         data, backups = Path(tempfile.mkdtemp()), Path(tempfile.mkdtemp())
@@ -459,7 +483,7 @@ class Plugin(unittest.TestCase):
     def test_a_run_under_way_does_not_end_an_open_alert(self):
         look, sent = self.rounds()
         now = time.time()
-        old = base_backup("old", now - 31 * 3600, stopped=now - 30 * 3600)
+        old = base_backup("old", now - 37 * 3600, stopped=now - 36 * 3600)
         self.base = {"items": [old]}
         self.assertEqual(look(now), ["basebackup:stale"])
         self.base = {"items": [old, base_backup("now", now, "running")]}
@@ -473,10 +497,12 @@ class Plugin(unittest.TestCase):
         for i in range(0, 52):   # every half hour, 25.5 hours
             self.assertEqual(look(now + i * 1800), [])
         self.assertEqual(sent(), [])
-        self.assertEqual(look(now + 27 * 3600), ["basebackup:unread"])
+        for i in range(52, 68):
+            self.assertEqual(look(now + i * 1800), [])
+        self.assertEqual(look(now + 34.5 * 3600), ["basebackup:unread"])
         self.assertEqual(len(sent()), 1)
         # The PC was off, the cluster is still away: that is not "back to normal".
-        self.assertEqual(look(now + 40 * 3600), ["basebackup:unread"])
+        self.assertEqual(look(now + 48 * 3600), ["basebackup:unread"])
         self.assertEqual(len(sent()), 1)
 
     def test_a_pc_that_was_off_is_no_day_of_looks(self):
@@ -490,11 +516,11 @@ class Plugin(unittest.TestCase):
     def test_one_answer_starts_the_count_again(self):
         look, _ = self.rounds()
         now, answer = time.time(), self.base
-        for i in range(0, 100):
+        for i in range(0, 120):
             self.base = {"items": [base_backup("good", now + i * 1800 - 7200, stopped=now + i * 1800 - 3600)]} \
                 if i == 40 else None
             self.assertEqual(look(now + i * 1800), [], i)
-            if i == 85:
+            if i == 105:
                 break
 
     def test_base_backup_doc_never_guesses(self):

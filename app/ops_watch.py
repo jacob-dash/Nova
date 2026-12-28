@@ -41,7 +41,9 @@ NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 DEFAULTS = {
     "check_minutes": 30,          # how often the watcher looks
     "backup_max_age_hours": 26,   # nightly job: a day plus slack
-    "base_backup_max_age_hours": 26,   # the cluster's own backup, nightly too
+    # The base backup and the off-site copy wait for an idle PC, from 01:00 to 08:10, so two good ones can lie 31 hours apart.
+    "base_backup_max_age_hours": 34,
+    "offsite_max_age_hours": 34,
     "base_backup_run_hours": 3,   # one still running is given this long before the age counts
     "restore_max_age_days": 35,   # monthly job plus slack
     "shrink_ratio": 0.5,          # a dump under half of the previous night's (and that one >= shrink_min_bytes)
@@ -207,12 +209,26 @@ def job_problems(reports: dict, seen, conf: dict, now: float | None = None) -> l
             text = f"The {label} has no readable report, so whether it works is not known."
         elif report.get("ok") is not True:
             text = f"The last {label} failed."
-        elif at is None or now - at > conf["backup_max_age_hours"] * 3600:
+        elif at is None or now - at > conf["offsite_max_age_hours" if name == "offsite" else "backup_max_age_hours"] * 3600:
             text = f"The {label} has not finished" + (f" for {_age_text(now - at)}." if at else " at a known time.")
         else:
             continue
         problems.append((f"backup:job:{name}", text))
     return problems
+
+
+def idle_sign_problems(folder: Path) -> list:
+    """[(key, text)] when the nightly backups have started twice in a row without knowing whether the PC is idle
+    (sphere-server k8s scripts/night-backups.py counts those nights)."""
+    try:
+        nights = int(json.loads((Path(folder) / "idle-sign.json").read_text(encoding="utf-8"))["missing_nights"])
+    except (OSError, ValueError, KeyError, TypeError):
+        return []
+    if nights < 2:
+        return []
+    return [("backup:idle-sign", f"For {nights} nights nothing has told the nightly backups whether the PC is idle, so they "
+             "start at 01:00 without waiting, also while it is in use. What to do: check that the scheduled task "
+             "SphereIdleSign runs, or sign in if nobody has.")]
 
 
 def jobs_text(reports: dict, problems: list, now: float | None = None) -> str:
