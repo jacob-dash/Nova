@@ -10,7 +10,8 @@ import sys
 os.environ.setdefault("NOVA_PLAN_USAGE_FILE", "")
 # app/pcs.py keeps the other PCs' reports in memory only, not in Nova's data/pcs.json.
 os.environ.setdefault("NOVA_PCS_FILE", "")
-os.environ.setdefault("NOVA_PG_SCHEMA", f"nova_test_{os.getpid()}")
+if not os.environ.get("NOVA_PG_SCHEMA"):       # an empty one counts as none
+    os.environ["NOVA_PG_SCHEMA"] = f"nova_test_{os.getpid()}"
 # The service registry (app/registry.py) reads the gateway's live sphere.config.json; the suites get an
 # empty site list instead (tests/fixtures/sphere.config.json is the status page suite's), so they don't
 # change when a site is added.

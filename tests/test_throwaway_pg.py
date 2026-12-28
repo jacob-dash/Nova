@@ -6,11 +6,13 @@ import os
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from unittest import mock
 
 from app import db, ops_watch, throwaway_pg
+from tests import pg_server
 
 ROOT = Path(__file__).resolve().parent.parent
 LIVE = [
@@ -31,6 +33,8 @@ LIVE = [
     "host=localhost port=5432 dbname=nova_test user=nova password=hunter2",
     "service=nova port=55432 host=127.0.0.1 dbname=nova_test password=hunter2",
     "postgresql:///nova_test?password=hunter2",
+    "postgresql://nova:12/hunter2@localhost:5432/nova",                 # unescaped: part of it lands in the name
+    "postgresql://nova:ab@hunter2@localhost:5432/nova",
     "hunter2 is not an address",
 ]
 FREE = [
@@ -120,10 +124,13 @@ class NeverHerOwnAddress(unittest.TestCase):
                 del os.environ["NOVA_DATABASE_URL"]
                 self.assertIsNone(db.read_url())
                 del os.environ["NOVA_PG_SCHEMA"]
-                self.assertEqual(db.read_url(), self.HERS)      # and she herself still does
+                self.assertIsNone(db.read_url())                 # `unittest discover` skips tests/__init__.py
+                with mock.patch.object(throwaway_pg, "under_unittest", lambda: False):
+                    self.assertEqual(db.read_url(), self.HERS)   # and she herself still does
 
     def test_another_data_folder_never_gets_it(self):
-        with tempfile.TemporaryDirectory() as folder, mock.patch.dict(os.environ, {"NOVA_DATABASE_URL": self.HERS}):
+        with tempfile.TemporaryDirectory() as folder, mock.patch.dict(os.environ, {"NOVA_DATABASE_URL": self.HERS}), \
+                mock.patch.object(throwaway_pg, "under_unittest", lambda: False):
             os.environ.pop(throwaway_pg.ENV, None)
             del os.environ["NOVA_PG_SCHEMA"]
             opened = db.database(folder)
@@ -131,6 +138,18 @@ class NeverHerOwnAddress(unittest.TestCase):
                 self.assertEqual((opened.url, opened.state), (None, "off"))
             finally:
                 db.forget(folder)
+
+    def test_nothing_goes_into_the_spool_she_replays(self):
+        """Without a server the writes are spooled: in her own folder they would end up in the live database."""
+        done = python("import tests\nfrom app import db, tool_stats\nd = db.database()\n"
+                      "d.submit('meta', 'made', 'up')\ntool_stats.record('made_up', 'ok', 1.0)\n"
+                      "assert d.status()['spooled'], d.status()\nassert db.LIVE_DATA not in (d.data_dir, *d.data_dir.parents)\n"
+                      "print(d.data_dir)", SPHERE_TEST_PG_URL=None, NOVA_PG_SCHEMA="")
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertFalse(Path(done.stdout.strip()).exists())
+        for name in ("pg-spool.jsonl", "pg-spool.offset", "pg-rejected.jsonl"):
+            if (db.LIVE_DATA / name).exists():
+                self.assertNotIn("made_up", (db.LIVE_DATA / name).read_text(encoding="utf-8"))
 
     def test_the_gateways_records_are_not_read(self):
         self.assertIsNone(ops_watch.read_url())
@@ -147,9 +166,10 @@ class Cleared(unittest.TestCase):
             return conn.execute("SELECT count(*) FROM pg_namespace WHERE nspname = %s", (schema,)).fetchone()[0] == 1
 
     def clear(self):
-        """What the start of any later run does."""
-        with throwaway_pg.connect(throwaway_pg.url()) as conn:
-            return throwaway_pg.sweep(conn, 0)
+        """Any later run: it only has to open its own database."""
+        done = python(self.MAKE + "conn.execute('DROP SCHEMA ' + os.environ['NOVA_PG_SCHEMA'] + ' CASCADE')",
+                      NOVA_PG_SCHEMA=f"nova_test_{os.getpid()}_later")
+        self.assertEqual(done.returncode, 0, done.stderr)
 
     def test_what_a_cut_off_run_left_goes_and_a_running_ones_stays(self):
         gone, running, foreign = (f"nova_test_{os.getpid()}_{n}" for n in ("gone", "running", "foreign"))
@@ -161,7 +181,7 @@ class Cleared(unittest.TestCase):
             self.assertEqual(alive.stdout.readline().strip(), "made")
             with throwaway_pg.connect(throwaway_pg.url()) as conn:
                 conn.execute(f'CREATE SCHEMA "{foreign}"')       # no mark: not ours to drop, whatever its name
-            for _ in range(100):                                 # the server notices a dead client a moment later
+            for _ in range(10):                                  # the server notices a dead client a moment later
                 self.clear()
                 if not self.there(gone):
                     break
@@ -174,11 +194,72 @@ class Cleared(unittest.TestCase):
             with throwaway_pg.connect(throwaway_pg.url()) as conn:
                 conn.execute(f'DROP SCHEMA IF EXISTS "{foreign}" CASCADE')
 
+    def test_a_schema_taken_over_from_a_dead_run_is_not_dropped(self):
+        schema = f"nova_test_{os.getpid()}_again"
+        with throwaway_pg.connect(throwaway_pg.url()) as conn:
+            conn.execute(f'CREATE SCHEMA "{schema}"')
+            conn.execute(f"COMMENT ON SCHEMA \"{schema}\" IS '{throwaway_pg.MARK}12345'")   # nobody holds that lock
+            try:
+                key = throwaway_pg.hold(throwaway_pg.url())
+                if not self.there(schema):               # hold()'s first call swept it: the dead run came later
+                    conn.execute(f'CREATE SCHEMA "{schema}"')
+                    conn.execute(f"COMMENT ON SCHEMA \"{schema}\" IS '{throwaway_pg.MARK}12345'")
+                throwaway_pg.make_schema(conn, schema, key)
+                self.assertNotIn(schema, throwaway_pg.sweep(conn, 0))
+                self.assertTrue(self.there(schema))
+            finally:
+                conn.execute(f'DROP SCHEMA IF EXISTS "{schema}" CASCADE')
+
     def test_a_run_that_ends_by_itself_leaves_nothing(self):
         schema = f"nova_test_{os.getpid()}_whole"
         done = python("import tests\nfrom app import db\nd = db.database()\nassert d.ready, d.status()\nprint(d.schema)", NOVA_PG_SCHEMA=schema)
         self.assertEqual(done.stdout.strip(), schema, done.stderr)
         self.assertFalse(self.there(schema))
+
+
+@unittest.skipUnless(os.environ.get(throwaway_pg.ENV) and pg_server.binaries(), "no PostgreSQL to start")
+class ServerOfACutOffRun(unittest.TestCase):
+    def start(self):
+        run = subprocess.Popen([sys.executable, "-c", "import sys\nsys.path.insert(0, 'tests')\nimport pg_server, time\n"
+                                "with pg_server.server() as url:\n    print(url, flush=True)\n    time.sleep(600)"],
+                               cwd=ROOT, text=True, stdout=subprocess.PIPE,
+                               env={k: v for k, v in os.environ.items() if k != throwaway_pg.ENV})
+        address = run.stdout.readline().strip()
+        with throwaway_pg.connect(address) as conn:
+            folder = Path(conn.execute("SHOW data_directory").fetchone()[0]).parent
+        self.assertTrue(folder.name.startswith(pg_server.PREFIX))
+        return run, address, folder
+
+    def gone(self, address, folder):
+        for _ in range(100):
+            if not folder.exists():
+                break
+            time.sleep(0.2)
+        self.assertFalse(folder.exists())
+        with self.assertRaises(db.psycopg.OperationalError):
+            throwaway_pg.connect(address)
+
+    def test_it_ends_with_the_run(self):
+        import psutil
+        run, address, folder = self.start()
+        serve = int((folder / "owner.pid").read_text())
+        for p in [psutil.Process(run.pid), *psutil.Process(run.pid).children()]:   # the venv's python.exe starts the real one
+            if "--serve" not in p.cmdline() and p.pid != serve:
+                p.kill()
+        run.communicate()
+        self.gone(address, folder)
+
+    def test_the_next_start_clears_it_when_its_keeper_was_killed_too(self):
+        import psutil
+        run, address, folder = self.start()
+        keeper = psutil.Process(int((folder / "owner.pid").read_text()))
+        keeper.kill()
+        keeper.wait(10)
+        run.kill()
+        run.communicate()
+        self.assertTrue(folder.exists())
+        pg_server.clear_left_over(pg_server.binaries())
+        self.gone(address, folder)
 
 
 if __name__ == "__main__":

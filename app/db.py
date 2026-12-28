@@ -30,6 +30,8 @@ import hashlib
 import json
 import os
 import re
+import shutil
+import tempfile
 import threading
 import time
 from collections import defaultdict, deque
@@ -630,7 +632,7 @@ def database(data_dir=None):
     with _registry_lock:
         db = _databases.get(key)
         if db is None or db.closed:
-            base = os.environ.get("NOVA_PG_SCHEMA")
+            base = os.environ.get("NOVA_PG_SCHEMA") or (f"nova_test_{os.getpid()}" if throwaway_pg.testing() else None)
             if folder == LIVE_DATA:
                 schema = base or "public"
             else:
@@ -638,7 +640,13 @@ def database(data_dir=None):
             if not re.fullmatch(r"[a-z_][a-z0-9_]{0,62}", schema):
                 raise ValueError(f"bad schema name {schema!r}")
             ephemeral = schema != "public"
-            db = Database(folder, throwaway_pg.url() if ephemeral else read_url(), schema, ephemeral=ephemeral)
+            files = folder
+            if ephemeral and folder == LIVE_DATA:
+                # Her own folder holds the spool she replays into the live database: a test must neither add
+                # to it nor replay it into its throwaway schema.
+                files = Path(tempfile.mkdtemp(prefix="nova-test-data-"))
+                atexit.register(shutil.rmtree, files, ignore_errors=True)
+            db = Database(files, throwaway_pg.url() if ephemeral else read_url(), schema, ephemeral=ephemeral)
             _databases[key] = db
             if ephemeral:
                 _ephemeral.append(db)

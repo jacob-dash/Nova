@@ -198,6 +198,8 @@ class Postgres(Base):
     def test_her_role_reads_and_resolves(self):
         """The server test/errors.test.js of the auth repo wrote to: database west, role nova."""
         url = throwaway_pg.refuse_live(os.environ["ERRORS_TEST_PG"], any_name=True)
+        with throwaway_pg.connect(url) as conn:
+            throwaway_pg.ask_server(conn)
         apps = {"west": "west", "other": "other"}
         found, failed = errors.read(apps, url, resolved=True)
         self.assertEqual((failed, found["other"]), ([], []))

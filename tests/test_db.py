@@ -16,17 +16,7 @@ from app import pg_import
 URL = dbm.read_url()
 
 
-def reachable():
-    if not URL or dbm.psycopg is None:
-        return False
-    try:
-        dbm.open_connection(URL).close()
-        return True
-    except Exception:
-        return False
-
-
-ONLINE = reachable()
+ONLINE = bool(URL and dbm.psycopg)      # a server that is named but refused or away fails the tests
 DOWN_URL = "postgresql://nova:x@127.0.0.1:1/nova_test?connect_timeout=1"
 
 

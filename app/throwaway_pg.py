@@ -13,6 +13,7 @@ and dropped tables on the live server, and a run that was cut off left them ther
 tests/pg_server.py starts such a server for one run."""
 import os
 import re
+import sys
 import threading
 
 try:
@@ -34,8 +35,13 @@ class LiveDatabase(RuntimeError):
     """The address is, or could be, the live database server."""
 
 
+def under_unittest():
+    """`python -m unittest discover` loads the modules without tests/__init__.py, which sets NOVA_PG_SCHEMA."""
+    return getattr(getattr(sys.modules.get("__main__"), "__spec__", None), "name", "") == "unittest.__main__"
+
+
 def testing():
-    return bool(os.environ.get("NOVA_PG_SCHEMA"))
+    return bool(os.environ.get("NOVA_PG_SCHEMA")) or under_unittest()
 
 
 def refuse_live(address, any_name=False):
@@ -45,22 +51,26 @@ def refuse_live(address, any_name=False):
         parts = conninfo.conninfo_to_dict(address)
     except psycopg.Error:
         raise LiveDatabase(f"{ENV} cannot be read as a PostgreSQL address") from None
-    hosts = [h.strip().lower() for key in ("host", "hostaddr") for h in str(parts.get(key) or "").split(",") if h.strip()]
-    ports = [p.strip() for p in str(parts.get("port") or "").split(",") if p.strip()]
+    hosts = [str(parts[key]).strip().lower() for key in ("host", "hostaddr") if parts.get(key)]
+    port = str(parts.get("port") or "").strip()
     name = str(parts.get("dbname") or "")
     if parts.get("service"):
         why = "it names a service file entry, not a server"
     elif not hosts or any(h not in LOOPBACK for h in hosts):
         why = "a throwaway server listens on this PC (127.0.0.1) only"
-    elif not ports:
+    elif not port:
         why = "it names no port, and the default one is the live server's"
-    elif any(not p.isdigit() or str(int(p)) in LIVE_PORTS for p in ports):
+    elif not re.fullmatch(r"[0-9]+", port):
+        why = "it does not name one port"
+    elif str(int(port)) in LIVE_PORTS:
         why = "that port is the live server's"
     elif not any_name and "test" not in name.lower():
         why = "the name of a throwaway database has \"test\" in it"
     else:
         return address
-    at = f"{','.join(hosts) or '(no host)'}:{','.join(ports) or '(no port)'}/{name or '(no database)'}"
+    # A password with an unescaped / or @ ends up in these parts: then none of them is repeated.
+    plain = all(re.fullmatch(r"[\w.:-]+", h) for h in hosts) and re.fullmatch(r"[0-9]*", port) and re.fullmatch(r"[\w-]*", name)
+    at = f"{','.join(hosts) or '(no host)'}:{port or '(no port)'}/{name or '(no database)'}" if plain else "the address"
     raise LiveDatabase(f"refused {at}: {why}. Tests never run on the live database: name a throwaway server in {ENV}, "
                        "or run them with tests/run_all.py or tests/pg_server.py, which start one")
 
@@ -107,9 +117,20 @@ def held(address):
     return address in _held
 
 
+def _mark(conn, schema):
+    """The lock number in a schema's comment; None without one of ours."""
+    row = conn.execute("SELECT obj_description(oid, 'pg_namespace') FROM pg_namespace WHERE nspname = %s", (schema,)).fetchone()
+    found = re.fullmatch(re.escape(MARK) + r"(\d{1,18})", row[0] or "") if row else None
+    return int(found[1]) if found else None
+
+
 def make_schema(conn, schema, key):
+    """The schema with this process's mark. One of the same name that a dead process left is taken over, or a
+    later sweep would take it away from under this one; a live process's keeps its mark."""
     with conn.transaction():
-        if conn.execute("SELECT count(*) FROM pg_namespace WHERE nspname = %s", (schema,)).fetchone()[0]:
+        there = conn.execute("SELECT count(*) FROM pg_namespace WHERE nspname = %s", (schema,)).fetchone()[0]
+        old = _mark(conn, schema) if there else None
+        if there and (old in (None, key) or not conn.execute("SELECT pg_try_advisory_xact_lock(%s)", (old,)).fetchone()[0]):
             return
         conn.execute(f'CREATE SCHEMA IF NOT EXISTS "{schema}"')
         conn.execute(f"COMMENT ON SCHEMA \"{schema}\" IS '{MARK}{int(key)}'")
@@ -118,15 +139,16 @@ def make_schema(conn, schema, key):
 def sweep(conn, own):
     """Drop the marked schemas whose process is gone (its lock is free). Returns their names."""
     dropped = []
-    rows = conn.execute("SELECT nspname, obj_description(oid, 'pg_namespace') FROM pg_namespace "
+    rows = conn.execute("SELECT nspname FROM pg_namespace "
                         "WHERE obj_description(oid, 'pg_namespace') LIKE %s ORDER BY 1", (MARK + "%",)).fetchall()
-    for schema, comment in rows:
-        found = re.fullmatch(re.escape(MARK) + r"(\d{1,18})", comment)
-        if not found or int(found[1]) == own:
+    for (schema,) in rows:
+        key = _mark(conn, schema)
+        if key in (None, own):
             continue
-        key = int(found[1])
         if conn.execute("SELECT pg_try_advisory_lock(%s)", (key,)).fetchone()[0]:
             try:
+                if _mark(conn, schema) != key:       # taken over or dropped in between
+                    continue
                 conn.execute('DROP SCHEMA IF EXISTS "{}" CASCADE'.format(schema.replace('"', '""')))
                 dropped.append(schema)
             finally:

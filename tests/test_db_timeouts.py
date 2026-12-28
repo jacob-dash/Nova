@@ -11,17 +11,7 @@ from app import db as dbm
 URL = dbm.read_url()
 
 
-def reachable():
-    if not URL or dbm.psycopg is None:
-        return False
-    try:
-        dbm.open_connection(URL).close()
-        return True
-    except Exception:
-        return False
-
-
-@unittest.skipUnless(reachable(), "no throwaway PostgreSQL (SPHERE_TEST_PG_URL)")
+@unittest.skipUnless(URL and dbm.psycopg, "no throwaway PostgreSQL (SPHERE_TEST_PG_URL)")
 class MigrateWaitsPastLockTimeout(unittest.TestCase):
     def test_second_migrator_waits_for_the_first(self):
         schema = f"{os.environ['NOVA_PG_SCHEMA']}_mig_{int(time.time() * 1000)}"
