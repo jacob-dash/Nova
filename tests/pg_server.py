@@ -1,8 +1,7 @@
 """A PostgreSQL for one test run: its own temp folder, a free port on 127.0.0.1, gone when the run ends.
 
     python tests/pg_server.py tests.test_db tests.test_recall     these modules, one process each, against one
-    python tests/pg_server.py --run <command>                     one command with SPHERE_TEST_PG_URL set (the push hook);
-                                                                  without a PostgreSQL to start it runs all the same
+    python tests/pg_server.py --run <command>                     one command with SPHERE_TEST_PG_URL set (the push hook)
     with server() as url: ...                                     the same from code (tests/run_all.py)
 
 SPHERE_TEST_PG_URL, when set, is used instead and nothing is started. The programs (initdb, postgres, pg_ctl) come
@@ -137,12 +136,12 @@ def main(modules):
         print(__doc__)
         return 2
     with server() as address:
-        if modules[0] == "--run":
-            return subprocess.run(modules[1:], env={**os.environ, **({ENV: address} if address else {})}).returncode
         if not address:
-            print("no PostgreSQL to start: set SPHERE_TEST_PG_URL or SPHERE_TEST_PG_BIN")
+            print("no throwaway PostgreSQL to start: set SPHERE_TEST_PG_URL or SPHERE_TEST_PG_BIN", file=sys.stderr)
             return 2
         env = {**os.environ, ENV: address}
+        if modules[0] == "--run":
+            return subprocess.run(modules[1:], env=env).returncode
         return sum(subprocess.run([sys.executable, "-m", "unittest", m], cwd=ROOT, env=env).returncode != 0 for m in modules)
 
 

@@ -26,9 +26,9 @@ if [ ! -f "$py" ]; then
 fi
 
 # The tests that need a database get a throwaway PostgreSQL (tests/pg_server.py), never the live one: this script runs
-# once more, with its address in SPHERE_TEST_PG_URL. Where there is none to start, those tests are skipped.
-if [ -z "$SPHERE_TEST_PG_URL" ] && [ -z "$NOVA_HOOK_PG" ]; then
-  NOVA_HOOK_PG=1 exec "$py" tests/pg_server.py --run sh .githooks/pre-push
+# once more, with its address in SPHERE_TEST_PG_URL. Where none can be started the push is refused.
+if [ -z "$SPHERE_TEST_PG_URL" ]; then
+  exec "$py" tests/pg_server.py --run sh .githooks/pre-push
 fi
 
 failed=""
