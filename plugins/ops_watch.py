@@ -23,6 +23,7 @@ from app.sphere_kit import read_json, write_json
 
 _lock = threading.Lock()
 NAMESPACE = "sphere"
+DB_NAMESPACE = "sphere-data"
 
 
 def _path(ctx):
@@ -59,6 +60,17 @@ async def _kubectl(*args, timeout=30):
                                          *args, "--request-timeout=20s"], timeout)
     clean = lambda b: b.decode("utf-8", "replace").replace("\x00", "").strip()
     return code, clean(out), clean(err)
+
+
+async def base_backup_doc():
+    """The Backup objects of the database cluster, or None when the cluster gave no clean answer."""
+    try:
+        if not await _cluster_ready():
+            return None
+        code, out, _ = await _kubectl("get", "backups.postgresql.cnpg.io", "-n", DB_NAMESPACE, "-o", "json")
+        return json.loads(out) if code == 0 else None
+    except (OSError, TimeoutError, ValueError):
+        return None
 
 
 async def _health_build(client, url):
@@ -146,6 +158,7 @@ async def look(ctx, conf, now=None):
     problems += backup["problems"]
     jobs = await asyncio.to_thread(ops.job_reports, folder)
     problems += ops.job_problems(jobs, state.get("jobs_seen"), conf, now)
+    base = ops.base_backup_status(await base_backup_doc(), conf, now)
     result = await asyncio.to_thread(ops.read_restore, folder)
     restore = ops.restore_status(result, conf, _baseline(state, result), now)
     problems += restore["problems"]
@@ -161,6 +174,13 @@ async def look(ctx, conf, now=None):
         open_before = dict(state.get("open", {}))
         if not memory_ok:   # metrics away: keep memory alerts as they were rather than calling them over
             problems += [(k, v["text"]) for k, v in open_before.items() if k.startswith("memory:")]
+        if base is not None:
+            problems += base["problems"] + [(k, text) for k, text in base["waiting"] if k in open_before]
+            state.pop("base_unread", None)
+        else:   # the same for the base backups while the cluster can't be reached
+            problems += [(k, v["text"]) for k, v in open_before.items()
+                         if k.startswith("basebackup:") and k != "basebackup:unread"]
+            problems += ops.base_backup_unread(state, conf, now)
         new, cleared = ops.reconcile(state, problems, now, {"memory:": conf["memory_clear_hours"] * 3600})
         state["jobs_seen"] = sorted({*(state.get("jobs_seen") or []), *jobs})
         if restore.get("at") and restore["at"] != state.get("restore_at"):
@@ -174,7 +194,7 @@ async def look(ctx, conf, now=None):
         if new:
             _send(ctx, state, "**Ops watch**\n" + "\n".join(f"- {t}" for t in new))
         if cleared:
-            _send(ctx, state, "**Ops watch, back to normal**\n" + "\n".join(f"- {t}" for t in cleared))
+            _send(ctx, state, "**Ops watch, back to normal**\n" + "\n".join(f"- {ops.without_advice(t)}" for t in cleared))
         state["last_look"] = now
         _save(ctx, state)
     return problems
@@ -282,6 +302,7 @@ async def ops_watch_tool(args, ctx):
         jobs = await asyncio.to_thread(ops.job_reports, folder)
         with _lock:
             seen = _load(ctx).get("jobs_seen")
+        parts.append(ops.base_backup_text(ops.base_backup_status(await base_backup_doc(), conf, now)))
         parts.append(ops.jobs_text(jobs, ops.job_problems(jobs, seen, conf, now), now))
     if action in ("summary", "restore"):
         result = await asyncio.to_thread(ops.read_restore, folder)

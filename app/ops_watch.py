@@ -2,6 +2,8 @@
 
     backups        the nightly pg_dump folders (sphere-server k8s platform/backup.yaml): newest folder
                    too old, a leftover .tmp (a dump that failed), a database missing or shrunk by half
+    base backups   the database cluster's own backups (the operator's Backup objects): the last one failed, or
+                   the newest good one is too old
     other copies   the reports of the off-site copy and of the jobs that back up Gitea, the secrets and files:
                    failed, not finished lately, or gone
     restore test   the monthly restore test's result file (platform/restore-check.yaml, which restores
@@ -39,6 +41,8 @@ NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 DEFAULTS = {
     "check_minutes": 30,          # how often the watcher looks
     "backup_max_age_hours": 26,   # nightly job: a day plus slack
+    "base_backup_max_age_hours": 26,   # the cluster's own backup, nightly too
+    "base_backup_run_hours": 3,   # one still running is given this long before the age counts
     "restore_max_age_days": 35,   # monthly job plus slack
     "shrink_ratio": 0.5,          # a dump under half of the previous night's (and that one >= shrink_min_bytes)
     "shrink_min_bytes": 65536,
@@ -226,6 +230,85 @@ def backup_text(status: dict) -> str:
     total = sum(status["dumps"].values())
     lines = [f"Newest backup: {status['folder']}, {_age_text(status['age'])} old, {len(status['dumps'])} "
              f"databases, {_mb(total)} in all. Kept 14 days on this PC."]
+    lines += [f"Problem: {text}" for _, text in status["problems"]]
+    return "\n".join(lines)
+
+
+# ---- the database cluster's own (base) backups -------------------------------------------------------
+
+DB_CLUSTER = "pg"
+WHAT_TO_DO = " What to do:"   # the rest of a text after this is left out once the problem is over
+
+
+def without_advice(text: str) -> str:
+    return text.split(WHAT_TO_DO)[0]
+
+
+def base_backup_status(doc, conf: dict, now: float | None = None) -> dict | None:
+    """{"age", "problems": [(key, text)], "waiting": [...]} from the operator's Backup objects (kubectl's JSON list), or None when
+    `doc` is no such list: then nothing is known, which is neither fine nor a problem. "waiting" holds what is no problem yet because a
+    backup is running (a PC that was off starts the missed one at boot), but keeps an alert open that was told.
+
+    The objects and not the cluster's status fields: those stay empty for backups made through a plugin."""
+    now = now or time.time()
+    items = doc.get("items") if isinstance(doc, dict) else None
+    if not isinstance(items, list):
+        return None
+    good, ended, running = None, None, False   # ended: (created, phase) of the newest finished one
+    for b in items:
+        if ((b.get("spec") or {}).get("cluster") or {}).get("name") != DB_CLUSTER:
+            continue
+        status = b.get("status") or {}
+        phase, created = status.get("phase"), _iso((b.get("metadata") or {}).get("creationTimestamp")) or 0
+        if phase == "completed":
+            good = max(good or 0, _iso(status.get("stoppedAt")) or created)
+        if phase in ("completed", "failed"):
+            ended = max(ended or (0, ""), (created, phase))
+        elif now - created < conf["base_backup_run_hours"] * 3600:
+            running = True
+    problems = []
+    if ended and ended[1] == "failed":
+        left = (f"The newest good one is {_age_text(now - good)} old; together with the archived WAL it can still be "
+                "restored." if good else "There is no good one.")
+        problems.append(("basebackup:failed", f"The last base backup of the PostgreSQL cluster failed (started "
+                         f"{_utc(ended[0])}). {left}{WHAT_TO_DO} start one by hand at a quiet time, or wait for the next "
+                         "nightly one. Delete no older backup until one has succeeded."))
+    late = waiting = []
+    if good is None:
+        late = [("basebackup:none", f"The PostgreSQL cluster has no good base backup.{WHAT_TO_DO} start one by hand and "
+                 "check that the nightly schedule is on.")]
+    elif now - good > conf["base_backup_max_age_hours"] * 3600:
+        late = [("basebackup:stale", f"The newest good base backup of the PostgreSQL cluster is "
+                         f"{_age_text(now - good)} old; it is made every night.{WHAT_TO_DO} check that the nightly "
+                         "schedule is on and the backup store answers, then start one by hand at a quiet time.")]
+    if running:
+        late, waiting = [], late
+    return {"age": now - good if good is not None else None, "problems": problems + late, "waiting": waiting}
+
+
+def _utc(at: float) -> str:
+    return datetime.fromtimestamp(at, timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
+
+
+def base_backup_unread(state: dict, conf: dict, now: float) -> list[tuple[str, str]]:
+    """The problem to tell when the backups could not be read for as long as a good one may be old, look after look.
+    A gap between two looks (the PC was off) starts the count again: nobody was looking."""
+    seen = state.get("base_unread") or {}
+    if not seen or now - seen["last"] > 3 * 3600:
+        seen = {"since": now}
+    state["base_unread"] = {"since": seen["since"], "last": now}
+    if now - seen["since"] <= conf["base_backup_max_age_hours"] * 3600:
+        return []
+    return [("basebackup:unread", "The base backups of the PostgreSQL cluster could not be looked at for "
+             f"{_age_text(now - seen['since'])}, so it is unknown whether they still work.{WHAT_TO_DO} check that the "
+             "cluster runs and answers.")]
+
+
+def base_backup_text(status: dict | None) -> str:
+    if status is None:
+        return "The cluster did not answer, so the state of its base backups is unknown."
+    lines = [f"Newest good base backup of the PostgreSQL cluster: {_age_text(status['age'])} old."
+             if status["age"] is not None else "No good base backup of the PostgreSQL cluster."]
     lines += [f"Problem: {text}" for _, text in status["problems"]]
     return "\n".join(lines)
 

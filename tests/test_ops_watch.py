@@ -138,6 +138,81 @@ def iso(t):
     return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(t))
 
 
+def base_backup(name, created, phase="completed", stopped=None, cluster="pg"):
+    status = {"phase": phase} if phase else {}
+    if stopped is not None:
+        status["stoppedAt"] = iso(stopped)
+    return {"metadata": {"name": name, "creationTimestamp": iso(created)},
+            "spec": {"cluster": {"name": cluster}}, "status": status}
+
+
+class BaseBackups(unittest.TestCase):
+    """The database cluster's own backups (Backup objects), whichever method makes them."""
+
+    def setUp(self):
+        self.now = time.time()
+
+    def look(self, *items):
+        return ops.base_backup_status({"items": list(items)}, CONF, self.now)
+
+    def keys(self, *items):
+        return [k for k, _ in self.look(*items)["problems"]]
+
+    def good(self, hours, **more):
+        at = self.now - hours * 3600
+        return base_backup(f"good-{hours}", at - 1800, stopped=at, **more)
+
+    def failed(self, hours):
+        return base_backup(f"failed-{hours}", self.now - hours * 3600, "failed")
+
+    def test_a_fresh_one_is_fine(self):
+        status = self.look(self.good(30), self.good(6))
+        self.assertEqual(status["problems"], [])
+        self.assertAlmostEqual(status["age"], 6 * 3600, delta=2)
+        self.assertIn("6 h", ops.base_backup_text(status))
+
+    def test_the_last_one_failed(self):
+        """28 Dec 2026: the nightly one lost its connection half an hour in, and nothing said so."""
+        status = self.look(self.failed(1), self.good(14))   # in any order
+        self.assertEqual([k for k, _ in status["problems"]], ["basebackup:failed"])
+        text = status["problems"][0][1]
+        for part in ("failed", "14 h", "What to do:"):
+            self.assertIn(part, text)
+        self.assertNotIn("failed-1", text)
+
+    def test_a_good_one_after_the_failure_ends_it(self):
+        self.assertEqual(self.keys(self.failed(3), self.good(1)), [])
+
+    def test_too_old(self):
+        self.assertEqual(self.keys(self.good(27)), ["basebackup:stale"])
+        self.assertEqual(self.keys(self.good(25)), [])
+        self.assertEqual(self.keys(self.good(38), self.failed(1)), ["basebackup:failed", "basebackup:stale"])
+
+    def test_one_that_is_running_gets_its_time(self):
+        """A PC that was off overnight starts the missed backup at boot: too old only if that one hangs too."""
+        running = base_backup("now", self.now - 2400, "running")
+        self.assertEqual(self.keys(self.good(40), running), [])
+        self.assertEqual(self.keys(self.good(40), base_backup("new", self.now - 60, None)), [])
+        hangs = base_backup("hangs", self.now - 5 * 3600, "running")
+        self.assertEqual(self.keys(self.good(40), hangs), ["basebackup:stale"])
+
+    def test_a_retry_does_not_hide_the_failure(self):
+        self.assertEqual(self.keys(self.good(14), self.failed(2), base_backup("now", self.now - 600, "running")),
+                         ["basebackup:failed"])
+
+    def test_none_good_at_all(self):
+        self.assertEqual(self.keys(), ["basebackup:none"])
+        self.assertEqual(self.keys(self.failed(1)), ["basebackup:failed", "basebackup:none"])
+
+    def test_other_clusters_do_not_count(self):
+        self.assertEqual(self.keys(self.good(1, cluster="lab"), self.good(30)), ["basebackup:stale"])
+
+    def test_an_answer_that_is_not_a_list_is_unknown(self):
+        for doc in (None, {}, {"items": None}, {"kind": "Status"}, []):
+            self.assertIsNone(ops.base_backup_status(doc, CONF, self.now))
+        self.assertIn("unknown", ops.base_backup_text(None))
+
+
 class Restore(unittest.TestCase):
     now = 1_800_000_000
 
@@ -335,6 +410,115 @@ class Plugin(unittest.TestCase):
     def setUpClass(cls):
         import importlib
         cls.plugin = importlib.import_module("plugins.ops_watch")
+
+    def setUp(self):
+        """Never the real cluster: each look gets what the test puts into self.base (None: it can't be reached)."""
+        self.base = {"items": [base_backup("good", time.time() - 7200, stopped=time.time() - 3600)]}
+
+        async def base_doc():
+            return self.base
+
+        patch = mock.patch.object(self.plugin, "base_backup_doc", base_doc)
+        patch.start()
+        self.addCleanup(patch.stop)
+
+    def rounds(self):
+        """look(now) for a watcher whose other checks are all fine; and the messages sent so far."""
+        data, backups = Path(tempfile.mkdtemp()), Path(tempfile.mkdtemp())
+        ctx = SimpleNamespace(data_dir=data, cfg={"ops_watch": {"backup_dir": str(backups)}})
+        conf = ops.settings(ctx.cfg)
+
+        async def no_metrics(ctx, conf):
+            return {"series": {}}
+
+        def look(now):
+            with mock.patch.object(self.plugin, "memory_doc", no_metrics), \
+                    mock.patch.object(self.plugin, "_quiet", lambda ctx: False), \
+                    mock.patch.object(ops, "backup_status", lambda *a: {"folder": None, "dumps": {}, "problems": []}), \
+                    mock.patch.object(ops, "job_problems", lambda *a: []), \
+                    mock.patch.object(ops, "restore_status", lambda *a: {"problems": []}):
+                return [k for k, _ in asyncio.run(self.plugin.look(ctx, conf, now))]
+        return look, lambda: [m["text"] for m in discord_outbox.waiting(data)]
+
+    def test_failed_base_backup_is_told_once_and_survives_an_unreachable_cluster(self):
+        look, sent = self.rounds()
+        now = time.time()
+        good = self.base["items"]
+        self.base = {"items": [*good, base_backup("bad", now - 600, "failed")]}
+        self.assertEqual(look(now), ["basebackup:failed"])
+        self.assertEqual(len(sent()), 1)
+        self.base = None   # away for a moment: neither over nor new
+        self.assertEqual(look(now + 1800), ["basebackup:failed"])
+        self.assertEqual(len(sent()), 1)
+        self.base = {"items": [*good, base_backup("better", now + 1900, stopped=now + 3000)]}
+        self.assertEqual(look(now + 3600), [])
+        self.assertEqual(len(sent()), 2)
+        self.assertIn("back to normal", sent()[1])
+        self.assertNotIn("What to do", sent()[1])
+
+    def test_a_run_under_way_does_not_end_an_open_alert(self):
+        look, sent = self.rounds()
+        now = time.time()
+        old = base_backup("old", now - 31 * 3600, stopped=now - 30 * 3600)
+        self.base = {"items": [old]}
+        self.assertEqual(look(now), ["basebackup:stale"])
+        self.base = {"items": [old, base_backup("now", now, "running")]}
+        self.assertEqual(look(now + 1800), ["basebackup:stale"])
+        self.assertEqual(len(sent()), 1)
+
+    def test_an_unreachable_cluster_is_told_only_after_a_day_of_looks(self):
+        look, sent = self.rounds()
+        now = time.time()
+        self.base = None
+        for i in range(0, 52):   # every half hour, 25.5 hours
+            self.assertEqual(look(now + i * 1800), [])
+        self.assertEqual(sent(), [])
+        self.assertEqual(look(now + 27 * 3600), ["basebackup:unread"])
+        self.assertEqual(len(sent()), 1)
+
+    def test_a_pc_that_was_off_is_no_day_of_looks(self):
+        look, sent = self.rounds()
+        now = time.time()
+        self.base = None
+        look(now)
+        self.assertEqual(look(now + 60 * 3600), [])   # two looks with the PC off between them
+        self.assertEqual(sent(), [])
+
+    def test_one_answer_starts_the_count_again(self):
+        look, _ = self.rounds()
+        now, answer = time.time(), self.base
+        for i in range(0, 100):
+            self.base = {"items": [base_backup("good", now + i * 1800 - 7200, stopped=now + i * 1800 - 3600)]} \
+                if i == 40 else None
+            self.assertEqual(look(now + i * 1800), [], i)
+            if i == 85:
+                break
+
+    def test_base_backup_doc_never_guesses(self):
+        """Anything but a clean answer is "not reached"."""
+        self.doCleanups()
+        ready = {"up": True}
+
+        async def is_ready():
+            return ready["up"]
+
+        def kubectl(answer):
+            async def run(*args, **kw):
+                self.assertEqual(args[0], "get")   # it only reads
+                if isinstance(answer, Exception):
+                    raise answer
+                return answer
+            return run
+
+        with mock.patch.object(self.plugin, "_cluster_ready", is_ready):
+            for answer in ((1, "", "refused"), (0, "", ""), (0, "not json", ""), OSError(), TimeoutError()):
+                with mock.patch.object(self.plugin, "_kubectl", kubectl(answer)):
+                    self.assertIsNone(asyncio.run(self.plugin.base_backup_doc()))
+            with mock.patch.object(self.plugin, "_kubectl", kubectl((0, '{"items": []}', ""))):
+                self.assertEqual(asyncio.run(self.plugin.base_backup_doc()), {"items": []})
+            ready["up"] = False
+            with mock.patch.object(self.plugin, "_kubectl", kubectl(AssertionError("asked a cluster that is off"))):
+                self.assertIsNone(asyncio.run(self.plugin.base_backup_doc()))
 
     def test_round_posts_once_and_clears(self):
         data = Path(tempfile.mkdtemp())
