@@ -1,6 +1,7 @@
 """What she is offered, what waits for find_tools, the families, use_tool, and
 the usage counts (app/tool_families.py, app/tools.py, app/tool_stats.py)."""
 import asyncio
+import os
 import json
 import tempfile
 import time
@@ -212,6 +213,9 @@ class LooseFamilyTests(unittest.TestCase):
         self.assertIn("game=hytale action=hotwire:", about)
 
 
+needs_pg = unittest.skipUnless(os.environ.get("SPHERE_TEST_PG_URL"), "no throwaway PostgreSQL (SPHERE_TEST_PG_URL)")
+
+
 class StatsTests(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
@@ -220,6 +224,7 @@ class StatsTests(unittest.TestCase):
     def tearDown(self):
         self.temp.cleanup()
 
+    @needs_pg
     def test_record_and_summary(self):
         tool_stats.record("web_search", "ok", 120, path=self.db)
         tool_stats.record("web_search", "failed", None, path=self.db)
@@ -240,6 +245,7 @@ class StatsTests(unittest.TestCase):
         # The history backfill ran once into tool_stats.db, which app/pg_import.py carries over.
         self.assertEqual(tool_stats.backfill(Path(self.temp.name) / "memory.db", path=self.db), 0)
 
+    @needs_pg
     def test_annotate_counts_family_members_and_flags_unused(self):
         tool_stats.record("set_reminder", "ok", 3, path=self.db)
         catalog = [{"name": "reminders", "members": ["set_reminder"], "offer": "offered"},

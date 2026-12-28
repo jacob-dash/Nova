@@ -1,6 +1,8 @@
 """A PostgreSQL for one test run: its own temp folder, a free port on 127.0.0.1, gone when the run ends.
 
     python tests/pg_server.py tests.test_db tests.test_recall     these modules, one process each, against one
+    python tests/pg_server.py --run <command>                     one command with SPHERE_TEST_PG_URL set (the push hook);
+                                                                  without a PostgreSQL to start it runs all the same
     with server() as url: ...                                     the same from code (tests/run_all.py)
 
 SPHERE_TEST_PG_URL, when set, is used instead and nothing is started. The programs (initdb, postgres, pg_ctl) come
@@ -33,7 +35,9 @@ def binaries():
     named = os.environ.get("SPHERE_TEST_PG_BIN")
     on_path = shutil.which("initdb")
     places = [Path(named)] if named else [Path(on_path).resolve().parent] if on_path else []
-    for parent in ROOT.parents:
+    git = ROOT / ".git"                      # in a worktree: "gitdir: <main checkout>/.git/worktrees/<name>"
+    home = Path(git.read_text().split(":", 1)[1].strip()).parents[2] if git.is_file() else ROOT
+    for parent in dict.fromkeys([*ROOT.parents, home.parent]):
         places += parent.glob("auth-spherein-space/node_modules/@embedded-postgres/*/native/bin")
     return next((p for p in places if all((p / (n + EXE)).is_file() for n in ("initdb", "postgres", "pg_ctl"))), None)
 
@@ -133,6 +137,8 @@ def main(modules):
         print(__doc__)
         return 2
     with server() as address:
+        if modules[0] == "--run":
+            return subprocess.run(modules[1:], env={**os.environ, **({ENV: address} if address else {})}).returncode
         if not address:
             print("no PostgreSQL to start: set SPHERE_TEST_PG_URL or SPHERE_TEST_PG_BIN")
             return 2
