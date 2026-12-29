@@ -210,6 +210,40 @@ class BaseBackups(unittest.TestCase):
         self.assertEqual(self.keys(), ["basebackup:none"])
         self.assertEqual(self.keys(self.failed(1)), ["basebackup:failed", "basebackup:none"])
 
+    def game(self, *items):
+        """Keys when those named failed-1, failed-2 and failed-3 were ended because a game was running."""
+        return [k for k, _ in ops.base_backup_status({"items": list(items)}, CONF, self.now,
+                                                     {"failed-1", "failed-2", "failed-3"})["problems"]]
+
+    def test_one_ended_for_a_game_is_no_failure(self):
+        self.assertEqual(self.game(self.good(14), self.failed(1)), [])
+        self.assertEqual(self.game(self.good(14), self.failed(2), self.failed(1)), [])
+
+    def test_a_real_failure_next_to_an_ended_one_is_told(self):
+        self.assertEqual(self.game(self.good(14), self.failed(2), self.failed(0.5)), ["basebackup:failed"])   # after it
+        self.assertEqual(self.game(self.good(14), self.failed(5), self.failed(1)), ["basebackup:failed"])     # before it
+
+    def test_ended_for_a_game_stays_silent_until_72_hours(self):
+        self.assertEqual(self.game(self.good(40), self.failed(1)), [])
+        self.assertEqual(self.game(self.good(71), self.failed(1)), [])
+        self.assertEqual(self.game(self.good(73), self.failed(1)), ["basebackup:stale"])
+        self.assertEqual(self.game(self.good(40), self.failed(2), self.failed(1.5)), ["basebackup:failed", "basebackup:stale"])
+        old = ops.base_backup_status({"items": [self.good(60), self.failed(35)]}, CONF, self.now, {"failed-35"})
+        self.assertEqual([k for k, _ in old["problems"]], ["basebackup:stale"])   # nothing tried since
+        self.assertEqual(self.game(self.failed(1)), ["basebackup:none"])
+
+    def test_three_ended_in_a_row_are_told(self):
+        three = [self.failed(3), self.failed(2), self.failed(1)]
+        self.assertEqual(self.game(self.good(14), *three), ["basebackup:ended"])
+        self.assertEqual(self.game(self.good(1.5), *three), [])      # a good one between them
+
+    def test_the_list_of_ended_ones(self):
+        folder = Path(tempfile.mkdtemp())
+        self.assertEqual(ops.ended_for_game(folder), set())
+        for text, names in (("{", set()), ("[]", set()), ('{"ended": [{"at": 1, "backup": "a"}, {"at": 2, "backup": "b", "cleared": true}]}', {"a", "b"})):
+            (folder / "base-backup-stopped.json").write_text(text, encoding="utf-8")
+            self.assertEqual(ops.ended_for_game(folder), names)
+
     def test_other_clusters_do_not_count(self):
         self.assertEqual(self.keys(self.good(1, cluster="lab"), self.good(36)), ["basebackup:stale"])
 
@@ -463,6 +497,17 @@ class Plugin(unittest.TestCase):
                     mock.patch.object(ops, "restore_status", lambda *a: {"problems": []}):
                 return [k for k, _ in asyncio.run(self.plugin.look(ctx, conf, now))]
         return look, lambda: [m["text"] for m in discord_outbox.waiting(data)]
+
+    def test_the_round_reads_which_ones_a_game_ended(self):
+        look, sent = self.rounds()
+        now = time.time()
+        good = self.base["items"]
+        self.base = {"items": [*good, base_backup("bad", now - 600, "failed")]}
+        with mock.patch.object(ops, "ended_for_game", lambda folder: {"bad"}):
+            self.assertEqual(look(now), [])
+            self.base["items"].append(base_backup("worse", now - 60, "failed"))
+            self.assertEqual(look(now + 60), ["basebackup:failed"])
+        self.assertEqual(len(sent()), 1)
 
     def test_failed_base_backup_is_told_once_and_survives_an_unreachable_cluster(self):
         look, sent = self.rounds()

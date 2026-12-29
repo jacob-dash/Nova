@@ -159,7 +159,7 @@ async def look(ctx, conf, now=None):
     jobs = await asyncio.to_thread(ops.job_reports, folder)
     problems += ops.job_problems(jobs, state.get("jobs_seen"), conf, now)
     problems += await asyncio.to_thread(ops.idle_sign_problems, folder)
-    base = ops.base_backup_status(await base_backup_doc(), conf, now)
+    base = ops.base_backup_status(await base_backup_doc(), conf, now, ops.ended_for_game(folder))
     result = await asyncio.to_thread(ops.read_restore, folder)
     restore = ops.restore_status(result, conf, _baseline(state, result), now)
     problems += restore["problems"]
@@ -302,7 +302,7 @@ async def ops_watch_tool(args, ctx):
         jobs = await asyncio.to_thread(ops.job_reports, folder)
         with _lock:
             seen = _load(ctx).get("jobs_seen")
-        parts.append(ops.base_backup_text(ops.base_backup_status(await base_backup_doc(), conf, now)))
+        parts.append(ops.base_backup_text(ops.base_backup_status(await base_backup_doc(), conf, now, ops.ended_for_game(folder))))
         parts.append(ops.jobs_text(jobs, ops.job_problems(jobs, seen, conf, now), now))
     if action in ("summary", "restore"):
         result = await asyncio.to_thread(ops.read_restore, folder)

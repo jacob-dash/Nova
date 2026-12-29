@@ -44,6 +44,7 @@ DEFAULTS = {
     # The base backup and the off-site copy wait for an idle PC, from 01:00 to 08:10, so two good ones can lie 31 hours apart.
     "base_backup_max_age_hours": 34,
     "offsite_max_age_hours": 34,
+    "base_backup_game_hours": 72,   # the same when the last one was ended because a game was running
     "base_backup_run_hours": 3,   # one still running is given this long before the age counts
     "restore_max_age_days": 35,   # monthly job plus slack
     "shrink_ratio": 0.5,          # a dump under half of the previous night's (and that one >= shrink_min_bytes)
@@ -260,18 +261,32 @@ def without_advice(text: str) -> str:
     return text.split(WHAT_TO_DO)[0]
 
 
-def base_backup_status(doc, conf: dict, now: float | None = None) -> dict | None:
+def ended_for_game(folder: Path) -> set[str]:
+    """Names of the base backups that sphere-server's k8s scripts/night-backups.py ended itself, because a game was
+    running. Unreadable: none, so that such a one counts as failed."""
+    try:
+        doc = json.loads((Path(folder) / "base-backup-stopped.json").read_text(encoding="utf-8"))
+        return {e["backup"] for e in doc["ended"]}
+    except (OSError, ValueError, KeyError, TypeError):
+        return set()
+
+
+def base_backup_status(doc, conf: dict, now: float | None = None, for_game=()) -> dict | None:
     """{"age", "problems": [(key, text)], "waiting": [(key, text)]} from the operator's Backup objects (kubectl's JSON
     list), or None when `doc` is no such list: then nothing is known, which is neither fine nor a problem. "waiting"
     is no problem yet because a backup is running (a PC that was off starts the missed one at boot), but it keeps an
     alert open that was told.
+
+    `for_game`: names of those ended because a game was running. They are no failure, and while the last one was such
+    a one and is recent, the newest good one may be older. A failure before or after them counts as ever.
 
     The objects and not the cluster's status fields: those stay empty for backups made through a plugin."""
     now = now or time.time()
     items = doc.get("items") if isinstance(doc, dict) else None
     if not isinstance(items, list):
         return None
-    good, ended, running = None, None, False   # ended: (created, phase) of the newest finished one
+    good, ended, running = None, None, False   # ended: (created, phase) of the newest finished one, a game's aside
+    finished = []                              # (created, was it ended for a game)
     for b in items:
         if ((b.get("spec") or {}).get("cluster") or {}).get("name") != DB_CLUSTER:
             continue
@@ -279,8 +294,10 @@ def base_backup_status(doc, conf: dict, now: float | None = None) -> dict | None
         phase, created = status.get("phase"), _iso((b.get("metadata") or {}).get("creationTimestamp")) or 0
         if phase == "completed":
             good = max(good or 0, _iso(status.get("stoppedAt")) or created)
+        game = phase == "failed" and (b.get("metadata") or {}).get("name") in for_game
         if phase in ("completed", "failed"):
-            ended = max(ended or (0, ""), (created, phase))
+            finished.append((created, game))
+            ended = ended if game else max(ended or (0, ""), (created, phase))
         elif now - created < conf["base_backup_run_hours"] * 3600:
             running = True
     problems = []
@@ -289,11 +306,22 @@ def base_backup_status(doc, conf: dict, now: float | None = None) -> dict | None
         problems.append(("basebackup:failed", f"The last base backup of the PostgreSQL cluster failed (started "
                          f"{_utc(ended[0])}). {left}{WHAT_TO_DO} start one by hand at a quiet time, or wait for the next "
                          "nightly one. Delete no older backup until one has succeeded."))
+    in_a_row = 0
+    for _, game in sorted(finished, reverse=True):
+        if not game:
+            break
+        in_a_row += 1
+    if in_a_row >= 3:
+        problems.append(("basebackup:ended", f"The last {in_a_row} base backups of the PostgreSQL cluster were ended "
+                         "because a game was running." + (f" The newest good one is {_age_text(now - good)} old." if good else "")))
+    limit = conf["base_backup_max_age_hours"]
+    if in_a_row and now - max(finished)[0] <= limit * 3600:
+        limit = max(limit, conf["base_backup_game_hours"])
     late = waiting = []
     if good is None:
         late = [("basebackup:none", f"The PostgreSQL cluster has no good base backup.{WHAT_TO_DO} start one by hand and "
                  "check that the nightly schedule is on.")]
-    elif now - good > conf["base_backup_max_age_hours"] * 3600:
+    elif now - good > limit * 3600:
         late = [("basebackup:stale", f"The newest good base backup of the PostgreSQL cluster is "
                          f"{_age_text(now - good)} old; it is made every night.{WHAT_TO_DO} check that the nightly "
                          "schedule is on and the backup store answers, then start one by hand at a quiet time.")]
