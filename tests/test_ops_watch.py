@@ -71,6 +71,9 @@ class OtherCopies(unittest.TestCase):
         self.assertEqual(keys(50, copy), [])
         self.assertEqual(keys(71, copy), [])
         self.assertEqual(keys(73, copy), ["backup:job:offsite"])
+        # 72 hours is a hard limit: a hold written at 71 hours is under 4 hours old and still changes nothing.
+        self.assertEqual(keys(72 - 1 / 60, {"copy": self.now - 3540}), [])
+        self.assertEqual(keys(72 + 1 / 60, {"copy": self.now - 3660}), ["backup:job:offsite"])
         self.assertEqual(keys(50, {"copy": self.now - 5 * 3600}), ["backup:job:offsite"])   # no game for hours: another reason
         self.assertEqual(keys(50, {"base": self.now}), ["backup:job:offsite"])
         self.assertEqual(keys(50, {}), ["backup:job:offsite"])
@@ -248,6 +251,9 @@ class BaseBackups(unittest.TestCase):
         self.assertEqual(self.held(3, self.good(71), self.failed(1)), [])
         self.assertEqual(self.held(0.1, self.good(73), self.failed(1)), ["basebackup:stale"])
         self.assertEqual(self.held(0.1, self.failed(1)), ["basebackup:none"])
+        # 72 hours is a hard limit: a hold written at 71 hours is under 4 hours old and still changes nothing.
+        self.assertEqual(self.held(1 - 1 / 60, self.good(72 - 1 / 60)), [])
+        self.assertEqual(self.held(1 + 1 / 60, self.good(72 + 1 / 60)), ["basebackup:stale"])
 
     def test_held_for_another_reason_is_told_as_before(self):
         self.assertEqual(self.held(5, self.good(40), self.failed(1)), ["basebackup:stale"])   # no game for hours
