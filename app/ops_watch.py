@@ -44,7 +44,9 @@ DEFAULTS = {
     # The base backup and the off-site copy wait for an idle PC, from 01:00 to 08:10, so two good ones can lie 31 hours apart.
     "base_backup_max_age_hours": 34,
     "offsite_max_age_hours": 34,
-    "base_backup_game_hours": 72,   # the same when the last one was ended because a game was running
+    # Both may be this old while a game is why they wait: the nightly starter has said so in the last game_hold_hours.
+    "game_max_age_hours": 72,
+    "game_hold_hours": 4,         # after the game a base backup and then the off-site copy need up to that long
     "base_backup_run_hours": 3,   # one still running is given this long before the age counts
     "restore_max_age_days": 35,   # monthly job plus slack
     "shrink_ratio": 0.5,          # a dump under half of the previous night's (and that one >= shrink_min_bytes)
@@ -199,18 +201,37 @@ def job_reports(folder: Path) -> dict:
     return out
 
 
-def job_problems(reports: dict, seen, conf: dict, now: float | None = None) -> list:
+def held_for_game(folder: Path) -> dict:
+    """{"base" | "copy": when sphere-server's k8s scripts/night-backups.py last said that this one waits because of a
+    game, or got no more tries because games had ended them}. Unreadable: neither."""
+    try:
+        doc = json.loads((Path(folder) / "held-for-game.json").read_text(encoding="utf-8"))
+        return {k: float(doc[k]) for k in ("base", "copy") if k in doc}
+    except (OSError, ValueError, TypeError):
+        return {}
+
+
+def _max_age_hours(key: str, held_at, conf: dict, now: float) -> float:
+    """The limit of `key`, or the longer one while a game is why it waits."""
+    if held_at is not None and abs(now - held_at) <= conf["game_hold_hours"] * 3600:
+        return max(conf[key], conf["game_max_age_hours"])
+    return conf[key]
+
+
+def job_problems(reports: dict, seen, conf: dict, now: float | None = None, held: dict | None = None) -> list:
     """[(key, text)]. seen: jobs that have reported before; one of those (and always the off-site copy) that has no
-    report any more is a problem, one that never reported is not."""
+    report any more is a problem, one that never reported is not. held: see held_for_game."""
     now, problems = now or time.time(), []
     for name in sorted(set(reports) | set(seen or ()) | {"offsite"}):
         label, report = JOB_NAMES.get(name, f"{name} backup"), reports.get(name)
         at = _iso(report.get("finished")) if report else None
+        limit = _max_age_hours("offsite_max_age_hours", (held or {}).get("copy"), conf, now) if name == "offsite" \
+            else conf["backup_max_age_hours"]
         if report is None:
             text = f"The {label} has no readable report, so whether it works is not known."
         elif report.get("ok") is not True:
             text = f"The last {label} failed."
-        elif at is None or now - at > conf["offsite_max_age_hours" if name == "offsite" else "backup_max_age_hours"] * 3600:
+        elif at is None or now - at > limit * 3600:
             text = f"The {label} has not finished" + (f" for {_age_text(now - at)}." if at else " at a known time.")
         else:
             continue
@@ -271,14 +292,14 @@ def ended_for_game(folder: Path) -> set[str]:
         return set()
 
 
-def base_backup_status(doc, conf: dict, now: float | None = None, for_game=()) -> dict | None:
+def base_backup_status(doc, conf: dict, now: float | None = None, for_game=(), held: dict | None = None) -> dict | None:
     """{"age", "problems": [(key, text)], "waiting": [(key, text)]} from the operator's Backup objects (kubectl's JSON
     list), or None when `doc` is no such list: then nothing is known, which is neither fine nor a problem. "waiting"
     is no problem yet because a backup is running (a PC that was off starts the missed one at boot), but it keeps an
     alert open that was told.
 
-    `for_game`: names of those ended because a game was running. They are no failure, and while the last one was such
-    a one and is recent, the newest good one may be older. A failure before or after them counts as ever.
+    `for_game`: names of those ended because a game was running. They are no failure; one before or after them counts
+    as ever. `held` (see held_for_game): while a game is why the next one waits, the newest good one may be older.
 
     The objects and not the cluster's status fields: those stay empty for backups made through a plugin."""
     now = now or time.time()
@@ -314,9 +335,7 @@ def base_backup_status(doc, conf: dict, now: float | None = None, for_game=()) -
     if in_a_row >= 3:
         problems.append(("basebackup:ended", f"The last {in_a_row} base backups of the PostgreSQL cluster were ended "
                          "because a game was running." + (f" The newest good one is {_age_text(now - good)} old." if good else "")))
-    limit = conf["base_backup_max_age_hours"]
-    if in_a_row and now - max(finished)[0] <= limit * 3600:
-        limit = max(limit, conf["base_backup_game_hours"])
+    limit = _max_age_hours("base_backup_max_age_hours", (held or {}).get("base"), conf, now)
     late = waiting = []
     if good is None:
         late = [("basebackup:none", f"The PostgreSQL cluster has no good base backup.{WHAT_TO_DO} start one by hand and "

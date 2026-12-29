@@ -63,6 +63,21 @@ class OtherCopies(unittest.TestCase):
         self.report("offsite", hours=35)
         self.assertIn("backup:job:offsite", self.problems())
 
+    def test_held_for_a_game_the_off_site_copy_may_be_72_hours_old(self):
+        def keys(hours, held, **more):
+            self.report("offsite", hours=hours, **more)
+            return [k for k, _ in ops.job_problems(ops.job_reports(self.dir), (), CONF, self.now, held)]
+        copy = {"copy": self.now - 600}
+        self.assertEqual(keys(50, copy), [])
+        self.assertEqual(keys(71, copy), [])
+        self.assertEqual(keys(73, copy), ["backup:job:offsite"])
+        self.assertEqual(keys(50, {"copy": self.now - 5 * 3600}), ["backup:job:offsite"])   # no game for hours: another reason
+        self.assertEqual(keys(50, {"base": self.now}), ["backup:job:offsite"])
+        self.assertEqual(keys(50, {}), ["backup:job:offsite"])
+        self.assertEqual(keys(2, copy, ok=False), ["backup:job:offsite"])                   # a real failure
+        self.report("offsite"); self.report("gitea", hours=30)
+        self.assertEqual([k for k, _ in ops.job_problems(ops.job_reports(self.dir), (), CONF, self.now, copy)], ["backup:job:gitea"])
+
     def test_a_job_that_never_reported_is_quiet_and_one_that_stopped_reporting_is_not(self):
         self.report("offsite")
         self.assertEqual(self.problems(), {})
@@ -223,14 +238,29 @@ class BaseBackups(unittest.TestCase):
         self.assertEqual(self.game(self.good(14), self.failed(2), self.failed(0.5)), ["basebackup:failed"])   # after it
         self.assertEqual(self.game(self.good(14), self.failed(5), self.failed(1)), ["basebackup:failed"])     # before it
 
-    def test_ended_for_a_game_stays_silent_until_72_hours(self):
-        self.assertEqual(self.game(self.good(40), self.failed(1)), [])
-        self.assertEqual(self.game(self.good(71), self.failed(1)), [])
-        self.assertEqual(self.game(self.good(73), self.failed(1)), ["basebackup:stale"])
-        self.assertEqual(self.game(self.good(40), self.failed(2), self.failed(1.5)), ["basebackup:failed", "basebackup:stale"])
-        old = ops.base_backup_status({"items": [self.good(60), self.failed(35)]}, CONF, self.now, {"failed-35"})
-        self.assertEqual([k for k, _ in old["problems"]], ["basebackup:stale"])   # nothing tried since
-        self.assertEqual(self.game(self.failed(1)), ["basebackup:none"])
+    def held(self, hours, *items, by="base"):
+        """Keys when the starter last said so many hours ago that this one waits because of a game."""
+        return [k for k, _ in ops.base_backup_status({"items": list(items)}, CONF, self.now, {"failed-1"},
+                                                     {by: self.now - hours * 3600})["problems"]]
+
+    def test_held_or_ended_for_a_game_stays_silent_until_72_hours(self):
+        self.assertEqual(self.held(0.1, self.good(40)), [])
+        self.assertEqual(self.held(3, self.good(71), self.failed(1)), [])
+        self.assertEqual(self.held(0.1, self.good(73), self.failed(1)), ["basebackup:stale"])
+        self.assertEqual(self.held(0.1, self.failed(1)), ["basebackup:none"])
+
+    def test_held_for_another_reason_is_told_as_before(self):
+        self.assertEqual(self.held(5, self.good(40), self.failed(1)), ["basebackup:stale"])   # no game for hours
+        self.assertEqual(self.held(0.1, self.good(40), by="copy"), ["basebackup:stale"])
+        self.assertEqual(self.game(self.good(40), self.failed(1)), ["basebackup:stale"])      # it never said so
+        self.assertEqual(self.held(0.1, self.good(40), self.failed(2)), ["basebackup:failed"])   # a real failure
+
+    def test_what_the_starter_wrote(self):
+        folder = Path(tempfile.mkdtemp())
+        self.assertEqual(ops.held_for_game(folder), {})
+        for text, want in (("{", {}), ("[]", {}), ('{"base": "x"}', {}), ('{"base": 5, "copy": 7}', {"base": 5, "copy": 7}), ('{"copy": 7}', {"copy": 7})):
+            (folder / "held-for-game.json").write_text(text, encoding="utf-8")
+            self.assertEqual(ops.held_for_game(folder), want, text)
 
     def test_three_ended_in_a_row_are_told(self):
         three = [self.failed(3), self.failed(2), self.failed(1)]
@@ -497,6 +527,17 @@ class Plugin(unittest.TestCase):
                     mock.patch.object(ops, "restore_status", lambda *a: {"problems": []}):
                 return [k for k, _ in asyncio.run(self.plugin.look(ctx, conf, now))]
         return look, lambda: [m["text"] for m in discord_outbox.waiting(data)]
+
+    def test_the_round_reads_what_a_game_holds(self):
+        look, _ = self.rounds()
+        now, seen = time.time(), []
+        with mock.patch.object(ops, "held_for_game", lambda folder: {"base": now, "copy": now}), \
+                mock.patch.object(ops, "job_reports", lambda folder: {}):
+            self.base = {"items": [base_backup("old", now - 41 * 3600, stopped=now - 40 * 3600)]}
+            self.assertEqual(look(now), [])
+            with mock.patch.object(self.plugin.ops, "base_backup_status", lambda *a: seen.append(a[4]) or {"problems": [], "waiting": []}):
+                look(now)
+        self.assertEqual(seen, [{"base": now, "copy": now}])
 
     def test_the_round_reads_which_ones_a_game_ended(self):
         look, sent = self.rounds()

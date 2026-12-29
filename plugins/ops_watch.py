@@ -157,9 +157,9 @@ async def look(ctx, conf, now=None):
     backup = await asyncio.to_thread(ops.backup_status, folder, conf, now)
     problems += backup["problems"]
     jobs = await asyncio.to_thread(ops.job_reports, folder)
-    problems += ops.job_problems(jobs, state.get("jobs_seen"), conf, now)
+    problems += ops.job_problems(jobs, state.get("jobs_seen"), conf, now, ops.held_for_game(folder))
     problems += await asyncio.to_thread(ops.idle_sign_problems, folder)
-    base = ops.base_backup_status(await base_backup_doc(), conf, now, ops.ended_for_game(folder))
+    base = ops.base_backup_status(await base_backup_doc(), conf, now, ops.ended_for_game(folder), ops.held_for_game(folder))
     result = await asyncio.to_thread(ops.read_restore, folder)
     restore = ops.restore_status(result, conf, _baseline(state, result), now)
     problems += restore["problems"]
@@ -302,8 +302,8 @@ async def ops_watch_tool(args, ctx):
         jobs = await asyncio.to_thread(ops.job_reports, folder)
         with _lock:
             seen = _load(ctx).get("jobs_seen")
-        parts.append(ops.base_backup_text(ops.base_backup_status(await base_backup_doc(), conf, now, ops.ended_for_game(folder))))
-        parts.append(ops.jobs_text(jobs, ops.job_problems(jobs, seen, conf, now), now))
+        parts.append(ops.base_backup_text(ops.base_backup_status(await base_backup_doc(), conf, now, ops.ended_for_game(folder), ops.held_for_game(folder))))
+        parts.append(ops.jobs_text(jobs, ops.job_problems(jobs, seen, conf, now, ops.held_for_game(folder)), now))
     if action in ("summary", "restore"):
         result = await asyncio.to_thread(ops.read_restore, folder)
         with _lock:
